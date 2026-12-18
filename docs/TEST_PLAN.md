@@ -15,8 +15,20 @@
 | `tests/api/runtimes.test.mjs` | Ollama/LM Studio/vLLM/llama.cpp Mock Runtime 连接/发现/推理/SSE/取消/模型管理/离线恢复/可选协议/回环限制 |
 | `tests/api/lifecycle.test.mjs` | 默认按需启动、autoStart 恢复、单实例启停、Cloud/Runtime 生命周期隔离、模型目录可用性/同 raw ID/含 `/` ID/别名/禁用/协议拒绝、Runtime 进程托管与端口冲突/外部进程安全、详情页 SSO/CSRF/注销、端口冲突失败、配置默认值 |
 | `tests/integration/real-workers.test.mjs` | 四个真实 Worker 经 stdio 启动、唯一监听检查（Gateway 进程树）、聚合模型、CodeArts 协议拒绝、四面板一次登录 SSO、Trae OAuth 无本地监听/未知 state、OAuth 根回调、面板流取消、CodeArts 启停、统一注销 |
+| `tests/api/http-client.test.mjs` | 正常/分块/恰好限制 JSON；超限流式中止（含非 2xx 错误体）；正文读取超时；SSE 首包/空闲超时；长流；客户端取消；背压；错误脱敏 |
+| `tests/api/provider-retry.test.mjs` | Provider 刷新失败冷却、`/v1/models`/推理不风暴、指数退避与熔断、手动绕过与并发去重、单 Provider 故障隔离、缓存保留 stale |
+| `tests/api/transactions.test.mjs` | Secret Store 写入/删除失败回滚与损坏保护；Provider CRUD/autoStart/enabled 配置与密钥跨文件回滚/partial_failure；Worker State 写失败回滚/损坏保留；Provider 配置损坏阻止覆盖与无效记录保留 |
+| `tests/api/process-lifecycle.test.mjs` | Worker 启动/IPC/身份失败失败态与清理；停止拒绝失败态；Hosted Runtime 身份捕获失败/拒绝退出 cleanupPending/外部不杀；Gateway 关闭排空/SSE 强关统计/幂等 |
+| `tests/api/auth.test.mjs` | 首次初始化默认 `admin` 密码与随机 Key；默认密码登录；渐进限速/自动解除/来源隔离；Session 过期/注销；429 与脱敏日志 |
+| `tests/api/config-validation.test.mjs` | 严格 JSON 布尔、有限数字/范围（port/timeout/limits/hosting 等）、托管敏感明文拒绝 |
+| `tests/api/oauth-state.test.mjs` | Trae 并发 state 隔离/一次性/过期/重复；通用 OAuth artifact 路由与重复拒绝；公开回调不被 Session 拦截 |
+| `tests/e2e/ui.e2e.test.mjs` | 真实 Chrome headless/CDP 管理面板 E2E（登录/退出、主题、导航、Worker 启停、Provider 增删改、Runtime 连接/断开、模型筛选/别名、API 复制、详情刷新、前进后退、表单轮询保持、stale、响应式、无障碍基础） |
 
-运行：`npm test`（Node 26，无需额外 npm 依赖；测试脚本使用 `--test-concurrency=1` 串行执行测试文件，避免 Windows 下多组 Python/Go Worker、托管进程与 DPAPI 并发造成资源竞争和误报超时）。CodeArts Worker 二进制不存在时由测试/脚本用本机 Go 构建。
+运行：
+
+- `npm test`：全量串行回归（包含真实 Worker 集成与浏览器 E2E；`--test-concurrency=1` 避免 Windows 下 Python/Go Worker、托管进程、DPAPI 与浏览器并发资源竞争）。
+- `npm run test:e2e`：仅真实 Chrome E2E；使用临时 profile，不依赖/不污染日常 Chrome profile，不新增运行时依赖。
+- 真实 Worker 二进制不存在时由测试/脚本用本机 Go 构建。
 
 ## 2. 默认启动与生命周期验收
 
@@ -25,40 +37,49 @@
 - 单独启动/停止/重启 Worker 不影响其他 Worker；停止 Worker 后 `/v1/models` 不含其模型、管理员目录保留 stale；重启并同步后恢复。
 - Cloud Provider 独立逻辑启动/停止/启用/停用；停止/禁用后禁止路由；失败 Provider 不影响其他 Provider；Gateway 重启后按持久化 autoStart 恢复（Worker `data/worker-state.json`；Provider/Runtime `data/providers.json`）。
 - Local Runtime 独立连接/断开；断开不杀外部进程；托管模式 `host/start`/`host/stop` 仅操作 Gateway 自有并验证身份的进程；端口冲突明确错误；外部进程 host/stop 拒绝。
-- 模型刷新：单实例刷新、手动全部仅活动来源、并发去重、失败保留缓存标 stale、不阻塞其他来源；无后台高频轮询（按 TTL 惰性刷新活动来源）。
+- 模型刷新：单实例刷新、手动全部仅活动来源、并发去重；每 Provider 独立退避/抖动/熔断/自动重试预算；失败保留缓存标 stale、不阻塞其他来源；自动来源惰性 TTL 刷新不探测未启动/熔断冷却中的来源；手动 test/refresh 绕过自动冷却。
+- 操作结果统一 `{ok,action,status,entity,error}` 且 HTTP 状态一致；失败不会返回 200。
 
 ## 3. 唯一端口与监听验收
 
 - 启动完整 Gateway（四个真实 Worker，隔离数据目录）。
 - 用 PowerShell 枚举 Gateway 进程及其全部后代进程，取 `Get-NetTCPConnection -State Listen`。
-- 断言：整个 Gateway 进程树只有 Gateway 自己的 1 个监听端口，Worker PID 无任何 LISTEN；禁止 Worker 监听 7866、18787、8789-8792、8802-8805 等端口。
+- 断言：整个 Gateway 进程树只有 Gateway 自己的 1 个监听端口，Worker PID 无任何 LISTEN；禁止 Worker 监听 18787/8789-8792/8802-8805 等端口。
 - 默认端口验收：`config/gateway.example.json` 与 `normalizeConfig` 默认 port=18787；`src/server/config.mjs`、`server.mjs`、`scripts/init-local.mjs`、`public/index.html`、`public/js/app.js` 不残留旧默认端口；自定义端口配置与 `--port 0` 正常；占用端口时启动返回 `PORT_IN_USE` 明确错误，不换端口、不杀占用进程。
-- 本地 Runtime 边界：Runtime 是外部/托管进程，自身在 loopback 监听（默认 11434/1234/8000/8080）；端口验收区分 Gateway 对外入口与 Runtime 内部依赖，不宣称启用 Runtime 时全系统只有一个 Listener。Mock Runtime 测试运行在测试进程内，不用于“进程树单监听”断言。
+- 本地 Runtime 边界：Runtime 是外部/托管进程，自身在 loopback 监听（默认 11434/1234/8000/8080）；端口验收区分 Gateway 对外入口与 Runtime 内部依赖，不宣称启用 Runtime 时全系统只有一个 Listener。
 
-## 4. 统一 SSO / 详情页验收
+## 4. 认证与 OAuth 验收
 
-1. 未登录访问 `/admin/workbuddy/`、`/admin/qoder/`、`/admin/trae/`、`/admin/codearts/`、`/kernels/workbuddy/`、`/providers/<id>/`、`/runtimes/<id>/`（浏览器导航）→ 302 `/login?returnTo=...`；AJAX/API → 401 JSON。
-2. 一次登录获取统一 Cookie（`Path=/; HttpOnly; SameSite=Strict`）与 CSRF token。
-3. 同一 Cookie 访问四面板 → 200；`panel/status.authenticated=true`；CodeArts overview/models 无 Authorization 头 200 且不含 Worker Key。
-4. 三类详情页同 Cookie 200，详情 API 200；管理写操作（含 auto-start/alias/启停）无 CSRF → 403；正确 CSRF → 200。
-5. 注销后所有面板/详情页导航 302、管理 API 401。
-6. 伪造 `X-AIGW-*` / `X-Panel-Token` / 错误 HMAC 不能绕过；native 模式保留原认证。
+1. 首次初始化 `data/secrets.json`：`adminPassword='admin'`；`gatewayApiKey`/Worker Key 随机；已有安装同步仅修改 `adminPassword` 且先备份。
+2. 默认密码 `admin` 可登录；错误密码失败；连续失败按来源渐进延迟（最大 30s、自动解除、不永久锁死）；限速期间 429 + Retry-After；正常密码在解除后恢复；日志不含密码/Cookie/Session/CSRF。
+3. 未登录访问管理/详情页浏览器导航 302，AJAX/API 401；CSRF 错误/Origin 错误/跨站操作 403；Logout 后旧 Session 401；Session 到期返回 `expired_session`。
+4. 四原面板 SSO 同 Cookie 200；Trae/通用 OAuth 状态隔离、一次性、过期/重复明确错误；provider-specific 回调与 legacy 根回调不依赖运行中 Worker；公开 OAuth 路径不被管理员 Session 拦截。
 
-## 5. Provider / Runtime 验收
+## 5. Provider / Runtime / 事务 / HTTP Client 验收
 
-- Provider：配置保存/密钥引用/加密/不回显；Bearer、x-api-key、api-key、自定义 Header；模型发现/手动模型；路由/协议拒绝；SSE/取消/超时/错误分类；Anthropic 转换；多实例独立生命周期。
-- Runtime：连接/健康/模型列表/Chat/SSE/取消/离线/恢复；LM Studio 模型管理能力；vLLM/llama.cpp 可选协议；非 loopback 拒绝；托管进程启停/身份安全/端口冲突/外部进程不杀。
-- Agent：只配置 Gateway Base URL（18787）与一个 Gateway API Key；`/v1/models` 不返回密钥/内部配置；停止/断开/禁用来源不列出模型；同一原始模型 ID 多来源不冲突；含 `/` 原始 ID 正常；禁用模型 409、协议不支持 400、不存在 404。
+- Provider：配置保存/密钥引用/加密/不回显；Bearer、x-api-key、api-key、自定义 Header；模型发现/手动模型；路由/协议拒绝；SSE/取消/超时/错误分类；Anthropic 转换；多实例独立生命周期；重试/熔断/手动绕过。
+- Runtime：连接/健康/模型列表/Chat/SSE/取消/离线/恢复；LM Studio 模型管理能力；vLLM/llama.cpp 可选协议；非 loopback 拒绝；托管进程启停/身份安全/端口冲突/外部进程不杀；身份失败清理与 cleanupPending。
+- HTTP Client：超时覆盖正文读取；按 chunk 限制响应大小（含非 2xx）；大响应提前关流；SSE 空闲超时/长流/背压/取消错误码。
+- 事务：Provider/Secret/Worker State 模拟写入/替换失败回滚；回滚失败 `partial_failure`；损坏 JSON 保留原文件不覆盖；无效 Provider 记录保留并报告。
+- 配置严格校验：布尔必须 JSON boolean；数值有限且在范围；非回环 host 拒绝。
 
-## 6. 手动验收（本机 18787）
+## 6. 管理面板 E2E 验收（真实 Chrome）
+
+- 登录/退出、总览、8 项左侧导航、顶部工具栏/面包屑、主题切换（浅/深/暖）刷新持久化。
+- Worker 单独启动/停止/自动启动/详情刷新恢复；Provider 新增/编辑/测试/同步/删除/自动启动；Runtime 连接/断开（外部进程不杀）/重连/删除确认；模型目录过滤/启停/别名。
+- API 接入展示 Base URL/Key 掩码状态/一键复制；详情页刷新与 5 秒轮询状态更新；浏览器前进/后退；错误页回退入口。
+- 轮询期间表单输入不被重置、模型表不重绘；网络失败保留最后成功数据并显示 stale 提示，可手动重试。
+- 1024/768/390 宽度无页面横向溢出、小屏导航抽屉；图标按钮/导航/表单控件有可访问标签；页面无未捕获异常。
+
+## 7. 手动验收（本机 18787）
 
 1. 如旧外部 WorkBuddy 仍在运行，避免同时与 Gateway 内 WorkBuddy Worker 共用同一账号池；不要删除/修改真实账号数据。
-2. 双击 `start.cmd`（或 `node server.mjs`）；确认命令行窗口保持打开且日志只监听 `127.0.0.1:18787`；若端口被占用应明确报 `PORT_IN_USE` 而不是换端口。直接关闭该命令行窗口应停止 Gateway 与其 Worker/自有托管进程，端口释放；`stop.cmd` 仍可作为可选优雅停止方式。
-3. 打开 `http://127.0.0.1:18787/`，用 `data/secrets.json` 的 `adminPassword` 登录管理。
+2. 双击 `start.cmd`（或 `node server.mjs`）；确认命令行窗口保持打开且日志只监听 `127.0.0.1:18787`；端口被占用应明确报 `PORT_IN_USE` 不换端口；关闭窗口停止 Gateway 与 Worker/自有托管进程，端口释放；`stop.cmd` 仍可作为可选优雅停止方式。
+3. 打开 `http://127.0.0.1:18787/`，使用管理员密码（首次安装默认 `admin`，登录后尽快修改）登录管理；确认主题切换、Operation Center、stale 提示、详情页刷新。
 4. 总览确认默认未启动任何 Worker/Provider/Runtime；逐个启动/连接需要来源，确认其他来源保持原状。
 5. 进入三类详情页确认状态、模型、日志/错误；配置客户端 Base URL `http://127.0.0.1:18787/v1` 与 `gatewayApiKey`，请求 `/v1/models` 与 chat。
 6. 停止来源后确认 Agent `/v1/models` 不再列出其模型、路由返回明确错误；恢复后重新同步恢复。
 
-## 7. 真实环境边界
+## 8. 真实环境边界
 
-当前本机隔离数据中 Qoder/Trae/CodeArts 账号池为空；WorkBuddy 测试用空数据目录，未启动真实账号快照。官方云 API 无真实 Key；本地 Runtime 未安装；真实浏览器 E2E 未引入。以上均不得标记为真实验证通过。
+当前本机隔离数据中 Qoder/Trae/CodeArts 账号池为空；WorkBuddy 测试用空数据目录，未启动真实账号快照。官方云 API 无真实 Key；本地 Runtime 未安装；浏览器 E2E 使用 Mock 云/Runtime fixture 与测试 Worker，不等同真实账号/云 API/本地 Runtime 验证。以上均不得标记为真实验证通过。

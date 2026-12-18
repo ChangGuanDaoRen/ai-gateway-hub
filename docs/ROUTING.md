@@ -1,6 +1,6 @@
 # 路由与认证说明
 
-更新时间：2026-12-18（第三轮：统一控制面、详情页、生命周期接口；默认端口 18787）
+更新时间：2026-12-18（第四轮：登录限速、OAuth 显式回调/state 关联、统一操作结果；默认端口 18787）
 
 ## 1. 公共入口（无需管理员 Session）
 
@@ -10,9 +10,10 @@
 | GET | `/login` | 无 | 统一登录页，支持 `?returnTo=...` 站内路径校验 |
 | GET | `/healthz` | 无 | Gateway 健康检查（不含秘密） |
 | GET | `/api/gateway/session` | 可选 Session Cookie | 返回 `{authenticated, csrfToken, expiresAt}` |
-| POST | `/api/gateway/login` | 管理员密码 + Origin 校验 | 唯一管理员登录入口；返回 `csrfToken` 并设置全局 Cookie |
-| GET/POST | `/oauth/callback`、`/oauth/workbuddy/callback`、`/oauth/codearts/callback`、`/auth/callback` | OAuth 自身 state/ticket 校验 | 路由到对应 Worker 原回调 Handler |
-| GET | `/oauth/trae/authorize` | Gateway state 映射校验 | 校验 Trae OAuth state；未知/过期返回 `400 oauth_state_unknown`；通过后带内部 HMAC 转发 Worker |
+| POST | `/api/gateway/login` | 管理员密码 + Origin 校验 + 来源限速 | 唯一管理员登录入口；返回 `csrfToken` 并设置全局 Cookie；失败按来源渐进延迟（429 `login_rate_limited` + `Retry-After`，可自动解除，不永久锁死）；日志不记录密码/Cookie/Session/CSRF |
+| GET/POST | `/oauth/workbuddy/callback`、`/oauth/codearts/callback`、`/auth/callback` | OAuth 自身 state/ticket 校验 | 显式 provider-specific 回调，分别固定转发 WorkBuddy `/oauth/callback`、CodeArts `/oauth/callback`、WorkBuddy `/auth/callback`（Raccoon） |
+| GET/POST | `/oauth/callback` | Gateway OAuth artifact state 映射 + Worker ticket/code 校验 | 优先按 OAuth start 响应捕获的 state/ticket_id/session_id 映射发起 Worker；一次性消费，重复返回 `409 oauth_callback_reused`，过期返回 `400 oauth_state_expired`；未捕获的旧根回调按稳定配置默认路由（不依赖哪个 Worker 正在运行）：带 `secret+redirect` 默认 CodeArts（未配置则 WorkBuddy），其余默认 WorkBuddy（未配置则 CodeArts） |
+| GET | `/oauth/trae/authorize` | Gateway state 一次性映射校验 | 校验 Trae OAuth state；未知返回 `400 oauth_state_unknown`、重复返回 `409 oauth_callback_reused`、过期返回 `400 oauth_state_expired`；通过后带内部 HMAC 转发 Worker；并发 state 隔离 |
 | GET/POST | `/v1/models`、`/v1/chat/completions`、`/v1/responses`、`/v1/messages` | Gateway API Key | 统一推理 API；管理员 Cookie 不能调用 |
 
 ## 2. 受统一管理员 Session 保护的页面与路径
@@ -82,6 +83,9 @@ POST   /api/gateway/shutdown
 ## 4. 原面板代理与内部认证
 
 - `/admin/{id}/*` 继续代理到原 Worker Handler；客户端 `Authorization`、`X-API-Key`、`X-Panel-Token`、`X-AIGW-*` 被剥离；Gateway 使用每 Worker 独立随机内部密钥（`AIGW_MANAGED=1`/`AIGW_WORKER_ID`/`AIGW_INTERNAL_KEY`）签发 `X-AIGW-Internal-Auth: v1.<ts>.<nonce>.<sig>`。
+- OAuth start 响应（`/oauth/start`、`/accounts/login/start` 等）由 Gateway 捕获 state/ticket/session 标识并登记目标 Worker（不落盘、不写日志敏感值、15 分钟过期）；Trae state 只消费一次并保留 used 标记用于区分重复回调。
+- Worker/Provider/Runtime 管理操作统一结果：`{ ok: boolean, action, status, worker|provider|runtime, error? }`；HTTP 状态码与 `ok` 一致（校验/未找到/冲突/超时/上游失败对应 400/404/409/504/502/500），失败不伪装成 200。
+- `/v1/models` 与 `/v1/chat/completions` 等入口在 Provider 冷却/熔断期间不触发自动上游探测；Provider 重试/熔断状态见 `docs/ARCHITECTURE.md` §5.3。
 - HMAC 绑定 `workerId + method + path + query + timestamp + nonce`，60 秒窗口；Python Worker 在 `workers/_lib/http_worker.py` 校验，CodeArts Go Worker 在 `internal/server/handler.go` 的 `verifyInternalAdmin` 校验。
 - 原生独立 Worker 模式（无 `AIGW_MANAGED=1`）保留原密码/API Key 认证。
 - 原面板 HTML 注入 `window.__AIGW_SSO__`/`__AIGW_CSRF__`/`__AIGW_ADMIN_PREFIX__`，隐藏重复登录 UI，清除并阻止写入 `_panel_api_key` 本地存储，并添加返回统一首页链接。

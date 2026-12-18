@@ -1,13 +1,13 @@
 # 未完成事项清单
 
-日期：2026-12-18（第三轮结束后）
+日期：2026-12-18（第四轮结束后）
 说明：以下为截至本轮结束仍未实现、未实测或仅有 Mock/fixture 验证的事项；不把 Mock/局部验证写成真实完成。
 
 ## 1. 真实账号与真实上游验证
 
 - **四个内核真实账号推理/SSE/取消未验证**：隔离测试中 WorkBuddy 使用空数据目录，Qoder/Trae/CodeArts 账号池为空；未触碰真实 `data/workbuddy` 等账号数据，也未启动旧外部 WorkBuddy 服务。真实内核 chat 成功、真实上游 SSE/取消仍需可用账号实测。
 - **原面板真实账号业务操作未逐项验证**：账号增删、签到/额度领取、配置保存、OAuth 完整回调完成等未用真实账号验证；已验证页面加载、SSO、健康、ping、CodeArts overview/models、Trae OAuth start/cancel。
-- **真实浏览器逐按钮 E2E 未做**：管理界面新增分类导航、三类详情页、autoStart/启停/托管/别名等已实现并通过 HTTP/API/静态结构测试；未引入浏览器自动化框架做完整点击验收。
+- **真实浏览器 E2E 已做（Mock/隔离环境）**：使用本机 Chrome headless + CDP、独立临时 profile 完成完整管理面板工作流（`tests/e2e/ui.e2e.test.mjs`）；未对真实云 API、真实本地 Runtime 二进制或真实账号原面板业务做浏览器点击。
 - **WorkBuddy Go 原生内核未作为 Worker 接入**：当前仍使用 Python 经典内核；Go 源码/说明保留。
 
 ## 2. 官方云 API Provider
@@ -33,9 +33,13 @@
 
 ## 4. 其他
 
-- **根 `/oauth/callback` 冲突**：WorkBuddy 的 CodeArts/Raccoon 出口与独立 CodeArts 共用根回调；默认给运行中的 WorkBuddy，独立 CodeArts 可用 `/oauth/codearts/callback`；并发 OAuth 仍需人工区分。
-- **Provider/Runtime 模型管理并发锁**：单 Gateway 进程内状态 + 原子写文件；未做多进程同时管理写锁。
-- **真实 `data/secrets.json` 未执行迁移**：仅在临时目录测试 dry-run/apply/备份/加密；真实旧密钥文件未动；如需切换由用户执行 `node scripts/migrate-secrets.mjs`。
+- **根 `/oauth/callback` 旧回调兼容边界**：已提供显式 `/oauth/workbuddy/callback`、`/oauth/codearts/callback`、`/auth/callback`，并捕获 OAuth start 响应中的 state/ticket_id/session_id 映射到发起 Worker（一次性/过期明确错误）；未捕获的旧根回调按稳定配置默认路由（不依赖运行中 Worker），若同时存在多个未捕获的并发旧式回调仍需使用显式 provider-specific 回调。
+- **Provider/Runtime 模型管理并发锁**：单 Gateway 进程内状态 + 原子写文件/事务备份回滚；未做多进程同时管理写锁。
+- **浏览器 E2E 依赖本机 Chrome**：使用 `Chrome/Edge` 可执行文件启动 headless/CDP（当前本机 `Chrome 159` 通过）；无浏览器可执行文件的 CI 环境需安装 Chrome 或跳过 `npm run test:e2e`。未增加 Playwright 等 devDependency。
+- **第四轮改动未 push**：按本轮明确要求不执行 `git push`、不创建远程提交/Release；第四轮代码与文档仅保留在本地工作区。
+- **默认管理员密码风险**：按明确要求默认 `admin`；本机真实 `data/secrets.json` 已备份并仅同步 `adminPassword`，尚未改为用户自定义强口令（请用户自行修改并重启）。
+- **真实本地 Runtime 进程托管身份捕获失败/拒绝退出的真机验证**：自动化用 Node fixture 与模拟拒绝退出路径验证；真实 Ollama/LM Studio/vLLM/llama.cpp 二进制仍未安装。
+- **真实 `data/secrets.json` 未执行 Provider 密钥迁移**：第四轮已按用户要求备份并仅同步 `adminPassword='admin'`，其他字段保持；`scripts/migrate-secrets.mjs --apply` 未对真实安装执行；如需切换由用户执行并先备份。
 - **本机旧 WorkBuddy 服务未停止**：未启动/停止旧外部服务；Gateway 新默认端口 18787，避免与旧服务端口冲突；不要同时运行旧 WorkBuddy 与 Gateway 内 WorkBuddy Worker（共享账号池风险）。
 - **真实 `data/codearts/config.json` 未改动**：其中既有 `listen` 字段属于本地真实配置，未自动改写；若使用 CodeArts OAuth 回调，请将其中虚拟 listen 端口与 Gateway 当前端口对齐（示例/初始化脚本新默认 18787）。
 - **已脱敏提交并推送 GitHub；未创建 Release**：第三轮与窗口启停改造已按用户要求提交推送；真实账号/用量数据目录与备份保持在本地 `data/`（Git 忽略），未进入仓库；未在真实账号上发起推理请求。

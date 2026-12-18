@@ -43,6 +43,13 @@
 
 ## 4. 未验证
 
-- 未做真实浏览器逐按钮 E2E（页面/DOM/脚本静态检查和 HTTP/API 自动化已通过；未引入浏览器测试框架）。
+- 第四轮已补充真实 Chrome headless/CDP 浏览器 E2E（Mock 云/Runtime/测试 Worker 环境）；未对真实账号原面板业务或真实云/Runtime 做浏览器点击。
 - 原面板真实账号业务操作（账号增删、签到、额度领取、配置保存、OAuth 完整回调）未逐项实测。
 - 未使用真实账号数据；未启动旧外部 WorkBuddy 服务。
+
+## 5. 第四轮认证补充（2026-12-18）
+- **默认管理员密码**：`scripts/init-local.mjs` 首次初始化明确设置 `adminPassword='admin'`（Gateway API Key / Worker Key 仍随机）；已有安装同步时先备份合法 JSON，仅修改 `adminPassword` 并使用临时文件校验+原子替换；README/登录提示弱口令风险。
+- **登录限速**：按来源记录失败，连续失败后渐进延迟（默认 2 次免费失败后启动 250ms 起指数退避，最大 30s，5 分钟窗口自动过期；不永久锁死），限速期间 `429 login_rate_limited` + `Retry-After`；失败/限速写脱敏安全日志，不记录密码/Cookie/Session/CSRF；成功登录清除失败记录。
+- **会话/CSRF/Origin/注销**：原有统一 Session + CSRF + Origin 校验保持；`tests/api/auth.test.mjs` 新增默认密码登录、错误密码、渐进限速自动解除、正常密码恢复、Session 过期、注销后旧 Cookie 401、脱敏日志验证。
+- **OAuth 兼容**：`/oauth/workbuddy/callback`、`/oauth/codearts/callback`、`/auth/callback` 显式路由；Trae 与通用 OAuth 状态/票据一次性消费并区分过期/重复；公开回调不被管理员 Session 拦截（`tests/api/oauth-state.test.mjs`）。
+- **浏览器 E2E**：真实 Chrome headless 完成登录/退出、主题、导航、详情刷新、表单输入保持、stale 提示、响应式与无障碍基础检查；原四面板 SSO 仍由真实 Worker 集成测试覆盖。

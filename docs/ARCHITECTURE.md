@@ -1,6 +1,6 @@
 # 架构（AI Gateway Hub）
 
-更新时间：2026-12-18（第三轮：统一控制面、独立生命周期、独立详情页、Runtime 可选进程托管、默认端口 18787）
+更新时间：2026-12-18（第四轮：可靠性事务、HTTP 流式超时/响应限制、Provider 熔断退避、登录限速、优雅关闭、管理面板重构）
 
 ## 1. 总体结构
 
@@ -106,14 +106,50 @@ Node.js 26 Gateway（server.mjs / src/server/*）
 - `stop.cmd` 作为可选方式通过管理员登录 + CSRF 调用 `/api/gateway/shutdown`；窗口正常退出码为 0，启动失败窗口会暂停以便读取错误。
 - Windows 快捷方式可指向 `start.cmd`；快捷方式在仓库外创建，不包含任何账号数据或密钥。
 
+## 5.2 HTTP Client 可靠性
+
+- `fetchJson()` 超时计时器覆盖连接建立、等待响应头、流式读取响应正文和 JSON 解析前完整读取；响应正文使用 `Response.body.getReader()` 分块累计字节，任一块使累计超过 `maxResponseBytes` 时立即取消 reader/响应流并抛 `provider_response_too_large`；非 2xx 错误响应体同样上限。
+- 错误码：`provider_timeout`（超时 504）、`client_cancelled`（客户端取消 499）、`provider_unreachable` / `provider_network_error`（网络错误 502）、`provider_invalid_json`（无效 JSON 502）、`provider_response_too_large`（响应过大 502）、`provider_redirect_blocked`（重定向 502）、HTTP 分类错误；错误消息经脱敏，不回显请求认证头或密钥。
+- `openUpstreamStream()` 区分首包/响应头超时（`timeoutMs`）与流式空闲超时（`streamIdleTimeoutMs`，默认同超时但每收到一个 chunk 重置），正常长文本持续输出不会被总时长截断；客户端断开通过 `cancel`/AbortSignal 取消上游流并标 `client_cancelled`；异步生成器按消费者读取速度产出 chunk，支持下游背压；非 2xx 响应体读取同样受大小上限约束。
+
+## 5.3 Provider 刷新、退避与熔断
+
+- 每个 Provider/Runtime 实例独立维护：`lastSync`、`lastRefreshAttempt`、`lastError`、`lastErrorAt`、`consecutiveFailures`、`nextRetryAt`、`circuitState`（`closed`/`half_open`/`open`）、`health`；自动重试计数与预算窗口按实例保存。
+- 失败刷新：`consecutiveFailures++`，按 `providerRetry` 策略计算有限指数退避 + 随机抖动（默认 `failureThreshold=3`、`baseDelayMs=500`、`maxDelayMs=30000`、`jitterRatio=0.2`、`maxAutoRetries=5`、`budgetWindowMs=600000`）；达到阈值进入 `open`；冷却到期后只允许一个半开探测；达到自动重试预算后等待预算窗口重置。
+- `ensureFresh()` 只考虑当前活动实例（enabled 且运行/已连接，不含 failed/stopped/disabled），并逐实例检查 `nextRetryAt`、熔断状态和预算；同一实例并发刷新共用 in-flight Promise；失效 Provider 不会在每个 `/v1/models` 或推理请求时重复探测。熔断/失败时保留最后已知模型目录（管理员可见）但标 `stale`/`available=false`，`/v1/models` 过滤，路由返回明确错误；管理员手动 test/refresh 可绕过自动冷却但不绕过同实例并发去重。
+- 单 Provider 失败只影响自身模型可用性与状态，不影响其他 Provider/Worker/Runtime、管理面板或 `/v1/models` 整体返回 200（返回仍可用的其他来源模型）。
+- Provider/Worker/Runtime 操作返回统一 `{ ok, action, status, worker/provider/runtime, error? }`；失败 HTTP 状态与结果一致（如 Worker 启动非 `running && ipc=ready` 返回非 2xx、停止后进程仍存活返回 500、Provider/Runtime 连接失败返回 502/409 等）。
+
+## 5.4 优雅关闭与进程生命周期
+
+- `Gateway.stop()` 幂等（同一 Promise，重复信号/调用只执行一次）：1) 置 `shuttingDown=true`，新到达请求直接 503 `gateway_shutting_down`；2) 调用 `httpServer.close()` 停止接受新连接并 `closeIdleConnections()`；3) 等待活动请求/SSE 在 `gateway.shutdownDrainTimeoutMs`（默认 10000ms）内排空；4) 超时后调用 `closeAllConnections()` 强制关闭并把被中止的请求数/连接数记录到 `shutdownStats` 与事件日志；5) 排空/强关后停止 Worker、Cloud Provider 和 Gateway 自有托管 Runtime；6) 完成 HTTP 关闭与 PID 清理。
+- `HostedRuntimeProcess` spawn 后立即注册 error/exit 监听，身份捕获失败时通过本次 spawn 返回的直接 ChildProcess 句柄清理并等待真实 exit（SIGTERM 后必要时 SIGKILL）；若仍退出失败，保留 `cleanupPending=true` 与 PID/子进程句柄，禁止再次启动该 Runtime，`shutdown()` 继续清理，`forceStopSync()` 覆盖所有已知 Gateway 自有子进程；外部 Runtime 永不被清理。
+- Worker 身份捕获失败同样清理直接子进程；失败状态若仍有存活 PID 会保留 PID/句柄与 identity 以便重试 stop/force 清理，不伪报 stopped；停止超时先 SIGTERM 再验证身份的 SIGKILL，仍存活返回失败。
+
+## 5.5 事务持久化与配置诊断
+
+- `src/security/atomic-file.mjs`：写入临时文件 → 回读校验 → 创建带时间戳备份 → 原子 rename；支持可注入文件系统用于故障测试。
+- Provider/Secret Store 跨文件事务：先校验/构造新配置，快照旧配置文件与加密密钥库原始条目；按顺序提交密钥库与 Provider 配置，任一失败回滚已改文件与本进程内存/缓存；若回滚也失败抛 `PROVIDER_TRANSACTION_PARTIAL_FAILURE`（`partial_failure`，附带 `rollbackErrors`），不静默成功。完成持久化后才提交内存 `entries`/运行状态。
+- `ProviderSecrets.set/delete` 不先永久修改内存/缓存，写入成功后才更新 `_data`/cache；失败保持原值；损坏的加密库抛 `SECRET_STORE_UNREADABLE` 且不覆盖。
+- `WorkerManager.setAutoStart` 先原子持久化 `worker-state.json` 成功后才修改 `worker.autoStart`，失败抛 `WORKER_STATE_PERSIST_FAILED` 并保持内存不变；状态文件损坏/结构错误/读取失败保留原文件，`stateStatus` 报 `unreadable`，后续写入拒绝（`WORKER_STATE_UNREADABLE`），管理状态返回 `configDiagnostics.workerState`。
+- `ProviderManager` 加载配置：缺失/空文件 vs 损坏文件明确区分；顶层损坏抛/记录 `PROVIDER_CONFIG_UNREADABLE`，实例列表为空但启动不崩，所有修改因禁止覆盖而失败并保留原文件；单条记录无法解析时保留原始记录，在 `configDiagnostics.providerConfig.errors`（索引、id、错误码/消息）报告，后续保存保留该原始记录不静默丢失。管理面板顶部横幅、日志与诊断页、设置页均显示配置诊断。
+- 配置严格校验：`enabled`/`autoStart`/`autoStartWorkers`/`hosting.enabled` 等必须为 JSON 布尔；`gateway.port`、`timeoutMs`、`streamIdleTimeoutMs`、`maxRequestBodyBytes`、`maxLogLines`、`readyTimeoutMs`、`stopTimeoutMs`、`shutdownDrainTimeoutMs` 等要求有限数字且在合理范围内，拒绝 NaN/Infinity/负数/越界/错误类型。默认管理员密码由 `scripts/init-local.mjs` 首次安装设为 `admin`，实际已有安装以备份+原子替换仅同步 `adminPassword`；登录失败来源级渐进延迟（上限、自动过期、不永久锁死）与脱敏日志拒绝暴力尝试。
+
+## 5.6 管理面板（第四轮）
+
+- 结构：左侧 236px 分组导航（总览 / 来源管理 / 模型与接入 / 运维，可折叠、移动端抽屉）+ 顶部工具栏（面包屑、Gateway 状态、监听地址、会话状态、刷新、主题）+ 主内容；独立详情页 `/kernels/{id}/`、`/providers/{instance-id}/`、`/runtimes/{id}/`，URL 同步 `history.pushState` 并支持前进/后退/刷新恢复；详情返回按钮回到对应来源列表。
+- 视觉：`public/css/app.css` 统一 design tokens（背景/面板/侧栏/边框/文本/品牌色/成功/警告/危险/圆角/阴影/间距/字体），默认浅色纸感蓝、深色主题、经典暖色纸感主题；主题写入 `localStorage` 并跨刷新保留；中文状态标签+状态点，区分启用/禁用/运行/停止/启动/连接/健康/异常/降级/不可用/过期/等待重试/熔断。
+- 交互：Operation Center 显示当前/最近操作对象、阶段、实际耗时、成功/失败/错误原因，可取消仅客户端等待类操作；Provider/Runtime/Worker 卡片与详情页提供分类操作；Cloud API 明确说明无独立 OS 进程；Runtime 明确区分“断开连接（不停止进程）”与“停止托管进程（仅自有验证进程）”；删除/停止托管进程带明确确认；危险操作/表单有 label/aria-label/title/focus-visible/aria-live。
+- 数据读取保护：后台每 5 秒轮询状态/当前详情，轮询不重绘模型筛选/表格，不覆盖已打开编辑器的表单（编辑时暂停轮询），读取失败保留最后一次成功数据并显示 stale 提示与手动重试；初始加载失败与真正空列表区分；详情加载失败页面提供重试与返回来源列表。
+
 ## 6. 配置与持久化
 
-- `config/gateway.example.json`：默认 `port=18787`、`autoStartWorkers=false`、Worker `autoStart=false`、storage 含 `workerStateFile`。
+- `config/gateway.example.json`：默认 `port=18787`、`autoStartWorkers=false`、`shutdownDrainTimeoutMs=10000`、Worker `autoStart=false`、storage 含 `workerStateFile`；可选根级 `providerRetry`（见 5.3）。
 - `config/gateway.json`（Git 忽略）：本机端口迁至 18787、`autoStartWorkers=false`，密钥引用不变。
-- `data/providers.json`：版本 1，仅配置与 secret 引用（含 `enabled`、`autoStart`、`hosting`），无明文 Key；原子写 tmp+rename。
-- `data/provider-secrets.json`：DPAPI/AES-GCM 加密库。
+- `data/providers.json`：版本 1，仅配置与 secret 引用（含 `enabled`、`autoStart`、`hosting`、`streamIdleTimeoutMs`），无明文 Key；事务化临时文件+校验+备份+原子替换，失败回滚。
+- `data/provider-secrets.json`：DPAPI/AES-GCM 加密库；写失败保持内存/磁盘原值，保留 `.bak-*` 备份。
 - `data/models.json`：模型缓存（version 2）。
-- `data/worker-state.json`：Worker autoStart 策略覆盖（version 1）。
+- `data/worker-state.json`：Worker autoStart 策略覆盖（version 1）；损坏保留原件并禁止覆盖写入。
 
 ## 7. 日志与诊断
 

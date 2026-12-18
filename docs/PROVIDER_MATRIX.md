@@ -51,3 +51,10 @@
 - Zhipu/Moonshot/MiniMax 无单独 Mock 端点用例（共用通用适配器）。
 - Gemini 原生 `generateContent` 未实现；Anthropic 转换不支持图片/responses；DashScope billingPlan 无法服务端校验；Azure 真实 `/openai/models` 未验证。
 - `/v1/embeddings` 未实现。
+
+## 4. 第四轮可靠性补充（2026-12-18）
+- **每实例重试/熔断**：记录 `lastRefreshAttempt`/`consecutiveFailures`/`circuitState`/`nextRetryAt`/`health`；失败指数退避 + 随机抖动 + 总自动重试预算（可配置 `providerRetry`），连续失败熔断并保留 stale 目录；自动 `/v1/models` / 推理请求不再反复探测失效实例；手动 test/refresh 绕过自动冷却且同实例并发去重。
+- **HTTP Client**：JSON 超时覆盖响应正文读取；流式按 chunk 限制 `maxResponseBytes`（包含非 2xx）；流式生成使用首包超时与空闲超时，客户端取消标 `client_cancelled`，不误报 Provider 故障；错误输出经脱敏。
+- **事务持久化**：Provider 配置与加密密钥库跨文件更新快照/回滚；失败恢复原配置与密钥引用；回滚失败明确 `partial_failure`；损坏 Provider 配置保留原文件并阻止覆盖写入，单条无效记录保留并报告。
+- **管理面板**：Provider 卡片/详情显示逻辑状态、健康、熔断/等待重试、最近尝试/同步/测试、密钥已配置（不回显）、操作日志；取消/失败操作在 Operation Center 留有错误结果。
+- **验证**：`tests/api/provider-retry.test.mjs`、`tests/api/http-client.test.mjs`、`tests/api/transactions.test.mjs`、`tests/api/config-validation.test.mjs`、`tests/e2e/ui.e2e.test.mjs` 均通过（Mock 云 API；无真实云 Key 计费调用）。

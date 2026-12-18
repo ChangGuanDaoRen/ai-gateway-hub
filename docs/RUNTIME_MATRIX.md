@@ -47,3 +47,9 @@
 - 未安装或真实连接任何 Local Runtime；未做真实本地模型推理、SSE、取消。
 - 未用真实 Ollama/vLLM/llama.cpp/LM Studio 可执行文件验证托管启动参数与就绪行为；本轮托管用 Node fixture 进程验证 Gateway 生命周期、身份校验与端口冲突守卫。
 - LM Studio `/api/v0` 管理端点未在真实版本验证；Ollama 下载/加载/卸载未实现；`/v1/embeddings` 未实现；可选协议实际版本支持未验证。
+
+## 4. 第四轮可靠性补充（2026-12-18）
+- **HostedRuntimeProcess 清理边界**：spawn 后立即注册 error/exit 监听；身份捕获失败通过直接 ChildProcess 句柄 SIGTERM→SIGKILL 并等待真实退出；若仍拒绝退出保留 `cleanupPending` + PID/句柄，禁止再次启动该 Runtime；`shutdown()`/`forceStopSync()` 只清理 Gateway 自有进程，外部 Runtime 永不被结束；管理界面/API 明确区分“断开连接”与“停止托管进程”。
+- **重试与事务**：Runtime 刷新失败同样遵守每实例退避/熔断；配置/密钥更新事务化并回滚；配置严格校验 `hosting.enabled`/`readyTimeoutMs`/`stopTimeoutMs` 等类型/范围。
+- **管理面板**：Runtime 卡片/详情显示 Base URL、连接/健康、模型、托管开关、是否自有进程、PID、启动时间、退出原因、日志；删除/停止托管进程需要明确确认。
+- **验证**：`tests/api/process-lifecycle.test.mjs`、`tests/api/http-client.test.mjs`、`tests/api/transactions.test.mjs`、`tests/api/config-validation.test.mjs`、`tests/e2e/ui.e2e.test.mjs` 通过；真实 Ollama/LM Studio/vLLM/llama.cpp 仍未安装，真实二进制托管未验证。

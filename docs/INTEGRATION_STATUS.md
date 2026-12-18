@@ -1,6 +1,6 @@
 # 集成状态
 
-更新时间：2026-12-18（第三轮改造后）
+更新时间：2026-12-18（第四轮改造后）
 
 口径严格区分：未开始 → 已审计 → 已实现 → 自动化/Mock 测试通过 → 真实环境验证 → 完整验收通过。未实测项保持未完成。
 
@@ -13,12 +13,28 @@
 | Cloud Provider 逻辑启停/启用停用/多实例/失败隔离 | ✅ | ✅ `lifecycle.test.mjs` 与 `providers.test.mjs` | ❌ 无真实云 API Key |
 | Local Runtime 连接/断开/禁用启用/autoStart | ✅ | ✅ `runtimes.test.mjs` + `lifecycle.test.mjs` | ❌ 未安装/未真实连接 |
 | Local Runtime 可选进程托管（PID/日志/退出原因/身份校验/端口冲突/环境引用） | ✅ | ✅ `lifecycle.test.mjs` Node fixture 进程：启动/停止/日志/自有进程停止；外部 host/stop 拒绝；端口冲突；明文 env 拒绝 | ❌ 未用真实 Ollama/vLLM/llama.cpp/LM Studio 可执行文件验证 |
-| 管理界面分类导航与详情页 `/kernels/{id}/`、`/providers/{id}/`、`/runtimes/{id}/` | ✅ | ✅ 路由保护/统一登录/CSRF/注销/统一页面/详情 API 200；HTML 导航/详情容器/自动化字段断言 | ❌ 未做真实浏览器逐按钮 E2E |
+| 管理界面分类导航与详情页 `/kernels/{id}/`、`/providers/{id}/`、`/runtimes/{id}/` | ✅ 第四轮重构 | ✅ 路由/SSO/CSRF/注销/详情 API + 真实 Chrome headless/CDP E2E（主题、侧栏、Operations、stale、表单保持、响应式、无障碍） | ✅ 浏览器 E2E（Mock 云/Runtime/fixture Worker） |
 | 模型目录实时可用性（/v1/models 仅当前可用；stale/unavailable；单实例刷新；别名） | ✅ | ✅ `lifecycle.test.mjs` 多来源合并/同 raw ID 不冲突/含 `/` ID/停止断开禁用后不可用/恢复同步/禁用模型/协议拒绝/无密钥泄露/别名；`gateway.test.mjs` | ⚠️ 真实内核模型聚合；真实云/Runtime 未测 |
 | 默认端口迁移 18787 + 端口冲突明确失败（不换端口/不杀进程） | ✅ | ✅ 配置默认/示例/脚本/运行时文件无旧端口；自定义端口与 `--port 0` 配置；占用端口启动拒绝并保持占用进程存活 | ✅ 本机端口冲突实测（测试占用服务） |
 | 安全与密钥（SSO/CSRF/内部 HMAC/DPAPI/AES/引用/回显/脱敏） | ✅ | ✅ `sso/gateway/providers/security/lifecycle` 测试 | ✅ Windows DPAPI 加密/解密临时目录；真实四 Worker 内部 HMAC |
 | 日志与诊断（实例 ID/类型/操作/状态/错误码/耗时/时间；脱敏） | ✅ | ✅ Provider/API/Worker 日志断言与脱敏 | ✅ 本地测试输出 |
 | 文档同步（README/架构/路由/状态/测试/支持矩阵/未完成） | ✅ | — | — |
+
+## 1.1 第四轮可靠性/界面状态（2026-12-18）
+
+| 模块 | 实现 | 自动化测试 | 真实环境验证 |
+|---|---|---|---|
+| 默认管理员密码（`init-local` 首次 `admin`；已有安装备份+原子仅改 `adminPassword`） | ✅ | ✅ `auth.test.mjs` 临时目录首次初始化/默认密码登录/幂等；本机真实 `data/secrets.json` 已备份同步 | ✅ 本机文件验证（不打印密钥） |
+| 登录失败来源限速（渐进延迟/最大 30s/自动解除/不永久锁死/脱敏日志） | ✅ | ✅ `auth.test.mjs` 渐进延迟、来源隔离、429、日志不含密码/CSRF；`sso.test.mjs` CSRF/Origin/注销 | ✅ 本地测试 |
+| 严格配置校验（布尔/有限数字/回环/Provider/托管） | ✅ | ✅ `config-validation.test.mjs`、`security.test.mjs`、`providers.test.mjs` | ✅ 本地测试 |
+| Provider 独立重试/退避/抖动/熔断/预算/手动绕过/并发去重/单故障隔离 | ✅ | ✅ `provider-retry.test.mjs`（Mock 上游计数/退避/熔断/stale） | ❌ 无真实云 API Key |
+| HTTP Client 流式响应大小限制/正文超时/SSE 空闲超时/背压/取消/脱敏 | ✅ | ✅ `http-client.test.mjs`（真实本地 HTTP/SSE Mock） | ✅ 本地 HTTP 实测 |
+| Provider/Secret/Worker State 事务持久化、回滚、partial_failure、损坏配置保护 | ✅ | ✅ `transactions.test.mjs` 故障注入；`lifecycle.test.mjs` 状态切换 | ✅ 临时目录故障注入 |
+| Worker/Provider/Runtime 统一操作结果与 HTTP 状态一致 | ✅ | ✅ `process-lifecycle.test.mjs`、`lifecycle.test.mjs`、`providers/runtimes` 更新断言 | ✅ 本地测试 |
+| 优雅关闭排空/SSE 强关/统计/幂等；HostedRuntime cleanupPending | ✅ | ✅ `process-lifecycle.test.mjs` 真实活跃 HTTP/SSE + 模拟 refused exit | ✅ 本地 HTTP/进程实测 |
+| OAuth 显式回调/state 关联/过期/重复/公开路径 | ✅ | ✅ `oauth-state.test.mjs`；`real-workers.test.mjs` Trae/OAuth 根回调 | ⚠️ 真实账号 OAuth 完整回调未测 |
+| 面板整体改版（侧栏/顶栏/主题/Operation Center/stale/详情轮询/响应式/无障碍） | ✅ | ✅ 真实 Chrome E2E `ui.e2e.test.mjs`；`lifecycle.test.mjs` 静态/路由断言 | ✅ Chrome headless 临时 profile；未做真实云/Runtime/真实账号面板点击 |
+| 文档同步（README/架构/路由/矩阵/SSO/测试/排查/未完成） | ✅ | — | — |
 
 ## 2. 四个内核状态（真实 Worker，隔离数据）
 
@@ -31,7 +47,8 @@
 
 ## 3. 本轮验证读数（2026-12-18）
 
-- `npm test`：**65 tests / 65 pass / 0 fail / 0 skipped**（串行 `--test-concurrency=1`；最近实测约 44–56 秒（随机器负载波动））。
+- `npm test`：**94 tests / 94 pass / 0 fail / 0 skipped**（串行 `--test-concurrency=1`，含真实 Worker 集成与浏览器 E2E；约 110 秒）。
+- `npm run test:e2e`：**1 test / 1 pass / 0 fail / 0 skipped**（Chrome headless/CDP，约 28–32 秒）。
   - IPC 23；Gateway 9；Security 4；SSO 3；Providers 6；Runtimes 5；Lifecycle 7；真实 Worker 集成 8。
 - 默认启动：Gateway 启动后 `workersRunning=0`（两 Worker autoStart=false）；`/v1/models` 为空；autoStart=true 仅启动对应实例；autoStart 修改后重启恢复。
 - Cloud Provider：同厂商多实例 `cloud-a`/`cloud-b` 独立；stop/disable 后 `/v1/models` 排除并返回 `provider_stopped`/`provider_disabled`，另一实例照常推理；失败 Provider 不影响其他；`autoStart` 重启恢复。
@@ -43,4 +60,4 @@
 
 ## 4. 未完成与边界
 
-见 [docs/INCOMPLETE.md](docs/INCOMPLETE.md)。核心：真实云 API Key 未验证；本地 Runtime 未安装/未真实连接；Runtime 真实进程托管未用真实 Runtime 验证；真实账号推理/原面板业务操作/真实浏览器 E2E 未验证；`/v1/embeddings` 未实现；真实 `data/secrets.json` 未迁移；已按用户要求脱敏提交并推送 GitHub；未创建 Release；旧外部 WorkBuddy 服务未停止；真实 WorkBuddy 数据已本地导入并验证（数据目录 Git 忽略，未发起真实推理）。
+见 [docs/INCOMPLETE.md](docs/INCOMPLETE.md)。核心：真实云 API Key 未验证；本地 Runtime 未安装/未真实连接；Runtime 真实进程托管未用真实 Runtime 验证；真实账号推理/原面板业务操作未验证；浏览器 E2E 已在 Mock/测试 Worker 环境通过；`/v1/embeddings` 未实现；真实 `data/secrets.json` 未迁移；第三轮已提交推送；**第四轮改动仅保留本地工作区（未 push、未创建远程提交/Release）**；旧外部 WorkBuddy 服务未停止；真实 WorkBuddy 数据已本地导入并验证（数据目录 Git 忽略，未发起真实推理）。

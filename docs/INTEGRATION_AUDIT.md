@@ -244,3 +244,23 @@
 - 新增：`src/providers/local/runtime-process.mjs`、`tests/api/lifecycle.test.mjs`、`tests/fixtures/local_runtime_fixture.mjs`。
 - 修改：`src/server/{config,gateway,router,provider-router,api-router}.mjs`、`server.mjs`、`src/workers/{base-worker,worker-manager}.mjs`、`src/providers/{provider-config,provider-manager}.mjs`、`src/routing/{model-registry,model-router}.mjs`、`src/security/admin-middleware.mjs`、`public/{index.html,js/app.js,css/app.css}`、`config/gateway.example.json`、`scripts/init-local.mjs`、`workers/_lib/http_worker.py`、`workers/{workbuddy,qoder,trae}/worker.py`、`third_party/upstream/codearts2api/internal/server/stdio.go`、`patches/codearts2api.patch`、`package.json`、相关测试与文档。
 - 未修改旧外部 WorkBuddy 服务；未推送 GitHub、未创建 Release、未本地提交（该节记录时点）。后续按用户要求导入真实 WorkBuddy 数据到本地 `data/workbuddy`（Git 忽略）并完成窗口启停验证，随后脱敏提交推送。
+
+## 9. 第四轮：可靠性、事务、认证限速、生命周期与管理面板重构（2026-12-18）
+
+### 9.1 修复与实现
+
+- **默认密码与认证**：`scripts/init-local.mjs` 首次初始化 `adminPassword='admin'`（Gateway API Key / Worker Key 随机）；本机真实 `data/secrets.json` 先备份合法 JSON，再以临时文件校验+原子替换仅修改 `adminPassword`（其他字段不变，不打印密钥）。`AdminAuth.loginWithRateLimit` 按来源渐进延迟（免费失败后 250ms 起指数退避，上限 30s，5 分钟窗口自动解除，不永久锁死；429 `login_rate_limited` + `Retry-After`）；日志仅记录来源/失败次数/等待时间，不含密码/Cookie/Session/CSRF。
+- **严格配置校验**：`config.mjs`/`provider-config.mjs` 拒绝字符串布尔/隐式转换、非有限数/越界（port/limits/timeoutMs/streamIdleTimeoutMs/hosting 超时/restartPolicy/worker autoStart 等）；loopback host 限制保持。新增根级 `providerRetry` 严格配置。
+- **Provider 退避/熔断**：`src/providers/retry-policy.mjs` + `ProviderManager` 每实例 `lastRefreshAttempt`/`consecutiveFailures`/`circuitState`/`nextRetryAt`/预算；`ensureFresh` 按实例冷却/熔断/预算过滤，不再将 `failed` 纳入自动刷新；失败保留模型缓存标 stale/不可用，单实例隔离；手动 test/refresh 绕过自动冷却，同实例并发共用 Promise；`/v1/models`/推理在冷却/熔断期不发上游探测。
+- **HTTP Client**：`fetchJson` 使用 `Response.body.getReader()` 分块累计并强制 `maxResponseBytes`（含非 2xx 错误体），超限立即取消流；超时覆盖连接/响应头/正文读取；`openUpstreamStream` 区分首包超时与 `streamIdleTimeoutMs`，长 SSE 不因总时长被切断，客户端取消标 `client_cancelled`，错误脱敏。
+- **事务持久化**：`atomic-file.mjs` 临时文件→回读校验→备份→原子替换；`ProviderSecrets.set/delete` 不再先改缓存/内存，失败保持原值，新增 snapshot/restore；`ProviderManager` create/update/remove/setEnabled/setAutoStart 使用配置/密钥快照回滚，失败报告原始错误，回滚失败 `PROVIDER_TRANSACTION_PARTIAL_FAILURE`；Provider 配置顶层损坏保留原文件并禁止写入，单条无效记录保留并报告 `configDiagnostics`；Worker State 写入先持久化后改内存，失败 `WORKER_STATE_PERSIST_FAILED` 回滚，损坏文件保留并禁止覆盖。
+- **操作结果统一与路由状态**：Worker/Provider/Runtime 操作返回 `{ok,action,status,entity,error}`；Worker start/restart 以 `process=running && ipc=ready` 判成功，stop 以 `process=stopped` 判成功；Provider/Runtime connect/test/refresh 失败返回 502/504/409 等而非 200；catch 也返回统一结构 + entity 状态。
+- **生命周期**：`Gateway.stop()` 幂等，顺序为置 `shuttingDown` → 新请求 503 → `httpServer.close()`/`closeIdleConnections()` → 有期限排空活动请求/SSE → 超时 `closeAllConnections()` 记录 `abortedRequests/abortedConnections` → 停止 Worker/Provider/自有 Runtime → 清理；`gateway.shutdownDrainTimeoutMs` 可配置。`HostedRuntimeProcess` spawn 立即注册 error/exit，身份捕获失败直接句柄清理并等待真实退出，拒绝退出保留 `cleanupPending` + PID 并禁重启；Worker 身份失败清理直接子进程，停止拒绝保留 PID/identity 并返回失败；外部 Runtime 永不停止。
+- **OAuth 兼容**：显式 `/oauth/workbuddy/callback`、`/oauth/codearts/callback`、`/auth/callback`；通用 Start 响应捕获 state/ticket_id/session_id → Worker 映射（不依赖运行中 Worker，一次性/过期/重复明确；旧根回调按稳定配置默认）。Trae 保留 state→panel token 并区分过期/重复。
+- **管理面板重构**：`public/index.html`/`css/app.css`/`js/app.js`/`login.html` 重写为左侧分组导航（236px/可折叠/移动端抽屉）+ 顶部工具栏/面包屑 + KPI/来源卡片/详情页 + Operation Center + 统一 design tokens（浅蓝默认/深色/暖色纸感经典、主题持久化）；中文状态标签/状态点；Cloud 逻辑生命周期与 Runtime 断开/停止托管区别说明；删除/停止自有进程确认；轮询不重绘模型表、不覆盖编辑器表单、保存失败保留输入；轮询失败保留最后成功数据并显示 stale 提示与重试；浏览器前进/后退/详情刷新恢复；响应式与无障碍标签/焦点样式。无新运行时依赖。
+- **测试与文档**：新增 8 个测试文件（HTTP Client/Provider Retry/Transactions/Process Lifecycle/Auth/Config Validation/OAuth State/Chrome E2E）共 29 项；`npm test` 94/94 通过（含 Chrome headless E2E），`npm run test:e2e` 1/1；README、ARCHITECTURE、ROUTING、PROVIDER_MATRIX、RUNTIME_MATRIX、SSO_ACCEPTANCE、TEST_PLAN、TEST_REPORT、INTEGRATION_STATUS、INCOMPLETE、TROUBLESHOOTING 同步。
+
+### 9.2 未验证与边界
+
+- 真实云 API Key、真实 Ollama/LM Studio/vLLM/llama.cpp、真实账号推理/OAuth 完整回调仍不可用/未测，均保持未完成口径；浏览器 E2E 使用 Mock 云/Runtime fixture 与测试 Worker。
+- 第四轮开始前工作区干净、HEAD `a3c984a` 与 `origin/main` 一致；按本轮要求未执行 git push、未创建远程提交/Release，改动保留本地工作区。

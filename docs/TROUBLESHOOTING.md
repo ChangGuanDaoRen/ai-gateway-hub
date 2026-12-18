@@ -1,0 +1,73 @@
+# 故障排查
+
+更新时间：2026-12-18（第四轮）
+
+> 不要打印、提交或外发 `data/secrets.json`、`data/provider-secrets.json`、Worker 账号数据、Cookie/Token/CSRF。查看密钥文件时只看键名/状态，不输出值。修改任何配置前先停 Gateway 并备份 `data/` 与 `config/gateway.json`。
+
+## 1. 管理员登录
+
+### `429 login_rate_limited` / 登录被限速
+- 原因：首次安装默认管理员密码为 `admin`，连续失败会按来源渐进延迟（默认前 2 次失败免费，第 3 次后从 250ms 起指数增长，最大 30s；5 分钟失败窗口自动过期，不永久锁死）。
+- 处理：等待 `Retry-After` 秒后重试；若密码已忘记/改错，停止 Gateway 后修复 `data/secrets.json` 的 `adminPassword`（保留其他字段）再启动；不要用脚本暴力尝试。
+- 日志：查看管理面板“日志与诊断”或控制台 `[admin-auth] login failed/rate limited`，日志不含密码、Cookie、Session Token、CSRF Token。
+
+### 默认密码风险
+- 首次安装 `node scripts/init-local.mjs` 生成的 `data/secrets.json` 中 `adminPassword` 为 `admin`；登录后请修改为自定义密码并重启 Gateway。已有安装同步 `adminPassword` 前应备份原文件（本轮本机已生成带时间戳备份）。
+
+### 无法启动：`gateway.host must be loopback`
+- Gateway 只允许绑定 `127.0.0.1` / `::1` / `localhost`；配置 `0.0.0.0`、局域网 IP、公网 IP 会被拒绝。改回回环地址。
+
+## 2. 配置/密钥/状态文件损坏
+
+### Provider 配置或 Worker 状态文件不可读（`PROVIDER_CONFIG_UNREADABLE` / `WORKER_STATE_UNREADABLE`）
+- 行为：保留原文件，不覆盖；ProviderManager 启动不崩但拒绝所有配置修改；管理面板顶部红色横幅、日志与诊断页、设置页显示错误与文件路径。
+- 处理：停 Gateway，备份损坏文件，修复 JSON（或参照 `config/gateway.example.json` / 空 `{ "version": 1, "providers": [] }` / `{ "version": 1, "workers": {} }`）；不要直接让程序覆盖损坏文件。
+- 单条 Provider 记录无效：诊断显示记录下标/id/错误码；该原始记录保留在文件中，其他实例仍可管理。修复原记录或手动移除后再保存。
+- 备份：原子写失败/成功可能在 `data/` 下留下 `*.bak-*` / `*.config-bak-*` 时间戳备份，Git 忽略，不要外发；确认配置正确后按需本地保留。
+
+### 事务失败 `partial_failure`（`PROVIDER_TRANSACTION_PARTIAL_FAILURE`）
+- 含义：跨 Provider 配置与密钥库的更新失败，且回滚也遇到文件系统错误；错误含 `rollbackErrors`。
+- 处理：立即停止 Gateway，备份 `data/providers.json`、`data/provider-secrets.json` 及其 `.bak-*`，对照最近备份恢复并检查磁盘权限/空间；不要继续写入。
+
+### 密钥库无法解密（`SECRET_CRYPTO_FAILED` / `SECRET_DECRYPT_FAILED`）
+- Windows DPAPI 绑定当前用户；换用户/复制到另一台机器无法解密，需要重新录入 Provider Key。非 Windows 需正确设置 `AIGW_SECRET_MASTER_KEY`。不要把明文密钥写入配置。
+
+## 3. 端口与启动
+
+- `PORT_IN_USE` / `EADDRINUSE`：占用端口失败，不会换端口、不会杀占用进程；用 `netstat -ano | findstr :18787` 查占用者，停掉自己的旧 Gateway 或修改配置 `gateway.port`（仍需回环）。不要杀陌生进程。
+- 窗口关闭：`start.cmd` 保持窗口前台；关闭窗口应触发优雅停止；若异常残留，检查日志并确认 PID 后由用户处理。
+
+## 4. Provider 失效/熔断/重试
+
+- 卡片显示 `等待重试` / `熔断中` / `连续失败 N 次` 与 `nextRetryAt`：说明自动刷新连续失败，已启用指数退避/有限预算/熔断，冷却期间 `/v1/models` 和推理不会反复探测上游。
+- 模型从 Agent `/v1/models` 消失但管理员“模型目录”仍有 stale 记录：这是保护行为，避免伪造可用；检查 Provider 密钥/额度/URL/网络后，点击管理员“测试连接”或“同步模型”可立即绕过冷却；成功后熔断与失败计数清零，模型恢复。
+- 手动同步失败：看 Operation Center 错误码与 Provider 详情“最近错误/操作日志”；常见 `provider_auth_error`（401/403）、`provider_rate_limited`（429）、`provider_timeout`（504）、`provider_unreachable`（网络）、`provider_invalid_json`、`provider_response_too_large`。
+- `provider_response_too_large`：上游响应超过 `maxResponseBytes`（默认 8MiB JSON/错误体），读流阶段已中止；检查上游或更换端点，不要盲目放大限制。
+- 流式生成被中断：区分首包超时 `timeoutMs` 与流式空闲 `streamIdleTimeoutMs`；若正常长输出在空闲期间无任何数据块会触发 `provider_timeout`；若客户端断开是 `client_cancelled`（不是 Provider 故障）。推荐保持 `streamIdleTimeoutMs` 不低于实际模型首字延迟。
+
+## 5. Worker / Runtime
+
+### Worker 启动失败返回 500/502
+- 查看 Worker 详情最近错误/日志、Operation Center 错误；常见原因：命令不存在、Python/Go 环境、dataDir 无法创建、ready 超时、IPC 初始化失败、身份捕获失败。启动成功标准是 `process=running && ipc=ready`，失败后可能保留了存活 PID 供安全清理；不要手工杀陌生进程。
+- `worker_stop_failed`：停止请求超时后进程仍存活；Gateway 保留 PID/identity 以便重试或以关闭 Gateway 时强制清理。确认进程归属后再处理。
+
+### Runtime 连接失败 / 端口冲突
+- `runtime_disconnected`：Runtime 未连接，先在管理面板连接并同步模型。
+- `RUNTIME_PORT_IN_USE`：托管启动前检测到目标端口被占用；不会结束占用进程。释放端口或改 Runtime `baseUrl`/参数。
+- `RUNTIME_PROCESS_NOT_OWNED`：该 Runtime 服务不是 Gateway 启动的自有进程，拒绝 host/stop；外部服务请自行停止或用 `disconnect` 只断开路由。
+- `cleanupPending` / `RUNTIME_PROCESS_BUSY`：上次托管进程身份捕获失败或拒绝退出，Gateway 仍保留其 PID/句柄等待清理；不会启动新进程；检查日志/进程并重启 Gateway 或管理员处理。
+- 删除 Runtime：界面确认框说明是否包含 Gateway 自有托管进程；外部进程永不被删除动作结束。
+
+## 6. 轮询/界面
+
+- 顶部/内容区出现 `数据读取失败…页面保留最后一次成功读取的数据`：说明轮询 `/api/gateway/status` 失败，页面故意不剪掉最后成功列表；检查 Gateway 是否仍在、网络/控制台日志，点击“重试读取”。
+- 空列表 vs 加载失败：初始加载失败显示错误+重试按钮；真正空来源显示空状态说明。
+- 详情刷新：5 秒轮询更新详情；编辑弹窗打开时暂停轮询，不会重置正在输入的表单；模型表不在后台轮询中重绘。
+- 主题保存在浏览器 `localStorage` (`aigw-theme`)；清除即可回到浅色默认。
+- 小屏：≤900px 侧栏变抽屉，点左上菜单按钮打开，点遮罩关闭；表格在容器内横向滚动。
+
+## 7. 日志与诊断位置
+
+- 管理面板：总览“最近错误/最近活动”、日志与诊断“配置与状态文件诊断”、各实例详情日志、Operation Center 结果。
+- 控制台：`start.cmd` 窗口输出；日志经 `src/security/redaction.mjs` 脱敏。
+- 本机文件：`logs/`（如启用），`data/*.bak-*`、`data/providers.json`、`data/worker-state.json`（不提交/外发）。

@@ -22,11 +22,13 @@ Model    = 公开模型 ID（provider/raw-model-id）
 ```
 
 > 默认端口为 `18787`，与旧外部服务端口分离。旧 `C:\tools\workbuddy-hub` 服务如仍在运行不要与 Gateway 内的 WorkBuddy Worker 同时使用同一账号池；本项目为自包含目录，运行时不依赖其他反代部署目录。
+>
+> **默认管理员密码**：首次安装通过 `scripts/init-local.mjs` 创建的 `data/secrets.json` 中 `adminPassword` 为 `admin`。这是明确要求的默认值，存在弱口令风险；请登录后在 `data/secrets.json` 中修改管理员密码并重启 Gateway，不要把密钥文件提交或外发。已有安装只同步 `adminPassword` 时会先创建带时间戳备份，其他密钥保持不变。
 
 ## 核心能力
 
 - **统一控制面，三类独立管理单元**：每个 Kernel Worker、官方 API Provider 实例、Local Runtime 实例都有自己的配置、状态、生命周期、模型目录与诊断信息；单个实例启动失败或停止不影响其他实例。
-- **全局管理员 SSO**：一个管理员密码、一个 HttpOnly Session Cookie（`Path=/; SameSite=Strict`），保护 `/api/gateway/*`、`/admin/*`、`/kernels/*`、`/providers/*`、`/runtimes/*` 及别名 API；写操作要求 `X-AIGW-CSRF`。
+- **全局管理员 SSO 与登录限速**：一个管理员密码、一个 HttpOnly Session Cookie（`Path=/; SameSite=Strict`），保护 `/api/gateway/*`、`/admin/*`、`/kernels/*`、`/providers/*`、`/runtimes/*` 及别名 API；写操作要求 `X-AIGW-CSRF`。连续登录失败按来源逐步增加延迟（有上限、可自动解除、不永久锁死），失败/限速写入脱敏安全日志；管理员默认密码为 `admin`（见上方风险提示），Gateway 只允许绑定回环地址。
 - **四个原面板免二次登录**：WorkBuddy / Qoder / Trae / CodeArts 通过 Gateway-managed 内部 HMAC 自动继承管理员身份；原页面、原业务 Handler 保留，不恢复各面板密码或 CodeArts 浏览器 API Key。原 `/admin/{id}/` 地址继续兼容。
 - **默认按需启动**：Gateway 启动时默认只启动 Gateway 自身；`gateway.autoStartWorkers=false`，每个 Worker 独立 `autoStart`（默认 false），每个 Provider / Runtime 独立 `autoStart`（默认 false）。只有明确设置为 `autoStart=true` 的来源才在 Gateway 启动时自动启动/连接；启动时只刷新实际启动/连接的来源，不探测未启动来源。
 - **生命周期状态分离**：统一暴露 `enabled`、`autoStart`、`desiredState`、`runtimeState`、`healthy`、`modelsAvailable`；不再把启用配置当作运行状态。
@@ -34,6 +36,11 @@ Model    = 公开模型 ID（provider/raw-model-id）
 - **密钥安全**：Provider API Key 只存后端，使用 Windows 当前用户 DPAPI 加密（非 Windows 使用显式配置的 AES-256-GCM）；配置文件只保存 `vault:` 引用，前端不回显；Provider Keys 不使用 URL Query 或命令行参数传递。
 - **本地 Runtime 进程托管（可选）**：可配置可执行文件、参数、工作目录和 `envRefs`（密钥引用）。Gateway 只停止自己启动并验证 PID + 可执行路径 + 创建时间的进程；外部已有 Runtime 进程永不结束；非 loopback 地址拒绝；端口冲突明确报错。
 - **端口冲突明确失败**：启动前检查目标 loopback 端口；占用时输出绑定地址/端口与 `EADDRINUSE`/`PORT_IN_USE` 错误，不偷偷换端口、不结束占用进程。`--port 0` 保留给自动化测试。
+- **Provider 刷新熔断与退避**：每个 Cloud API/Local Runtime 独立记录 `lastRefreshAttempt`、`consecutiveFailures`、`circuitState`、`nextRetryAt`；失败后指数退避+抖动+有限自动重试预算，连续失败熔断并保留最后一个已知模型目录（标 stale/不可用）；自动请求不会每次探测失效来源；管理员“测试连接/同步模型”可绕过冷却并去重并发刷新；单 Provider 失败不影响其他来源。
+- **HTTP Client 可靠流式读取**：JSON 请求超时覆盖连接/响应头/响应正文/解析前读取全过程，按 chunk 累计字节并在超过 `maxResponseBytes` 时立即中止响应流（非 2xx 错误体同样限制）；流式生成使用首包超时 + 流式空闲超时，区分客户端取消（`client_cancelled`）与上游故障，支持背压与取消。
+- **事务化持久化**：Provider/Secret Store/Worker State 写入使用临时文件、校验、备份与原子替换；跨配置与密钥库的更新失败时回滚原配置/密钥/内存状态，回滚失败明确报 `partial_failure`；损坏的 Provider 配置或 Worker 状态文件保留原文件并阻止覆盖写入，在日志与管理界面报告。
+- **优雅关闭**：收到 `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGBREAK` 或管理员关闭接口后先进入 `shuttingDown` 拒绝新请求（503），停止接受新连接、在可配置 `gateway.shutdownDrainTimeoutMs` 内排空活动请求/SSE，超时强制关闭并记录被中止连接数，随后停止 Worker/Provider/自有托管 Runtime；关闭流程幂等。
+- **第四轮管理面板**：左侧分组导航（236px，可折叠/移动端抽屉）+ 顶部工具栏/面包屑 + 独立详情页；统一设计 token 的浅色（默认）、深色、暖色（纸感经典）主题并记忆到浏览器；中文状态标签/状态点；Operation Center（操作对象、阶段、实际耗时、成功/失败/错误、可取消等待）；轮询失败保留最后成功数据并显示 stale 提示，不再轮询重绘模型表或覆盖正在编辑的表单；响应式与键盘/屏幕阅读器基础支持。
 - **原内核单端口**：四个内核 Worker 通过 **stdio 二进制帧 IPC** 运行，不启动 HTTP Server、不监听 TCP 端口。
 
 ## 架构
@@ -76,7 +83,8 @@ Node.js 26 Gateway（单 http.Server；默认 127.0.0.1:18787；端口可配置�
 - [未完成与未验证事项](docs/INCOMPLETE.md)
 - [集成状态](docs/INTEGRATION_STATUS.md)
 - [测试计划](docs/TEST_PLAN.md) / [测试报告](docs/TEST_REPORT.md)
-- [P0 源码审计与第三轮审计](docs/INTEGRATION_AUDIT.md) / [RPC 协议](docs/RPC_PROTOCOL.md)
+- [故障排查](docs/TROUBLESHOOTING.md)
+- [P0 源码审计与历轮审计](docs/INTEGRATION_AUDIT.md) / [RPC 协议](docs/RPC_PROTOCOL.md)
 
 ## 环境依赖
 
@@ -107,6 +115,8 @@ Node.js 26 Gateway（单 http.Server；默认 127.0.0.1:18787；端口可配置�
 | `data/worker-state.json` | Worker autoStart 策略持久化（忽略；原子写） |
 | `data/workbuddy/`、`data/qoder/`、`data/trae/`、`data/codearts/` | 各 Worker 数据目录（忽略；不要提交/操作真实账号数据） |
 | `data/models.json` | 模型目录缓存（忽略；启动时缓存项标 stale，直到来源实际刷新） |
+| `src/security/atomic-file.mjs` / `src/providers/retry-policy.mjs` | 原子写/备份校验工具、Provider 退避与抖动策略 |
+| `tests/e2e/ui.e2e.test.mjs` | 真实 Chrome（CDP headless）浏览器 E2E 测试（不新增运行时依赖） |
 
 ## 安装/初始化
 
@@ -116,6 +126,9 @@ Node.js 26 Gateway（单 http.Server；默认 127.0.0.1:18787；端口可配置�
    node scripts\init-local.mjs
    npm run build:codearts
    ```
+   - 首次初始化：`data/secrets.json` 的 `adminPassword` 固定为 `admin`（明确要求；`gatewayApiKey` 和各 Worker Key 仍随机生成）；**登录后请尽快修改默认管理员密码并注意弱口令风险**。
+   - 已有安装同步管理员密码：先确认 `data/secrets.json` 是合法 JSON、备份为带时间戳文件，再以临时文件校验+原子替换仅修改 `adminPassword` 为 `admin`，保留 `gatewayApiKey`/`workerKeys` 等所有其他字段；解析或备份失败时保留原文件并停止。
+   - 配置文件校验严格：`enabled`/`autoStart`/`autoStartWorkers`/`hosting.enabled` 必须是 JSON 布尔，数值配置必须是有限且在范围内的数字（不使用 `Boolean("false")` 或 `Number("NaN")` 之类隐式转换）；`gateway.host` 只允许 `127.0.0.1`/`::1`/`localhost`，非回环直接拒绝启动。
 3. 启动/停止：
    ```bat
    start.cmd
@@ -140,8 +153,9 @@ Node.js 26 Gateway（单 http.Server；默认 127.0.0.1:18787；端口可配置�
 | 旧版预设快速新增地址（兼容） | `http://127.0.0.1:18787/providers/openai`（或其他 preset，打开新增编辑器） |
 | 统一推理 API | `http://127.0.0.1:18787/v1` |
 
-### 一次管理员登录（SSO）
+### 一次管理员登录（SSO）与登录安全
 
+- 默认管理员密码为 `admin`（见安装说明）；管理员登录失败按来源限速，失败后逐步增加短暂延迟（最大 30 秒，失败窗口自动过期，不永久锁死），超限返回 `429 login_rate_limited` + `Retry-After`。失败/限速事件写入脱敏安全日志，不记录密码、Cookie、Session Token、CSRF Token。
 - 首次访问受保护页面未登录：浏览器导航 `302 /login?returnTo=...`；AJAX/API 返回 JSON `401`。
 - 登录成功设置全局 Cookie `aigw_admin_session`（`Path=/; HttpOnly; SameSite=Strict`），响应返回 `csrfToken`。
 - 所有管理写操作（POST/PUT/PATCH/DELETE）必须带 `X-AIGW-CSRF`；原面板 HTML shim 自动注入并添加到同源 fetch/XHR。
@@ -227,7 +241,8 @@ POST /api/gateway/runtimes/ollama-local/auto-start   { "autoStart": true }
 
 - 预设：`openai`、`anthropic`、`gemini`、`deepseek`、`dashscope`、`zhipu`、`moonshot`、`minimax`、`azure-openai`、`custom-openai`。
 - 同厂商多个实例：创建时指定不同实例 ID，例如 `openai-main`、`openai-secondary`。
-- 每实例独立保存：实例 ID、显示名称、厂商、API Key 引用、Base URL、协议、厂商特定参数、启用状态、autoStart、逻辑运行状态、健康状态、最近模型同步时间、模型列表、最近错误。
+- 每实例独立保存：实例 ID、显示名称、厂商、API Key 引用、Base URL、协议、厂商特定参数、启用状态、autoStart、逻辑运行状态、健康状态、最近模型同步时间、最近刷新尝试、连续失败次数、熔断状态、下次自动重试时间、模型列表、最近错误。
+- **刷新与熔断**：默认 `providerRetry` 为 `failureThreshold=3`、`baseDelayMs=500`、`maxDelayMs=30000`、`jitterRatio=0.2`、`maxAutoRetries=5`、`budgetWindowMs=600000`（可在 Gateway 配置根级 `providerRetry` 覆盖）。失败后指数退避并加随机抖动；连续失败达到阈值进入 `open` 熔断，冷却后才允许半开探测；达到自动重试预算后等待窗口重置。熔断期间保留已知模型列表在管理员目录但标 stale/不可用，Agent `/v1/models` 不返回、路由返回明确错误；管理员手动“测试连接/同步模型”可立即绕过冷却，同实例并发操作去重。
 - 测试连接只调用非计费模型列表/健康接口；若厂商无模型列表接口可切换 `manual` 并手动添加模型 ID，元数据来源标记 `manual`。
 - DashScope 支持地域（`cn`/`intl`）、`workspaceId`、`billingPlan` 校验；Azure 支持 `endpoint`/`apiVersion`/`deployment`；Anthropic 支持原生 `/v1/messages` 与 Chat Completions 转换及 SSE 回译。
 - 支持矩阵与未验证项见 [docs/PROVIDER_MATRIX.md](docs/PROVIDER_MATRIX.md)。
@@ -250,7 +265,7 @@ POST /api/gateway/runtimes/ollama-local/auto-start   { "autoStart": true }
 - 公开模型 ID：`provider/raw-model-id`；原始 ID 可含 `/`；显式保存映射，绝不 `split('/')`。管理员可设置可选显示别名 `alias`，不改变公开 ID / 原始 ID 映射。
 - 模型记录字段：`providerId`、`providerType`、`vendor`、`rawModelId`、`publicModelId`、`alias`、`protocols`、`capabilities`、`enabled`、`status`、`available`、`stale`、`lastSeen`、`metadataSource`。
 - **可用性**：`GET /v1/models` 只返回 `enabled && available && !stale` 且来源当前实际运行/连接的模型；停止 Worker、断开 Runtime、停用/停止 Provider 后模型立即从 Agent 列表消失并标 stale/不可用（管理员目录仍可看到缓存与诊断）。刷新失败保留缓存但标 stale；恢复来源重新同步后恢复可用。
-- 刷新：单个 Worker/Provider/Runtime 可独立刷新；手动刷新全部仅刷新当前活动来源；同一实例并发刷新去重；模型目录更新原子提交；无后台高频轮询（`/v1/models` 按 `limits.modelCacheTtlMs` 惰性刷新活动来源，可配置 TTL；不自动探测未启动来源）。
+- 刷新：单个 Worker/Provider/Runtime 可独立刷新；手动刷新全部仅刷新当前活动来源；同一实例并发刷新去重；模型目录更新原子提交；无后台高频轮询（`/v1/models` 按 `limits.modelCacheTtlMs` 惰性刷新活动来源，可配置 TTL；不自动探测未启动来源）。Provider 自动刷新遵守每实例冷却/熔断/总重试预算，失败不会造成每个 Agent 请求反复探测上游；`/v1/models` 与推理入口在失败 Provider 冷却期不发起网络请求。
 - API：
   - `GET /v1/models`（Gateway API Key；仅当前可用模型）
   - `POST /v1/chat/completions`
@@ -262,7 +277,7 @@ POST /api/gateway/runtimes/ollama-local/auto-start   { "autoStart": true }
 
 ## 管理 API 摘要
 
-所有管理 API 均需管理员 Session；写操作需 `X-AIGW-CSRF`；同时支持 `/api/providers/*`、`/api/runtime/*`、`/api/models/manage/*` 别名（统一中间件保护）。
+所有管理 API 均需管理员 Session；写操作需 `X-AIGW-CSRF`；同时支持 `/api/providers/*`、`/api/runtime/*`、`/api/models/manage/*` 别名（统一中间件保护）。Worker/Provider/Runtime 操作统一返回 `{ ok, action, status, worker/provider/runtime, error? }`，失败时 HTTP 状态码与操作结果一致（不会把 `process=failed`、停止后进程仍存活、连接失败等返回 200）。
 
 ```text
 GET    /api/gateway/status
@@ -309,11 +324,24 @@ POST   /api/gateway/shutdown
 - 客户端提交的 `X-AIGW-*`、`X-Panel-Token`、管理面板 Authorization 在代理前被剥离；内部 HMAC 绑定 method/path/query/时间戳/nonce，无法伪造或跨路径重放（60 秒窗口）。原生独立 Worker 模式仍保留原认证。
 - Provider Key 不进入前端响应、HTML、JavaScript、LocalStorage 或 Git；Provider 配置只存引用；日志脱敏；DPAPI 通过 stdin 传递明文；Runtime `env` 禁止明文敏感字面值，使用 `envRefs`。
 - 本地 Runtime 仅允许 loopback；Cloud Provider URL 来自管理员配置（https，测试 loopback 例外），不从推理请求体读取 URL，不带 URL 凭据，禁止重定向（3xx → `provider_redirect_blocked`）。
-- 停止 Worker / Runtime 托管进程前校验 PID + 可执行路径 + 创建时间；身份不符拒绝结束进程；外部 Runtime 进程永不结束。
+- 停止 Worker / Runtime 托管进程前校验 PID + 可执行路径 + 创建时间；身份不符拒绝结束进程；外部 Runtime 进程永不结束。托管进程身份捕获失败时会通过本次 spawn 的直接句柄清理并等待真实退出；若仍拒绝退出，保留 `cleanupPending` 与 PID、禁止重复启动，并在 Gateway shutdown 时继续安全清理。
+- 登录限速按回环来源记录，失败窗口自动过期；只记录脱敏日志。HTTP Client 的 `maxResponseBytes` 按流式 chunk 强制执行（包括非 2xx）；流式生成使用空闲超时，不截断正常长文本，客户端取消不被误报为 Provider 故障。
+- Provider/Secret/Worker State 写入采用临时文件+备份+原子替换；失败回滚，回滚失败返回 `partial_failure`；损坏配置/状态文件保留原件并阻止覆盖写入（管理面板顶部/诊断页显示）。
+- Gateway 关闭顺序：拒绝新请求 → 停止接受新连接 → 排空活动请求/SSE（`gateway.shutdownDrainTimeoutMs`，默认 10000ms）→ 停止 Worker/Provider/自有 Runtime → 清理 PID；超时强制关闭并记录 `abortedRequests`/`abortedConnections`，多次信号/调用只执行一次。
 
 ## 备份
 
-停 Gateway 后备份：`config/gateway.json`、`data/secrets.json`、`data/provider-secrets.json`、`data/providers.json`、`data/worker-state.json`、`data/models.json`（可选）、`data/<worker>/`。不要提交/外发；`.gitignore` 已忽略 `data/`、`logs/`、`config/gateway.json`、`config/models.json`、`*.local.json`、`.env*` 等。
+停 Gateway 后备份：`config/gateway.json`、`data/secrets.json`、`data/provider-secrets.json`、`data/providers.json`、`data/worker-state.json`、`data/models.json`（可选）、`data/<worker>/`。不要提交/外发；`.gitignore` 已忽略 `data/`、`logs/`、`config/gateway.json`、`config/models.json`、`*.local.json`、`.env*` 等。写入 Provider/Secret/Worker State 时也会在数据目录生成带时间戳的 `.bak-*` 备份；它们同样被 Git 忽略，不要外发。故障排查与恢复见 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。
+
+## 测试命令
+
+```bat
+npm test           :: 全量自动化回归（Node 串行；包含 API/IPC/真实 Worker 集成与浏览器 E2E）
+npm run test:unit  :: API/单元测试（不含真实 Worker 与浏览器）
+npm run test:e2e   :: 真实 Chrome headless（CDP）浏览器端到端测试
+```
+
+浏览器 E2E 使用本机已安装 Chrome 启动独立临时 profile，不占用日常浏览器 profile；不新增运行时依赖。测试覆盖登录/退出、总览、侧边栏导航、主题记忆、Worker 启停、Provider 增删改、Runtime 连接/断开、模型筛选/别名、API 复制、详情刷新、前进后退、表单输入保持、轮询失败 stale 提示、1024/768/手机宽度、无障碍基础检查。真实云 API Key、真实本地 Runtime 二进制与真实账号推理仍未验证，边界见 [docs/INCOMPLETE.md](docs/INCOMPLETE.md)。
 
 ## 更新上游内核
 
