@@ -8,12 +8,92 @@ export const ADMIN_COOKIE = 'aigw_admin_session';
 export const CSRF_HEADER = 'x-aigw-csrf';
 
 export class AdminAuth {
-  constructor({ password, sessionTtlMs = 12 * 3600 * 1000, cookieName = ADMIN_COOKIE } = {}) {
+  constructor({ password, sessionTtlMs = 12 * 3600 * 1000, cookieName = ADMIN_COOKIE, loginRateLimit = {} } = {}) {
     if (!password) throw new Error('Gateway admin password is not configured');
     this._password = String(password);
     this.sessionTtlMs = sessionTtlMs;
     this.cookieName = cookieName;
     this._sessions = new Map();
+    this._loginFailures = new Map();
+    const cfg = loginRateLimit && typeof loginRateLimit === 'object' ? loginRateLimit : {};
+    this.loginPolicy = {
+      freeFailures: Number.isInteger(cfg.freeFailures) && cfg.freeFailures >= 0 ? cfg.freeFailures : 2,
+      baseDelayMs: Number.isFinite(cfg.baseDelayMs) && cfg.baseDelayMs >= 1 ? cfg.baseDelayMs : 250,
+      maxDelayMs: Number.isFinite(cfg.maxDelayMs) && cfg.maxDelayMs >= 1 ? cfg.maxDelayMs : 30000,
+      failureWindowMs: Number.isFinite(cfg.failureWindowMs) && cfg.failureWindowMs >= 1000 ? cfg.failureWindowMs : 5 * 60 * 1000,
+    };
+  }
+
+  _loginKey(source) {
+    return String(source || 'unknown').slice(0, 120);
+  }
+
+  _pruneLoginFailures(now = Date.now()) {
+    for (const [key, rec] of this._loginFailures) {
+      if (rec.windowStart + this.loginPolicy.failureWindowMs <= now && (!rec.lockedUntil || rec.lockedUntil <= now)) {
+        this._loginFailures.delete(key);
+      }
+    }
+  }
+
+  checkLoginRateLimit(source, now = Date.now()) {
+    this._pruneLoginFailures(now);
+    const rec = this._loginFailures.get(this._loginKey(source));
+    if (!rec) return { allowed: true, retryAfterMs: 0, failures: 0 };
+    if (rec.windowStart + this.loginPolicy.failureWindowMs <= now) {
+      this._loginFailures.delete(this._loginKey(source));
+      return { allowed: true, retryAfterMs: 0, failures: 0 };
+    }
+    if (rec.lockedUntil && rec.lockedUntil > now) {
+      return { allowed: false, retryAfterMs: rec.lockedUntil - now, failures: rec.failures };
+    }
+    return { allowed: true, retryAfterMs: 0, failures: rec.failures };
+  }
+
+  recordLoginFailure(source, now = Date.now()) {
+    const key = this._loginKey(source);
+    let rec = this._loginFailures.get(key);
+    if (!rec || rec.windowStart + this.loginPolicy.failureWindowMs <= now) {
+      rec = { failures: 0, windowStart: now, lockedUntil: 0 };
+    }
+    rec.failures += 1;
+    if (rec.failures > this.loginPolicy.freeFailures) {
+      const step = rec.failures - this.loginPolicy.freeFailures - 1;
+      const delay = Math.min(this.loginPolicy.maxDelayMs,
+        this.loginPolicy.baseDelayMs * (2 ** Math.min(20, step)));
+      rec.lockedUntil = now + delay;
+    }
+    this._loginFailures.set(key, rec);
+    return { ...rec, retryAfterMs: Math.max(0, rec.lockedUntil - now) };
+  }
+
+  recordLoginSuccess(source) {
+    this._loginFailures.delete(this._loginKey(source));
+  }
+
+  loginWithRateLimit(password, source) {
+    const now = Date.now();
+    const gate = this.checkLoginRateLimit(source, now);
+    if (!gate.allowed) {
+      return {
+        ok: false,
+        rateLimited: true,
+        retryAfterMs: gate.retryAfterMs,
+        failures: gate.failures,
+      };
+    }
+    const session = this.loginSession(password);
+    if (!session) {
+      const rec = this.recordLoginFailure(source, now);
+      return {
+        ok: false,
+        rateLimited: false,
+        failures: rec.failures,
+        retryAfterMs: rec.retryAfterMs || 0,
+      };
+    }
+    this.recordLoginSuccess(source);
+    return { ok: true, session };
   }
 
   loginSession(password) {

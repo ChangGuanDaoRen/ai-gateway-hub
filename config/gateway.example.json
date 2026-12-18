@@ -2,7 +2,8 @@
   "gateway": {
     "host": "127.0.0.1",
     "port": 18787,
-    "autoStartWorkers": false
+    "autoStartWorkers": false,
+    "shutdownDrainTimeoutMs": 10000
   },
   "security": {
     "apiKeyRef": "env:GATEWAY_API_KEY",

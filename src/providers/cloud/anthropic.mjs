@@ -284,7 +284,9 @@ export class AnthropicProvider extends BaseProvider {
       const headers = this._headers({ json: true, stream: Boolean(request?.stream) });
       headers['content-length'] = String(body.length);
       return openUpstreamStream(joinUrl(baseUrl, '/v1/messages'), {
-        method: 'POST', headers, body, timeoutMs, signal, providerId: this.id,
+        method: 'POST', headers, body, timeoutMs,
+        streamIdleTimeoutMs: this.config.streamIdleTimeoutMs || timeoutMs,
+        signal, providerId: this.id,
       });
     }
     if (protocol === 'chat.completions') {
@@ -307,7 +309,9 @@ export class AnthropicProvider extends BaseProvider {
         };
       }
       const upstream = await openUpstreamStream(url, {
-        method: 'POST', headers, body, timeoutMs, signal, providerId: this.id,
+        method: 'POST', headers, body, timeoutMs,
+        streamIdleTimeoutMs: this.config.streamIdleTimeoutMs || timeoutMs,
+        signal, providerId: this.id,
       });
       const contentType = String(upstream.headers['content-type'] || '');
       if (!contentType.toLowerCase().includes('text/event-stream')) {

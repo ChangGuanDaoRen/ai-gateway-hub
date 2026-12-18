@@ -64,21 +64,38 @@ function serveStatic(app, res, relPath, contentType) {
 }
 
 async function handleOAuthRoute(app, req, res, { pathname, search, host }) {
-  const routes = {
+  const explicitRoutes = {
     '/oauth/workbuddy/callback': { workerId: 'workbuddy', workerPath: '/oauth/callback' },
     '/oauth/codearts/callback': { workerId: 'codearts', workerPath: '/oauth/callback' },
     '/auth/callback': { workerId: 'workbuddy', workerPath: '/auth/callback' },
   };
-  let target = routes[pathname];
-  if (pathname === '/oauth/callback') {
-    const wb = app.workers.workers.get('workbuddy');
-    const ca = app.workers.workers.get('codearts');
-    if (wb && wb.status().process === 'running') target = { workerId: 'workbuddy', workerPath: '/oauth/callback' };
-    else if (ca) target = { workerId: 'codearts', workerPath: '/oauth/callback' };
-    else target = { workerId: 'workbuddy', workerPath: '/oauth/callback' };
-  }
   if (pathname === '/oauth/trae/authorize') {
     return handleTraeOAuthCallback(app, req, res, { search, host });
+  }
+  let target = explicitRoutes[pathname] || null;
+  if (pathname === '/oauth/callback') {
+    const resolved = app.resolveOAuthCallbackTarget ? app.resolveOAuthCallbackTarget(search) : { ok: true, workerId: null };
+    if (!resolved.ok) {
+      sendJson(res, resolved.status || 400, { error: { message: resolved.message || 'invalid OAuth callback state', code: resolved.code || 'oauth_state_invalid' } });
+      return;
+    }
+    if (resolved.workerId) {
+      target = { workerId: resolved.workerId, workerPath: '/oauth/callback' };
+    } else {
+      // Legacy root callback compatibility: do not infer the target from
+      // whichever worker happens to be running. Provider-specific callbacks
+      // are preferred; for untagged legacy callbacks use stable configured
+      // worker defaults, and explicit provider-specific paths for concurrency.
+      const jobs = app.workers;
+      let hasCodeArts = false;
+      let hasWorkBuddy = false;
+      try { jobs.get('codearts'); hasCodeArts = true; } catch {}
+      try { jobs.get('workbuddy'); hasWorkBuddy = true; } catch {}
+      const params = new URLSearchParams(String(search || '').replace(/^\?/, ''));
+      const looksCodeArtsPortal = Boolean(params.get('secret') && params.get('redirect'));
+      if (looksCodeArtsPortal) target = { workerId: hasCodeArts ? 'codearts' : 'workbuddy', workerPath: '/oauth/callback' };
+      else target = { workerId: hasWorkBuddy ? 'workbuddy' : 'codearts', workerPath: '/oauth/callback' };
+    }
   }
   if (!target) {
     sendJson(res, 404, { error: { message: 'unknown OAuth callback route', code: 'not_found' } });
@@ -127,9 +144,14 @@ async function handleTraeOAuthCallback(app, req, res, { search, host }) {
     sendJson(res, 503, { error: { message: 'trae worker is not running', code: 'worker_unavailable' } });
     return;
   }
-  const token = app.consumeTraeOAuthToken ? app.consumeTraeOAuthToken(search) : null;
+  const consumed = app.consumeTraeOAuthResult
+    ? app.consumeTraeOAuthResult(search)
+    : { ok: Boolean(app.consumeTraeOAuthToken?.(search)), entry: app.consumeTraeOAuthToken?.(search) };
+  const token = consumed.ok ? consumed.entry : null;
   if (!token) {
-    sendJson(res, 400, { error: { message: 'OAuth callback state is unknown or expired', code: 'oauth_state_unknown' } });
+    sendJson(res, consumed.status || 400, {
+      error: { message: consumed.message || 'OAuth callback state is unknown or expired', code: consumed.code || 'oauth_state_unknown' },
+    });
     return;
   }
   const callbackUrl = `http://${host}${req.url}`;
@@ -157,6 +179,45 @@ async function handleTraeOAuthCallback(app, req, res, { search, host }) {
     body,
     headersOverride: headers,
   });
+}
+
+function sendWorkerOperation(res, action, workerStatus, { extra = {}, failureError = null } = {}) {
+  let ok = true;
+  let error = failureError;
+  if (!error) {
+    if (action === 'start' || action === 'restart') {
+      if (!(workerStatus.process === 'running' && workerStatus.ipc === 'ready')) {
+        ok = false;
+        error = {
+          code: workerStatus.process === 'failed' ? 'worker_start_failed' : 'worker_unavailable',
+          message: workerStatus.lastError || `worker did not become ready (process=${workerStatus.process}, ipc=${workerStatus.ipc})`,
+          status: workerStatus.enabled === false ? 409 : 500,
+        };
+      }
+    } else if (action === 'stop') {
+      if (workerStatus.process !== 'stopped') {
+        ok = false;
+        error = {
+          code: 'worker_stop_failed',
+          message: workerStatus.lastError || `worker process is still present (process=${workerStatus.process})`,
+          status: 500,
+        };
+      }
+    } else if (action === 'refresh-models' && extra.refreshError) {
+      ok = false;
+      error = { code: 'worker_refresh_failed', message: String(extra.refreshError), status: 502 };
+    }
+  }
+  const body = {
+    ok,
+    action,
+    status: workerStatus,
+    worker: workerStatus,
+    ...(extra.models ? { models: extra.models } : {}),
+    ...(extra.result ? { result: extra.result } : {}),
+  };
+  if (error) body.error = { ...error, message: redactString(error.message || String(error)) };
+  sendJson(res, ok ? 200 : (error?.status || 500), body);
 }
 
 async function handleAdminApi(app, req, res, { pathname, search, adminSession }) {
@@ -218,21 +279,40 @@ async function handleAdminApi(app, req, res, { pathname, search, adminSession })
         const body = await readJsonBody(req, res, 64 * 1024);
         if (!body) return;
         if (typeof body.autoStart !== 'boolean') {
-          sendJson(res, 400, { error: { message: 'autoStart boolean is required', code: 'bad_request' } });
+          sendJson(res, 400, {
+            ok: false, action,
+            error: { message: 'autoStart boolean is required', code: 'bad_request', status: 400 },
+          });
           return;
         }
         const worker = app.workers.setAutoStart(id, body.autoStart);
-        sendJson(res, 200, { ok: true, action, worker });
+        sendWorkerOperation(res, action, worker);
         return;
       }
       if (action === 'refresh-models') {
         const worker = app.workers.get(id);
         if (worker.status().process !== 'running' || worker.status().ipc !== 'ready') {
-          sendJson(res, 503, { error: { message: `worker ${id} is not running`, code: 'worker_unavailable' } });
+          sendWorkerOperation(res, action, worker.status(), {
+            failureError: { code: 'worker_unavailable', message: `worker ${id} is not running`, status: 503 },
+          });
           return;
         }
         const result = await app.syncWorkerModels(worker);
-        sendJson(res, 200, { ok: true, action, result, worker: worker.status(), models: app.registry.list({ providerId: id }) });
+        const status = worker.status();
+        sendWorkerOperation(res, action, status, {
+          extra: {
+            result,
+            models: app.registry.list({ providerId: id }),
+            refreshError: result?.error || (result?.status === 'unavailable' ? result.lastError : null),
+          },
+        });
+        return;
+      }
+      const worker = app.workers.get(id);
+      if ((action === 'start' || action === 'restart') && !worker.enabled) {
+        sendWorkerOperation(res, action, worker.status(), {
+          failureError: { code: 'worker_disabled', message: `worker ${id} is disabled`, status: 409 },
+        });
         return;
       }
       let workerStatus;
@@ -241,15 +321,24 @@ async function handleAdminApi(app, req, res, { pathname, search, adminSession })
       else workerStatus = await app.workers.restart(id);
       if (action !== 'stop') {
         const w = app.workers.get(id);
-        if (w.status().process === 'running') {
+        if (w.status().process === 'running' && w.status().ipc === 'ready') {
           try { await app.syncWorkerModels(w); } catch {}
         }
       } else {
         app.registry.markProviderUnavailable(id, 'worker stopped');
       }
-      sendJson(res, 200, { ok: true, action, worker: app.workers.get(id).status() });
+      sendWorkerOperation(res, action, app.workers.get(id).status());
     } catch (err) {
-      sendJson(res, err.code === 'WORKER_NOT_FOUND' ? 404 : 500, { error: { message: redactString(err.message), code: err.code || 'worker_action_failed' } });
+      const status = err.code === 'WORKER_NOT_FOUND' ? 404
+        : (err.code === 'WORKER_STATE_INVALID' ? 400 : 500);
+      let workerStatus = null;
+      try { workerStatus = app.workers.get(id).status(); } catch {}
+      sendJson(res, status, {
+        ok: false,
+        action,
+        ...(workerStatus ? { status: workerStatus, worker: workerStatus } : {}),
+        error: { message: redactString(err.message), code: err.code || 'worker_action_failed', status },
+      });
     }
     return;
   }
@@ -301,7 +390,11 @@ async function handleAdminApi(app, req, res, { pathname, search, adminSession })
   if (pathname === '/api/gateway/models/toggle' && req.method === 'POST') {
     const body = await readJsonBody(req, res, 64 * 1024);
     if (!body) return;
-    const rec = app.registry.setEnabled(body.publicModelId, Boolean(body.enabled));
+    if (typeof body.enabled !== 'boolean') {
+      sendJson(res, 400, { error: { message: 'enabled boolean is required', code: 'bad_request' } });
+      return;
+    }
+    const rec = app.registry.setEnabled(body.publicModelId, body.enabled);
     if (!rec) {
       sendJson(res, 404, { error: { message: 'model not found', code: 'model_not_found' } });
       return;
@@ -373,15 +466,24 @@ export async function handleRequest(app, req, res) {
       if (!validateAdminOrigin(app, req, res)) return;
       const body = await readJsonBody(req, res, 64 * 1024);
       if (!body) return;
-      const session = app.adminAuth.loginSession(body.password);
-      if (!session) {
-        logLine(app, '[admin-auth] login failed');
+      const source = String(req.socket?.remoteAddress || req.connection?.remoteAddress || 'unknown');
+      const result = app.adminAuth.loginWithRateLimit(body.password, source);
+      if (!result.ok) {
+        if (result.rateLimited) {
+          const retryAfterSec = Math.max(1, Math.ceil((result.retryAfterMs || 0) / 1000));
+          logLine(app, `[admin-auth] login rate limited source=${source} failures=${result.failures ?? 'unknown'} retryAfterMs=${result.retryAfterMs}`);
+          sendJson(res, 429, {
+            error: { message: 'too many failed login attempts; please try again later', code: 'login_rate_limited' },
+          }, { 'retry-after': String(retryAfterSec) });
+          return;
+        }
+        logLine(app, `[admin-auth] login failed source=${source} failures=${result.failures ?? 'unknown'}`);
         sendJson(res, 401, { error: { message: 'invalid admin password', code: 'invalid_password' } });
         return;
       }
       logLine(app, '[admin-auth] login ok');
-      sendJson(res, 200, { ok: true, csrfToken: session.csrfToken }, {
-        'set-cookie': app.adminAuth.cookieHeader(session.token),
+      sendJson(res, 200, { ok: true, csrfToken: result.session.csrfToken }, {
+        'set-cookie': app.adminAuth.cookieHeader(result.session.token),
       });
       return;
     }

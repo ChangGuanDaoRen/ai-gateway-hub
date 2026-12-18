@@ -193,16 +193,25 @@ export async function handleAdminRoute(app, req, res, { workerId, pathname, sear
   }
   const admin = worker.adapter.admin || {};
   let captureBody = null;
-  if (workerId === 'trae' && workerPath === '/accounts/login/start' && req.method === 'POST') {
+  const isTraeStart = workerId === 'trae' && workerPath === '/accounts/login/start' && req.method === 'POST';
+  const isOAuthStart = req.method === 'POST'
+    && (/oauth\/start$/.test(workerPath) || /accounts\/login\/start$/.test(workerPath));
+  if (isTraeStart || isOAuthStart) {
     const panelToken = worker.gatewayManaged
       ? 'aigw-managed-session'
       : req.headers['x-panel-token'];
     captureBody = ({ statusCode, body: respBody }) => {
-      if (statusCode !== 200 || !panelToken) return;
-      try {
-        const j = JSON.parse(respBody.toString('utf8'));
-        if (j && j.state) app.rememberTraeOAuth(j.state, String(panelToken));
-      } catch {}
+      if (statusCode !== 200) return;
+      const text = respBody.toString('utf8');
+      if (isTraeStart && panelToken) {
+        try {
+          const j = JSON.parse(text);
+          if (j && j.state) app.rememberTraeOAuth(j.state, String(panelToken));
+        } catch {}
+      }
+      if (isOAuthStart && typeof app.rememberOAuthResponse === 'function') {
+        try { app.rememberOAuthResponse(workerId, text); } catch {}
+      }
     };
   }
   await proxyToWorker(app, req, res, {

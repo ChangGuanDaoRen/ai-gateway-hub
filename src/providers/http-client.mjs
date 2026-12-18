@@ -36,27 +36,30 @@ export function headersToObject(headers) {
   return out;
 }
 
-function timeoutError(providerId, timeoutMs) {
-  return new ProviderError('provider_timeout', `provider ${providerId} timed out after ${timeoutMs}ms`, {
+function timeoutError(providerId, timeoutMs, detail = '') {
+  return new ProviderError('provider_timeout', `provider ${providerId} ${detail || `timed out after ${timeoutMs}ms`}`, {
     status: 504, providerId,
   });
 }
 
+function clientCancelledError(providerId) {
+  return new ProviderError('client_cancelled', 'request cancelled by client', { status: 499, providerId });
+}
+
 function abortReason(ac, signal, timeoutFlag, providerId, timeoutMs) {
   if (timeoutFlag.value) return timeoutError(providerId, timeoutMs);
-  if (signal?.aborted) return new ProviderError('client_cancelled', 'request cancelled by client', { status: 499, providerId });
+  if (signal?.aborted) return clientCancelledError(providerId);
   if (ac.signal.reason instanceof ProviderError) return ac.signal.reason;
   return new ProviderError('provider_network_error', `provider ${providerId} request aborted`, { status: 502, providerId });
 }
 
 function classifyNetworkError(err, { providerId, signal, timeoutFlag, timeoutMs, ac }) {
   if (err instanceof ProviderError) return err;
-  if (timeoutFlag.value || err?.name === 'TimeoutError' || err?.name === 'AbortError' && timeoutFlag.value) {
+  if (timeoutFlag.value || (err?.name === 'TimeoutError' && timeoutFlag.value)
+      || (err?.name === 'AbortError' && timeoutFlag.value)) {
     return timeoutError(providerId, timeoutMs);
   }
-  if (signal?.aborted) {
-    return new ProviderError('client_cancelled', 'request cancelled by client', { status: 499, providerId });
-  }
+  if (signal?.aborted) return clientCancelledError(providerId);
   if (ac?.signal?.aborted) return abortReason(ac, signal, timeoutFlag, providerId, timeoutMs);
   const message = redactString(String(err?.cause?.message || err?.message || err || 'network error'));
   return new ProviderError('provider_unreachable', `provider ${providerId} unreachable: ${message}`, { status: 502, providerId });
@@ -108,7 +111,7 @@ function makeAbort({ signal, timeoutMs, providerId }) {
     ac.abort(timeoutError(providerId, timeoutMs));
   }, timeoutMs);
   timer.unref?.();
-  const onAbort = () => ac.abort(new ProviderError('client_cancelled', 'request cancelled by client', { status: 499, providerId }));
+  const onAbort = () => ac.abort(clientCancelledError(providerId));
   if (signal) {
     if (signal.aborted) onAbort();
     else signal.addEventListener('abort', onAbort, { once: true });
@@ -118,6 +121,54 @@ function makeAbort({ signal, timeoutMs, providerId }) {
     if (signal) signal.removeEventListener('abort', onAbort);
   };
   return { ac, timeoutFlag, cleanup };
+}
+
+async function readLimitedBody(resp, {
+  maxResponseBytes, providerId, signal, context = '',
+}) {
+  if (!resp.body) return '';
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let text = '';
+  let total = 0;
+  const onAbort = () => {
+    try { reader.cancel(signal?.reason instanceof Error ? signal.reason : undefined).catch(() => {}); } catch {}
+  };
+  if (signal) {
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  }
+  try {
+    for (;;) {
+      let result;
+      try {
+        result = await reader.read();
+      } catch (err) {
+        if (signal?.aborted) {
+          throw signal.reason instanceof ProviderError ? signal.reason : clientCancelledError(providerId);
+        }
+        throw err;
+      }
+      if (result.done) break;
+      const chunk = Buffer.from(result.value);
+      total += chunk.length;
+      if (total > maxResponseBytes) {
+        const err = new ProviderError('provider_response_too_large',
+          `provider ${providerId} ${context}response exceeds ${maxResponseBytes} bytes`, { status: 502, providerId });
+        try { await reader.cancel(err); } catch {}
+        throw err;
+      }
+      text += decoder.decode(chunk, { stream: true });
+    }
+    text += decoder.decode();
+    if (signal?.aborted) {
+      throw signal.reason instanceof ProviderError ? signal.reason : clientCancelledError(providerId);
+    }
+    return text;
+  } finally {
+    if (signal) signal.removeEventListener('abort', onAbort);
+    try { reader.releaseLock?.(); } catch {}
+  }
 }
 
 export async function fetchJson(url, {
@@ -130,35 +181,40 @@ export async function fetchJson(url, {
   maxResponseBytes = 8 * 1024 * 1024,
   allowNonJson = false,
 } = {}) {
+  if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new ProviderError('provider_timeout_config_invalid', `invalid timeoutMs for provider ${providerId}`, {
+      status: 500, providerId,
+    });
+  }
   const { ac, timeoutFlag, cleanup } = makeAbort({ signal, timeoutMs, providerId });
-  let resp;
   try {
-    resp = await fetch(url, {
+    const resp = await fetch(url, {
       method,
       headers,
       body,
       signal: ac.signal,
       redirect: 'manual',
     });
-  } catch (err) {
-    cleanup();
-    throw classifyNetworkError(err, { providerId, signal, timeoutFlag, timeoutMs, ac });
-  }
-  cleanup();
-  const text = await resp.text();
-  if (Buffer.byteLength(text, 'utf8') > maxResponseBytes) {
-    throw new ProviderError('provider_response_too_large', `provider ${providerId} response exceeds limit`, { status: 502, providerId });
-  }
-  if (!resp.ok) throw classifyHttpError(resp.status, text, providerId);
-  let json = null;
-  try { json = text ? JSON.parse(text) : null; } catch {
-    if (!allowNonJson) {
-      throw new ProviderError('provider_invalid_json', `provider ${providerId} returned invalid JSON`, {
-        status: 502, upstreamStatus: resp.status, providerId,
-      });
+    const text = await readLimitedBody(resp, {
+      maxResponseBytes, providerId, signal: ac.signal, context: resp.ok ? '' : 'error ',
+    });
+    if (!resp.ok) throw classifyHttpError(resp.status, text, providerId);
+    let json = null;
+    try { json = text ? JSON.parse(text) : null; } catch {
+      if (!allowNonJson) {
+        throw new ProviderError('provider_invalid_json', `provider ${providerId} returned invalid JSON`, {
+          status: 502, upstreamStatus: resp.status, providerId,
+        });
+      }
     }
+    return { status: resp.status, headers: headersToObject(resp.headers), json, text };
+  } catch (err) {
+    if (err instanceof ProviderError) throw err;
+    if (ac.signal.aborted) throw abortReason(ac, signal, timeoutFlag, providerId, timeoutMs);
+    throw classifyNetworkError(err, { providerId, signal, timeoutFlag, timeoutMs, ac });
+  } finally {
+    cleanup();
   }
-  return { status: resp.status, headers: headersToObject(resp.headers), json, text };
 }
 
 export async function openUpstreamStream(url, {
@@ -166,10 +222,25 @@ export async function openUpstreamStream(url, {
   headers = {},
   body = null,
   timeoutMs = 120000,
+  streamIdleTimeoutMs = null,
   signal = null,
   providerId = 'provider',
+  maxResponseBytes = 8 * 1024 * 1024,
 } = {}) {
-  const { ac, timeoutFlag, cleanup: clearAbort } = makeAbort({ signal, timeoutMs, providerId });
+  if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new ProviderError('provider_timeout_config_invalid', `invalid timeoutMs for provider ${providerId}`, {
+      status: 500, providerId,
+    });
+  }
+  const idleMs = streamIdleTimeoutMs === null || streamIdleTimeoutMs === undefined
+    ? timeoutMs
+    : Number(streamIdleTimeoutMs);
+  if (!Number.isFinite(idleMs) || idleMs <= 0) {
+    throw new ProviderError('provider_timeout_config_invalid', `invalid streamIdleTimeoutMs for provider ${providerId}`, {
+      status: 500, providerId,
+    });
+  }
+  const { ac, timeoutFlag, cleanup: clearHeaderAbort } = makeAbort({ signal, timeoutMs, providerId });
   let resp;
   try {
     resp = await fetch(url, {
@@ -180,50 +251,111 @@ export async function openUpstreamStream(url, {
       redirect: 'manual',
     });
   } catch (err) {
-    clearAbort();
+    clearHeaderAbort();
     throw classifyNetworkError(err, { providerId, signal, timeoutFlag, timeoutMs, ac });
   }
-  // Once response headers arrive, streaming requests stay open until the
-  // client cancels or the stream ends; the header timeout is cleared.
-  clearAbort();
-  if (!resp.ok) {
-    let text = '';
-    try { text = await resp.text(); } catch {}
-    throw classifyHttpError(resp.status, text, providerId);
+  // Header timeout is done; streaming uses an idle timeout instead of a total
+  // duration so long, steadily-producing generations are not cut off.
+  clearHeaderAbort();
+  const onExternalAbort = () => {
+    try { ac.abort(clientCancelledError(providerId)); } catch {}
+  };
+  if (signal) {
+    if (signal.aborted) onExternalAbort();
+    else signal.addEventListener('abort', onExternalAbort, { once: true });
   }
+
+  if (!resp.ok) {
+    let readTimeoutFlag = false;
+    const timer = setTimeout(() => {
+      readTimeoutFlag = true;
+      try { ac.abort(timeoutError(providerId, timeoutMs)); } catch {}
+    }, timeoutMs);
+    timer.unref?.();
+    try {
+      const text = await readLimitedBody(resp, {
+        maxResponseBytes, providerId, signal: ac.signal, context: 'error ',
+      });
+      throw classifyHttpError(resp.status, text, providerId);
+    } catch (err) {
+      if (err instanceof ProviderError) throw err;
+      if (readTimeoutFlag || ac.signal.aborted) {
+        throw timeoutError(providerId, timeoutMs);
+      }
+      throw classifyNetworkError(err, { providerId, signal, timeoutFlag, timeoutMs, ac });
+    } finally {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+
   let finished = false;
+  let reader = null;
+  let idleTimer = null;
+  let idleTimeoutFired = false;
+  const clearIdle = () => {
+    if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+  };
+  const armIdle = () => {
+    clearIdle();
+    idleTimer = setTimeout(() => {
+      idleTimeoutFired = true;
+      const err = timeoutError(providerId, idleMs, `stream idle timeout after ${idleMs}ms`);
+      try { ac.abort(err); } catch {}
+      try { reader?.cancel(err).catch(() => {}); } catch {}
+    }, idleMs);
+    idleTimer.unref?.();
+  };
   const cleanup = () => {
     if (finished) return;
     finished = true;
-    if (signal) signal.removeEventListener('abort', onAbort);
+    clearIdle();
+    if (signal) signal.removeEventListener('abort', onExternalAbort);
+    try { reader?.releaseLock?.(); } catch {}
   };
-  const onAbort = () => {
-    try { ac.abort(new ProviderError('client_cancelled', 'request cancelled by client', { status: 499, providerId })); } catch {}
+  const streamAbortError = () => {
+    if (idleTimeoutFired) return timeoutError(providerId, idleMs, `stream idle timeout after ${idleMs}ms`);
+    if (signal?.aborted) return clientCancelledError(providerId);
+    if (ac.signal.reason instanceof ProviderError) return ac.signal.reason;
+    return clientCancelledError(providerId);
   };
-  if (signal) {
-    if (signal.aborted) onAbort();
-    else signal.addEventListener('abort', onAbort, { once: true });
-  }
-  const statusCode = resp.status;
-  const responseHeaders = headersToObject(resp.headers);
+
   async function* iterateBody() {
+    if (!resp.body) { cleanup(); return; }
+    reader = resp.body.getReader();
     try {
-      if (!resp.body) return;
-      for await (const chunk of resp.body) {
-        if (ac.signal.aborted) throw ac.signal.reason || new ProviderError('client_cancelled', 'request cancelled', { status: 499, providerId });
-        yield Buffer.from(chunk);
+      for (;;) {
+        if (idleTimeoutFired || ac.signal.aborted || signal?.aborted) throw streamAbortError();
+        armIdle();
+        let result;
+        try {
+          result = await reader.read();
+        } catch (err) {
+          if (idleTimeoutFired || ac.signal.aborted || signal?.aborted) throw streamAbortError();
+          throw classifyNetworkError(err, { providerId, signal, timeoutFlag, timeoutMs, ac });
+        } finally {
+          clearIdle();
+        }
+        if (idleTimeoutFired || ac.signal.aborted || signal?.aborted) throw streamAbortError();
+        if (result.done) break;
+        yield Buffer.from(result.value);
       }
+      if (idleTimeoutFired || ac.signal.aborted || signal?.aborted) throw streamAbortError();
     } finally {
       cleanup();
     }
   }
+
   return {
-    statusCode,
-    headers: responseHeaders,
+    statusCode: resp.status,
+    headers: headersToObject(resp.headers),
     body: iterateBody(),
     cancel(reason = 'cancelled') {
+      const err = clientCancelledError(providerId);
+      err.message = `request cancelled by client${reason ? `: ${reason}` : ''}`;
+      try { ac.abort(err); } catch {}
+      try { reader?.cancel(err).catch(() => {}); } catch {}
       cleanup();
-      try { ac.abort(new ProviderError('client_cancelled', String(reason), { status: 499, providerId })); } catch {}
     },
   };
 }

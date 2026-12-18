@@ -84,6 +84,7 @@ export class AzureOpenAIProvider extends OpenAICompatibleProvider {
       headers,
       body,
       timeoutMs: this.config.timeoutMs || 120000,
+      streamIdleTimeoutMs: this.config.streamIdleTimeoutMs || this.config.timeoutMs || 120000,
       signal,
       providerId: this.id,
     });

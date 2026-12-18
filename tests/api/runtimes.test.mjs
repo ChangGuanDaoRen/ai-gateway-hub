@@ -417,7 +417,7 @@ test('runtimes: offline disconnect, failed reconnect and recovery after server r
   const port = mockPort;
   await stopMock();
   const fail = await adminFetch('/api/gateway/runtimes/ollama-local/connect', { method: 'POST', body: {} });
-  assert.equal(fail.status, 200);
+  assert.equal(fail.status, 502);
   const fj = await fail.json();
   assert.equal(fj.ok, false);
   assert.equal(fj.provider.runtimeConnected, false);

@@ -9,6 +9,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { atomicWriteFile, atomicWriteJsonFile } from './atomic-file.mjs';
 
 export class ProviderSecretError extends Error {
   constructor(code, message) {
@@ -114,9 +115,10 @@ function decryptValue(stored) {
 }
 
 export class ProviderSecrets {
-  constructor({ root, file = 'data/provider-secrets.json' } = {}) {
+  constructor({ root, file = 'data/provider-secrets.json', fsImpl = fs } = {}) {
     this.root = root || process.cwd();
     this.file = path.resolve(this.root, file);
+    this._fs = fsImpl;
     this._data = null;
     this._cache = new Map();
   }
@@ -124,16 +126,17 @@ export class ProviderSecrets {
   _load() {
     if (this._data) return this._data;
     try {
-      if (!fs.existsSync(this.file)) {
+      if (!this._fs.existsSync(this.file)) {
         this._data = { version: 1, entries: {} };
         return this._data;
       }
-      const parsed = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+      const parsed = JSON.parse(this._fs.readFileSync(this.file, 'utf8'));
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         throw new Error('secret store must be a JSON object');
       }
       const entries = parsed.entries && typeof parsed.entries === 'object' && !Array.isArray(parsed.entries)
-        ? parsed.entries : {};
+        ? parsed.entries : null;
+      if (!entries) throw new Error('secret store entries must be an object');
       this._data = { version: 1, entries: { ...entries } };
       return this._data;
     } catch (err) {
@@ -141,12 +144,58 @@ export class ProviderSecrets {
     }
   }
 
-  _persist() {
+  _writeData(data) {
+    const payload = { version: 1, entries: { ...data.entries } };
+    try {
+      return atomicWriteJsonFile(this.file, payload, {
+        fsImpl: this._fs,
+        mode: 0o600,
+        backup: true,
+        backupLabel: 'bak',
+        validate: (parsed) => {
+          if (!parsed.entries || typeof parsed.entries !== 'object' || Array.isArray(parsed.entries)) {
+            throw new Error('persisted secret entries missing');
+          }
+        },
+      });
+    } catch (err) {
+      throw new ProviderSecretError('SECRET_PERSIST_FAILED', `cannot persist encrypted secret store: ${err.message}`);
+    }
+  }
+
+  snapshotRaw() {
     const data = this._load();
-    fs.mkdirSync(path.dirname(this.file), { recursive: true });
-    const tmp = `${this.file}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
-    fs.renameSync(tmp, this.file);
+    return {
+      existed: this._fs.existsSync(this.file),
+      data: { version: 1, entries: { ...data.entries } },
+      cache: new Map(this._cache),
+    };
+  }
+
+  restoreRaw(snapshot) {
+    if (!snapshot || !snapshot.data || typeof snapshot.data.entries !== 'object') {
+      throw new ProviderSecretError('SECRET_ROLLBACK_FAILED', 'invalid secret store rollback snapshot');
+    }
+    try {
+      if (snapshot.existed) {
+        atomicWriteJsonFile(this.file, snapshot.data, {
+          fsImpl: this._fs,
+          mode: 0o600,
+          backup: false,
+          validate: (parsed) => {
+            if (!parsed.entries || typeof parsed.entries !== 'object' || Array.isArray(parsed.entries)) {
+              throw new Error('rollback entries missing');
+            }
+          },
+        });
+      } else if (this._fs.existsSync(this.file)) {
+        this._fs.rmSync(this.file, { force: true });
+      }
+      this._data = { version: 1, entries: { ...snapshot.data.entries } };
+      this._cache = new Map(snapshot.cache);
+    } catch (err) {
+      throw new ProviderSecretError('SECRET_ROLLBACK_FAILED', `cannot restore encrypted secret store: ${err.message}`);
+    }
   }
 
   has(name) {
@@ -172,19 +221,23 @@ export class ProviderSecrets {
       throw new ProviderSecretError('SECRET_NAME_INVALID', 'secret name may contain letters, digits, dot, underscore and hyphen');
     }
     const encrypted = encryptValue(value);
-    const data = this._load();
-    data.entries[key] = encrypted;
+    const current = this._load();
+    const nextData = { version: 1, entries: { ...current.entries, [key]: encrypted } };
+    this._writeData(nextData);
+    this._data = nextData;
     this._cache.set(key, value);
-    this._persist();
   }
 
   delete(name) {
-    const data = this._load();
+    const current = this._load();
     const key = String(name || '');
-    if (!Object.prototype.hasOwnProperty.call(data.entries, key)) return false;
-    delete data.entries[key];
+    if (!Object.prototype.hasOwnProperty.call(current.entries, key)) return false;
+    const entries = { ...current.entries };
+    delete entries[key];
+    const nextData = { version: 1, entries };
+    this._writeData(nextData);
+    this._data = nextData;
     this._cache.delete(key);
-    this._persist();
     return true;
   }
 
@@ -211,19 +264,23 @@ export class ProviderSecrets {
     const names = Object.keys(flat).sort().map((k) => `${prefix}.${k}`);
     let backupPath = null;
     if (apply) {
-      if (backup && fs.existsSync(this.file)) {
-        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-        backupPath = `${this.file}.bak-${stamp}`;
-        fs.copyFileSync(this.file, backupPath);
-      }
-      const data = this._load();
+      const current = this._load();
+      const nextEntries = { ...current.entries };
+      const nextCache = new Map(this._cache);
       for (const [k, v] of Object.entries(flat)) {
         const name = `${prefix}.${k}`;
-        data.entries[name] = encryptValue(v);
-        this._cache.set(name, v);
+        nextEntries[name] = encryptValue(v);
+        nextCache.set(name, v);
       }
-      this._persist();
+      if (backup && this._fs.existsSync(this.file)) {
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        backupPath = `${this.file}.bak-${stamp}`;
+        this._fs.copyFileSync(this.file, backupPath);
+      }
+      const nextData = { version: 1, entries: nextEntries };
+      this._writeData(nextData);
+      this._data = nextData;
+      this._cache = nextCache;
     }
     return { applied: Boolean(apply), count: names.length, names, backupPath };
-  }
-}
+  }}

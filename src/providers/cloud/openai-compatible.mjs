@@ -162,6 +162,7 @@ export class OpenAICompatibleProvider extends BaseProvider {
       headers,
       body,
       timeoutMs: this.config.timeoutMs || this.preset.timeoutMs || 120000,
+      streamIdleTimeoutMs: this.config.streamIdleTimeoutMs || this.config.timeoutMs || this.preset.timeoutMs || 120000,
       signal,
       providerId: this.id,
     });

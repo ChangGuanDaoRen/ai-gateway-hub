@@ -113,6 +113,7 @@ export class LocalRuntimeBase extends BaseProvider {
       headers,
       body,
       timeoutMs: this.config.timeoutMs || 120000,
+      streamIdleTimeoutMs: this.config.streamIdleTimeoutMs || this.config.timeoutMs || 120000,
       signal,
       providerId: this.id,
     });

@@ -20,7 +20,9 @@ fs.mkdirSync(path.join(ROOT, 'data'), { recursive: true });
 if (!fs.existsSync(secretFile)) {
   const secrets = {
     gatewayApiKey: rand('gw'),
-    adminPassword: rand('admin'),
+    // Default administrator password is explicitly 'admin' for first install.
+    // README documents the risk; operators should change it in data/secrets.json.
+    adminPassword: 'admin',
     workerKeys: {
       workbuddy: rand('wb'),
       qoder: rand('qd'),
@@ -29,7 +31,7 @@ if (!fs.existsSync(secretFile)) {
     },
   };
   fs.writeFileSync(secretFile, JSON.stringify(secrets, null, 2), { encoding: 'utf8', mode: 0o600 });
-  console.log('created data/secrets.json (values not printed)');
+  console.log('created data/secrets.json (default admin password is admin; change it after first install; values not printed)');
 } else {
   console.log('kept existing data/secrets.json');
 }

@@ -3,23 +3,26 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { BaseWorker } from './base-worker.mjs';
 import { RingLog, redactString } from '../security/redaction.mjs';
+import { atomicWriteJsonFile } from '../security/atomic-file.mjs';
 
 export class WorkerManager {
-  constructor(config, { root, secretStore, limits = {}, onEvent = () => {}, gatewayUrl = () => null }) {
+  constructor(config, { root, secretStore, limits = {}, onEvent = () => {}, gatewayUrl = () => null, fsImpl = fs }) {
     this.root = root;
     this.config = config;
     this.limits = limits;
     this.workers = new Map();
     this.events = new RingLog(limits.maxLogLines || 200);
     this._externalOnEvent = onEvent;
+    this._fs = fsImpl;
     this.stateFile = path.resolve(this.root, config.storage?.workerStateFile || 'data/worker-state.json');
+    this._stateFileError = null;
     this._autoStartOverrides = this._loadStateOverrides();
     for (const wcfg of config.workers || []) {
       if (!wcfg || !wcfg.id) throw new Error('worker config requires id');
       if (this.workers.has(wcfg.id)) throw new Error(`duplicate worker id: ${wcfg.id}`);
       const effectiveConfig = { ...wcfg };
       const override = this._autoStartOverrides[wcfg.id];
-      if (override && typeof override.autoStart === 'boolean') {
+      if (!this._stateFileError && override && typeof override.autoStart === 'boolean') {
         effectiveConfig.autoStart = override.autoStart;
       }
       const worker = new BaseWorker(effectiveConfig, {
@@ -33,27 +36,64 @@ export class WorkerManager {
     }
   }
 
+  _setStateError(code, message) {
+    this._stateFileError = { code, message: redactString(message) };
+    this.events.push(`[workers] state file unreadable (${code}): ${this._stateFileError.message}; writes disabled`);
+  }
+
   _loadStateOverrides() {
+    this._stateFileError = null;
     try {
-      if (!fs.existsSync(this.stateFile)) return {};
-      const parsed = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
-      return parsed && typeof parsed === 'object' && parsed.workers && typeof parsed.workers === 'object'
-        ? parsed.workers : {};
+      if (!this._fs.existsSync(this.stateFile)) return {};
+      const raw = this._fs.readFileSync(this.stateFile, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+          || !parsed.workers || typeof parsed.workers !== 'object' || Array.isArray(parsed.workers)) {
+        throw new Error('state file must contain a workers object');
+      }
+      const out = {};
+      for (const [id, value] of Object.entries(parsed.workers)) {
+        if (!value || typeof value !== 'object' || Array.isArray(value)
+            || typeof value.autoStart !== 'boolean') {
+          throw new Error(`worker state entry ${id} must contain boolean autoStart`);
+        }
+        out[id] = { autoStart: value.autoStart };
+      }
+      return out;
     } catch (err) {
-      this.events.push(`[workers] state file unreadable: ${err.message}`);
+      this._setStateError('WORKER_STATE_UNREADABLE', err.message);
       return {};
     }
   }
 
-  _persistStateOverrides() {
+  stateStatus() {
+    const exists = this._fs.existsSync(this.stateFile);
+    return {
+      file: this.stateFile,
+      exists,
+      state: this._stateFileError ? 'unreadable' : (exists ? 'ok' : 'missing'),
+      error: this._stateFileError ? { ...this._stateFileError } : null,
+    };
+  }
+
+  _persistStateOverrides(overrides) {
     try {
-      fs.mkdirSync(path.dirname(this.stateFile), { recursive: true });
-      const payload = { version: 1, updatedAt: new Date().toISOString(), workers: this._autoStartOverrides };
-      const tmp = `${this.stateFile}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-      fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf8');
-      fs.renameSync(tmp, this.stateFile);
+      const payload = { version: 1, updatedAt: new Date().toISOString(), workers: overrides };
+      atomicWriteJsonFile(this.stateFile, payload, {
+        fsImpl: this._fs,
+        mode: 0o600,
+        backup: true,
+        backupLabel: 'bak',
+        validate: (parsed) => {
+          if (!parsed.workers || typeof parsed.workers !== 'object' || Array.isArray(parsed.workers)) {
+            throw new Error('persisted workers map missing');
+          }
+        },
+      });
     } catch (err) {
-      this.events.push(`[workers] state persist failed: ${redactString(err.message)}`);
+      const wrapped = new Error(`cannot persist worker state: ${err.message}`);
+      wrapped.code = 'WORKER_STATE_PERSIST_FAILED';
+      throw wrapped;
     }
   }
 
@@ -102,11 +142,29 @@ export class WorkerManager {
 
   setAutoStart(id, autoStart) {
     const worker = this.get(id);
-    const enabled = Boolean(autoStart);
-    worker.setAutoStart(enabled);
-    this._autoStartOverrides[id] = { autoStart: enabled };
-    this._persistStateOverrides();
-    this.events.push(`[${id}] autoStart=${enabled}`);
+    if (typeof autoStart !== 'boolean') {
+      const err = new Error('autoStart must be a JSON boolean');
+      err.code = 'WORKER_STATE_INVALID';
+      throw err;
+    }
+    if (this._stateFileError) {
+      const err = new Error(`worker state file is unreadable (${this._stateFileError.message}); refusing to overwrite it`);
+      err.code = 'WORKER_STATE_UNREADABLE';
+      throw err;
+    }
+    const previousOverrides = this._autoStartOverrides;
+    const previousAutoStart = worker.autoStart;
+    const nextOverrides = { ...previousOverrides, [id]: { autoStart } };
+    this._persistStateOverrides(nextOverrides);
+    try {
+      this._autoStartOverrides = nextOverrides;
+      worker.setAutoStart(autoStart);
+    } catch (err) {
+      this._autoStartOverrides = previousOverrides;
+      worker.setAutoStart(previousAutoStart);
+      throw err;
+    }
+    this.events.push(`[${id}] autoStart=${autoStart}`);
     return worker.status();
   }
 

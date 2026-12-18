@@ -18,7 +18,11 @@ function timeoutSignal(ms) {
 }
 
 export class BaseWorker {
-  constructor(config, { root, secretStore, limits = {}, onEvent = () => {}, gatewayUrl = () => null }) {
+  constructor(config, {
+    root, secretStore, limits = {}, onEvent = () => {}, gatewayUrl = () => null,
+    captureIdentity = captureWorkerIdentity, checkIdentity = checkWorkerIdentity,
+    stopVerified = stopVerifiedWorker, isAlive = isProcessAlive,
+  }) {
     this.config = config;
     this.id = config.id;
     this.displayName = config.displayName || config.id;
@@ -28,6 +32,10 @@ export class BaseWorker {
     this.onEvent = onEvent;
     this.gatewayUrl = gatewayUrl;
     this.adapter = getAdapter(config);
+    this._captureIdentity = captureIdentity;
+    this._checkIdentity = checkIdentity;
+    this._stopVerified = stopVerified;
+    this._isAlive = isAlive;
     this.enabled = config.enabled !== false;
     this.autoStart = config.autoStart === true;
     this._desiredState = this.autoStart ? 'running' : 'stopped';
@@ -252,10 +260,39 @@ export class BaseWorker {
       this._startedAt = new Date().toISOString();
       this._setState({ process: 'running', ipc: 'ready', api: 'unknown', version: this._version, lastError: null });
       try {
-        this._identity = await captureWorkerIdentity(client.pid);
+        this._identity = await this._captureIdentity(client.pid);
       } catch (err) {
         this._identity = null;
-        this._log(`identity capture failed: ${err.message}`);
+        this._log(`identity capture failed: ${err.message}; cleaning up the directly spawned child`);
+        let stillAlive = false;
+        try { client.kill('SIGTERM'); } catch {}
+        await new Promise((r) => setTimeout(r, 250));
+        stillAlive = this._isAlive(client.pid);
+        if (stillAlive) {
+          try { client.kill('SIGKILL'); } catch {}
+          await new Promise((r) => setTimeout(r, 250));
+          stillAlive = this._isAlive(client.pid);
+        }
+        try { this._manager?.close(); } catch {}
+        try { client.close({ timeoutMs: 100 }); } catch {}
+        this._manager = null;
+        if (stillAlive) {
+          this._pid = client.pid;
+          this._client = client;
+          this._setState({
+            process: 'failed', ipc: 'error', api: 'error',
+            lastError: `identity capture failed and child pid=${client.pid} did not exit after SIGKILL`,
+          });
+        } else {
+          this._client = null;
+          this._pid = null;
+          this._setState({
+            process: 'failed', ipc: 'error', api: 'error',
+            lastError: `identity capture failed: ${err.message}; child cleaned up`,
+          });
+        }
+        this._log(`start failed: ${this._lastError}`);
+        return this.status();
       }
       await this.checkHealth();
       this._restartAttempts = 0;
@@ -267,10 +304,26 @@ export class BaseWorker {
       this._setState({ process: 'failed', ipc: 'error', api: 'error', lastError: redactString(msg) });
       this._log(`start failed: ${msg}`);
       try { this._manager?.close(); } catch {}
-      try { await client.close({ timeoutMs: 500 }); } catch {}
-      this._client = null;
+      try { await client.close({ timeoutMs: 500, beforeKill: async () => true }); } catch {}
+      let stillAlive = false;
+      if (client.pid) {
+        await new Promise((r) => setTimeout(r, 100));
+        stillAlive = this._isAlive(client.pid);
+        if (stillAlive) {
+          try { client.kill('SIGKILL'); } catch {}
+          await new Promise((r) => setTimeout(r, 250));
+          stillAlive = this._isAlive(client.pid);
+        }
+      }
       this._manager = null;
-      this._pid = null;
+      if (stillAlive) {
+        this._client = client;
+        this._pid = client.pid;
+        this._setState({ process: 'failed', ipc: 'error', api: 'error', lastError: redactString(`${msg} | pid=${client.pid} still alive`) });
+      } else {
+        this._client = null;
+        this._pid = null;
+      }
       return this.status();
     }
   }
@@ -401,13 +454,21 @@ export class BaseWorker {
   async stop() {
     if (this._restartTimer) { clearTimeout(this._restartTimer); this._restartTimer = null; }
     this._desiredState = 'stopped';
-    if (this._process === 'stopped' || this._process === 'failed') {
-      if (this._process === 'failed') {
+    if (this._process === 'stopped') {
+      return this.status();
+    }
+    if (this._process === 'failed') {
+      if (this._pid && this._isAlive(this._pid)) {
+        // Failed state may still own a live direct child (e.g. identity capture
+        // or stop failure). Fall through to the normal stop cleanup path.
+        this._stopping = false;
+      } else {
         this._pid = null;
         this._identity = null;
+        this._client = null;
         this._setState({ process: 'stopped', ipc: 'disconnected', api: 'unknown', routes: { ...this._routes, state: 'unknown' } });
+        return this.status();
       }
-      return this.status();
     }
     if (this._process === 'stopping') return this.status();
     const wasRunning = this._process === 'running';
@@ -428,7 +489,7 @@ export class BaseWorker {
               this._log('refusing to kill worker: no captured process identity');
               return false;
             }
-            const check = await checkWorkerIdentity(identity);
+            const check = await this._checkIdentity(identity);
             if (!check.ok) {
               this._log(`refusing to kill worker: identity check failed (${check.reason})`);
               this._lastError = `stop refused: process identity ${check.reason}`;
@@ -444,35 +505,54 @@ export class BaseWorker {
     let alive = false;
     if (pid) {
       await new Promise((r) => setTimeout(r, 120));
-      alive = isProcessAlive(pid);
+      alive = this._isAlive(pid);
+      if (alive && !identity && client && client.pid === pid) {
+        try { client.kill('SIGTERM'); } catch {}
+        await new Promise((r) => setTimeout(r, 300));
+        alive = this._isAlive(pid);
+        if (alive) {
+          try { client.kill('SIGKILL'); } catch {}
+          await new Promise((r) => setTimeout(r, 300));
+          alive = this._isAlive(pid);
+        }
+      }
       if (alive && identity) {
-        const check = await checkWorkerIdentity(identity);
+        const check = await this._checkIdentity(identity);
         if (check.ok) {
-          const term = await stopVerifiedWorker(identity, { timeoutMs: 2000 });
+          let term = await this._stopVerified(identity, { timeoutMs: 2000 });
+          if (!term.ok && term.reason === 'still_alive') {
+            const killCheck = await this._checkIdentity(identity);
+            if (killCheck.ok) term = await this._stopVerified(identity, { timeoutMs: 1500, signal: 'SIGKILL' });
+          }
           if (term.ok) alive = false;
         }
       }
     }
-    this._client = null;
     this._manager = null;
-    this._identity = null;
     if (alive) {
+      // Keep the child handle + captured identity so the admin can retry stop
+      // or Gateway shutdown can force cleanup; never pretend stopped.
+      this._pid = pid;
+      this._identity = identity || null;
       this._setState({
         process: 'failed',
         ipc: 'error',
         api: 'error',
         lastError: this._lastError || 'worker process still alive after stop attempt',
       });
-    } else {
-      this._pid = null;
-      this._setState({
-        process: 'stopped',
-        ipc: 'disconnected',
-        api: 'unknown',
-        routes: { ...this._routes, state: 'unknown' },
-      });
-      if (wasRunning) this._log('stopped');
+      this._stopping = false;
+      return this.status();
     }
+    this._client = null;
+    this._identity = null;
+    this._pid = null;
+    this._setState({
+      process: 'stopped',
+      ipc: 'disconnected',
+      api: 'unknown',
+      routes: { ...this._routes, state: 'unknown' },
+    });
+    if (wasRunning) this._log('stopped');
     this._stopping = false;
     return this.status();
   }

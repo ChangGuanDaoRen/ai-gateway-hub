@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { AUTH_TYPES, getPreset, defaultBaseUrlForPreset, knownBaseUrlsForPreset } from './provider-registry.mjs';
 import { normalizeProtocols } from '../routing/protocol-capabilities.mjs';
+import { atomicWriteFile, atomicWriteJsonFile } from '../security/atomic-file.mjs';
 
 export class ProviderConfigError extends Error {
   constructor(code, message) {
@@ -17,6 +18,22 @@ export const PROVIDER_KINDS = Object.freeze(['cloud-api', 'local-runtime']);
 const PROVIDER_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const FORBIDDEN_SECRET_FIELDS = ['apiKey', 'api_key', 'key', 'token', 'password', 'secret', 'secretValue', 'authorization'];
 const AUTH_HEADER_NAMES = new Set(['authorization', 'x-api-key', 'api-key', 'proxy-authorization']);
+
+function strictBool(value, field) {
+  if (typeof value !== 'boolean') {
+    throw new ProviderConfigError('PROVIDER_CONFIG_INVALID', `${field} must be a JSON boolean`);
+  }
+  return value;
+}
+
+function strictNumber(value, field, { min, max } = {}) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new ProviderConfigError('PROVIDER_CONFIG_INVALID', `${field} must be a finite number`);
+  }
+  if (min !== undefined && value < min) throw new ProviderConfigError('PROVIDER_CONFIG_INVALID', `${field} must be >= ${min}`);
+  if (max !== undefined && value > max) throw new ProviderConfigError('PROVIDER_CONFIG_INVALID', `${field} must be <= ${max}`);
+  return value;
+}
 
 export function isLoopbackHostname(hostname) {
   const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
@@ -136,6 +153,16 @@ function pickAllowedInput(input) {
       }
     }
   }
+  if (Object.prototype.hasOwnProperty.call(input, 'enabled')) strictBool(input.enabled, 'enabled');
+  if (Object.prototype.hasOwnProperty.call(input, 'autoStart')) strictBool(input.autoStart, 'autoStart');
+  if (input.hosting !== undefined && input.hosting !== null) {
+    if (typeof input.hosting !== 'object' || Array.isArray(input.hosting)) {
+      throw new ProviderConfigError('PROVIDER_CONFIG_INVALID', 'hosting must be an object');
+    }
+    if (Object.prototype.hasOwnProperty.call(input.hosting, 'enabled')) {
+      strictBool(input.hosting.enabled, 'hosting.enabled');
+    }
+  }
 }
 
 
@@ -148,7 +175,9 @@ function normalizeHosting(input, baseHosting, { id, kind, presetId }) {
         `hosting config must not contain plaintext field "${key}"; use hosting.envRefs`);
     }
   }
-  const enabled = src.enabled !== undefined ? Boolean(src.enabled) : Boolean(base.enabled);
+  const enabled = src.enabled !== undefined
+    ? strictBool(src.enabled, 'hosting.enabled')
+    : Boolean(base.enabled);
   const command = String(src.command ?? base.command ?? '').trim();
   const argsRaw = src.args !== undefined ? src.args : base.args;
   if (argsRaw !== undefined && !Array.isArray(argsRaw)) {
@@ -191,14 +220,10 @@ function normalizeHosting(input, baseHosting, { id, kind, presetId }) {
     }
     envRefs[name] = ref;
   }
-  const readyTimeoutMs = Number(src.readyTimeoutMs ?? base.readyTimeoutMs ?? 30000);
-  if (!Number.isFinite(readyTimeoutMs) || readyTimeoutMs < 1000 || readyTimeoutMs > 600000) {
-    throw new ProviderConfigError('PROVIDER_CONFIG_INVALID', 'hosting.readyTimeoutMs must be between 1000 and 600000');
-  }
-  const stopTimeoutMs = Number(src.stopTimeoutMs ?? base.stopTimeoutMs ?? 5000);
-  if (!Number.isFinite(stopTimeoutMs) || stopTimeoutMs < 500 || stopTimeoutMs > 60000) {
-    throw new ProviderConfigError('PROVIDER_CONFIG_INVALID', 'hosting.stopTimeoutMs must be between 500 and 60000');
-  }
+  const readyTimeoutMsRaw = src.readyTimeoutMs ?? base.readyTimeoutMs ?? 30000;
+  const readyTimeoutMs = strictNumber(readyTimeoutMsRaw, 'hosting.readyTimeoutMs', { min: 1000, max: 600000 });
+  const stopTimeoutMsRaw = src.stopTimeoutMs ?? base.stopTimeoutMs ?? 5000;
+  const stopTimeoutMs = strictNumber(stopTimeoutMsRaw, 'hosting.stopTimeoutMs', { min: 500, max: 60000 });
   if (enabled && !command) {
     throw new ProviderConfigError('PROVIDER_CONFIG_INVALID', `provider ${id}: hosting.command is required when hosting is enabled`);
   }
@@ -218,6 +243,8 @@ function normalizeHosting(input, baseHosting, { id, kind, presetId }) {
   };
 }
 
+function config0StreamIdleDefault(timeoutMs) { return timeoutMs; }
+
 export function normalizeProviderConfig(input, { existing = null, preset: presetOverride = null, reservedIds = [] } = {}) {
   pickAllowedInput(input);
   const base = existing || {};
@@ -236,8 +263,12 @@ export function normalizeProviderConfig(input, { existing = null, preset: preset
     throw new ProviderConfigError('PROVIDER_CONFIG_INVALID', `provider kind ${kind} does not match preset kind ${preset.kind}`);
   }
   const displayName = String(input.displayName ?? base.displayName ?? preset.displayName).trim() || preset.displayName;
-  const enabled = input.enabled !== undefined ? Boolean(input.enabled) : (base.enabled !== undefined ? Boolean(base.enabled) : true);
-  const autoStart = input.autoStart !== undefined ? Boolean(input.autoStart) : (base.autoStart !== undefined ? Boolean(base.autoStart) : false);
+  const enabled = input.enabled !== undefined
+    ? strictBool(input.enabled, 'enabled')
+    : (base.enabled !== undefined ? Boolean(base.enabled) : true);
+  const autoStart = input.autoStart !== undefined
+    ? strictBool(input.autoStart, 'autoStart')
+    : (base.autoStart !== undefined ? Boolean(base.autoStart) : false);
   const hostingInput = input.hosting !== undefined ? input.hosting : base.hosting;
   const hosting = normalizeHosting(hostingInput, base.hosting, { id, kind, presetId: preset.id });
 
@@ -324,10 +355,10 @@ export function normalizeProviderConfig(input, { existing = null, preset: preset
     preset,
   );
   const timeoutRaw = input.timeoutMs ?? base.timeoutMs ?? preset.timeoutMs ?? 120000;
-  const timeoutMs = Number(timeoutRaw);
-  if (!Number.isFinite(timeoutMs) || timeoutMs < 1000 || timeoutMs > 600000) {
-    throw new ProviderConfigError('PROVIDER_CONFIG_INVALID', 'timeoutMs must be between 1000 and 600000');
-  }
+  const timeoutMs = strictNumber(timeoutRaw, 'timeoutMs', { min: 1000, max: 600000 });
+  const streamIdleRaw = input.streamIdleTimeoutMs ?? base.streamIdleTimeoutMs
+    ?? (config0StreamIdleDefault(timeoutMs));
+  const streamIdleTimeoutMs = strictNumber(streamIdleRaw, 'streamIdleTimeoutMs', { min: 1000, max: 600000 });
 
   const config = {
     id,
@@ -344,6 +375,7 @@ export function normalizeProviderConfig(input, { existing = null, preset: preset
     modelDiscovery: { mode: discoveryMode, path: discoveryPath },
     manualModels,
     timeoutMs,
+    streamIdleTimeoutMs,
   };
   if (preset.id === 'dashscope') {
     config.region = region;
@@ -359,25 +391,76 @@ export function normalizeProviderConfig(input, { existing = null, preset: preset
   return config;
 }
 
-export function loadProviderConfigFile(file) {
+export function loadProviderConfigFile(file, { fsImpl = fs } = {}) {
   try {
-    if (!fs.existsSync(file)) return { version: 1, providers: [] };
-    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!fsImpl.existsSync(file)) return { version: 1, providers: [], state: 'missing' };
+    const text = fsImpl.readFileSync(file, 'utf8');
+    const parsed = JSON.parse(text);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new ProviderConfigError('PROVIDER_CONFIG_UNREADABLE', 'provider config file must contain a JSON object');
     }
-    const providers = Array.isArray(parsed.providers) ? parsed.providers : [];
-    return { version: 1, providers };
+    if (!Array.isArray(parsed.providers)) {
+      throw new ProviderConfigError('PROVIDER_CONFIG_UNREADABLE', 'provider config file must contain a providers array');
+    }
+    return { version: 1, providers: parsed.providers, state: 'ok' };
   } catch (err) {
     if (err instanceof ProviderConfigError) throw err;
     throw new ProviderConfigError('PROVIDER_CONFIG_UNREADABLE', `cannot read provider config: ${err.message}`);
   }
 }
 
-export function saveProviderConfigFile(file, providers) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const payload = { version: 1, providers };
-  const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-  fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf8');
-  fs.renameSync(tmp, file);
+export function saveProviderConfigFile(file, providers, {
+  fsImpl = fs, invalidRecords = [], backup = true, backupLabel = 'config-bak',
+} = {}) {
+  if (!Array.isArray(providers)) {
+    throw new ProviderConfigError('PROVIDER_CONFIG_INVALID', 'providers must be an array');
+  }
+  const payload = {
+    version: 1,
+    providers: [...providers, ...(Array.isArray(invalidRecords) ? invalidRecords : [])],
+  };
+  try {
+    return atomicWriteJsonFile(file, payload, {
+      fsImpl,
+      mode: 0o600,
+      backup,
+      backupLabel,
+      validate: (parsed) => {
+        if (!Array.isArray(parsed.providers)) throw new Error('persisted providers array missing');
+      },
+    });
+  } catch (err) {
+    if (err instanceof ProviderConfigError) throw err;
+    throw new ProviderConfigError('PROVIDER_CONFIG_WRITE_FAILED', `cannot write provider config: ${err.message}`);
+  }
+}
+
+export function snapshotProviderConfigFile(file, { fsImpl = fs } = {}) {
+  const existed = fsImpl.existsSync(file);
+  if (!existed) return { existed: false, text: null };
+  try {
+    return { existed: true, text: fsImpl.readFileSync(file, 'utf8') };
+  } catch (err) {
+    throw new ProviderConfigError('PROVIDER_CONFIG_UNREADABLE', `cannot snapshot provider config: ${err.message}`);
+  }
+}
+
+export function restoreProviderConfigSnapshot(file, snapshot, { fsImpl = fs } = {}) {
+  try {
+    if (!snapshot?.existed) {
+      if (fsImpl.existsSync(file)) fsImpl.rmSync(file, { force: true });
+      return;
+    }
+    atomicWriteFile(file, snapshot.text, {
+      fsImpl,
+      mode: 0o600,
+      backup: false,
+      validate: (text) => {
+        const parsed = JSON.parse(text);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('invalid config JSON');
+      },
+    });
+  } catch (err) {
+    throw new ProviderConfigError('PROVIDER_CONFIG_ROLLBACK_FAILED', `cannot restore provider config: ${err.message}`);
+  }
 }

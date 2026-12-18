@@ -305,7 +305,7 @@ test('lifecycle: cloud provider logical start/stop, enable/disable, failure isol
 
     await create({ id: 'bad-cloud', preset: 'custom-openai', baseUrl: `${mock.base}/fail`, auth: { type: 'bearer', secretRef: 'local:cloudKey' }, modelDiscovery: { mode: 'api' } });
     res = await ctx.adminFetch('/api/gateway/providers/bad-cloud/start', { method: 'POST', body: {} });
-    assert.equal(res.status, 200);
+    assert.equal(res.status, 502);
     const badStart = await res.json();
     assert.equal(badStart.ok, false);
     assert.ok(badStart.error?.code);
@@ -516,7 +516,7 @@ test('lifecycle: managed local runtime process start/stop, ownership and port co
       });
       assert.equal(created.status, 201, JSON.stringify(created.body));
       res = await ctx.adminFetch('/api/gateway/runtimes/conflict-rt/connect', { method: 'POST', body: {} });
-      assert.equal(res.status, 200);
+      assert.equal(res.status, 409);
       const conflictBody = await res.json();
       assert.equal(conflictBody.ok, false);
       assert.equal(conflictBody.error.code, 'RUNTIME_PORT_IN_USE');

@@ -13,7 +13,9 @@ import { WorkerManager } from '../workers/worker-manager.mjs';
 import { ModelRegistry } from '../routing/model-registry.mjs';
 import { handleRequest } from './router.mjs';
 
-export const GATEWAY_VERSION = '0.3.0';
+export const GATEWAY_VERSION = '0.4.0';
+
+function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
 
 async function assertGatewayPortAvailable(host, port) {
   if (!Number.isInteger(port) || port <= 0) return;
@@ -55,6 +57,7 @@ export class Gateway {
     this._modelSyncPromises = new Map();
     this._lastRefreshAttempt = 0;
     this._traeOAuthTokens = new Map();
+    this._oauthCallbackArtifacts = new Map();
     this.registry = new ModelRegistry({
       root: this.root,
       cacheFile: config.storage?.modelCacheFile || 'data/models.json',
@@ -82,6 +85,12 @@ export class Gateway {
     this.port = null;
     this.startedAt = null;
     this._started = false;
+    this._shuttingDown = false;
+    this._shutdownRequested = false;
+    this._stopPromise = null;
+    this._activeRequests = 0;
+    this._connections = 0;
+    this._shutdownStats = { abortedRequests: 0, abortedConnections: 0, drained: true };
     this.onShutdown = null;
   }
 
@@ -165,25 +174,138 @@ export class Gateway {
   }
 
   // Trae OAuth state -> panel token map (used by /oauth/trae/authorize).
-  rememberTraeOAuth(state, panelToken) {
+  rememberTraeOAuth(state, panelToken, { ttlMs = 15 * 60 * 1000 } = {}) {
     if (!state || !panelToken) return;
-    this._traeOAuthTokens.set(state, { state, panelToken, expiresAt: Date.now() + 15 * 60 * 1000 });
+    const now = Date.now();
+    this._traeOAuthTokens.set(String(state), {
+      state: String(state), panelToken, expiresAt: now + ttlMs, usedAt: null,
+    });
     for (const [k, v] of this._traeOAuthTokens) {
-      if (v.expiresAt <= Date.now()) this._traeOAuthTokens.delete(k);
+      if (v.expiresAt + ttlMs <= now) this._traeOAuthTokens.delete(k);
     }
   }
 
-  consumeTraeOAuthToken(search) {
-    const params = new URLSearchParams(search || '');
+  consumeTraeOAuthResult(search) {
+    const params = new URLSearchParams(String(search || '').replace(/^\?/, ''));
     const state = params.get('state') || params.get('login_trace_id') || params.get('loginTraceID');
-    if (!state) return null;
+    if (!state) return { ok: false, status: 400, code: 'oauth_state_unknown', message: 'OAuth callback state is missing' };
     const entry = this._traeOAuthTokens.get(state);
-    if (!entry) return null;
-    if (entry.expiresAt <= Date.now()) {
-      this._traeOAuthTokens.delete(state);
-      return null;
+    if (!entry) return { ok: false, status: 400, code: 'oauth_state_unknown', message: 'OAuth callback state is unknown' };
+    const now = Date.now();
+    if (entry.usedAt) {
+      return { ok: false, status: 409, code: 'oauth_callback_reused', message: 'OAuth callback state was already used' };
     }
-    return entry;
+    if (entry.expiresAt <= now) {
+      this._traeOAuthTokens.delete(state);
+      return { ok: false, status: 400, code: 'oauth_state_expired', message: 'OAuth callback state has expired' };
+    }
+    entry.usedAt = now;
+    return { ok: true, entry };
+  }
+
+  consumeTraeOAuthToken(search) {
+    const result = this.consumeTraeOAuthResult(search);
+    return result.ok ? result.entry : null;
+  }
+
+  rememberOAuthArtifact(workerId, key, { ttlMs = 15 * 60 * 1000 } = {}) {
+    const clean = String(key || '').trim();
+    if (!workerId || !clean) return;
+    const now = Date.now();
+    this._oauthCallbackArtifacts.set(clean, {
+      workerId, expiresAt: now + ttlMs, usedAt: null,
+    });
+    for (const [k, v] of this._oauthCallbackArtifacts) {
+      if (v.expiresAt + ttlMs <= now) this._oauthCallbackArtifacts.delete(k);
+    }
+  }
+
+  rememberOAuthResponse(workerId, text, { ttlMs = 15 * 60 * 1000 } = {}) {
+    const raw = String(text || '');
+    if (!raw) return 0;
+    const params = new Map();
+    const addQuery = (q) => {
+      const usp = new URLSearchParams(String(q || '').replace(/^\?/, ''));
+      for (const name of ['state', 'ticket_id', 'login_trace_id', 'loginTraceId', 'session_id', 'oauth_state']) {
+        const v = usp.get(name);
+        if (v) params.set(name, v);
+      }
+    };
+    const addUrl = (value) => {
+      if (typeof value !== 'string' || !value) return;
+      if (/^https?:\/\//i.test(value)) {
+        try { const u = new URL(value); addQuery(u.search); } catch {}
+      }
+      const qIdx = value.indexOf('?');
+      if (qIdx >= 0) addQuery(value.slice(qIdx + 1));
+    };
+    let parsed = null;
+    try { parsed = JSON.parse(raw); } catch {}
+    if (parsed && typeof parsed === 'object') {
+      const walk = (obj, depth = 0) => {
+        if (!obj || depth > 4) return;
+        if (typeof obj === 'string') {
+          if (obj.length < 4096) addUrl(obj);
+          return;
+        }
+        if (Array.isArray(obj)) { for (const x of obj) walk(x, depth + 1); return; }
+        if (typeof obj === 'object') {
+          for (const [k, v] of Object.entries(obj)) {
+            if (['state', 'ticket_id', 'login_trace_id', 'loginTraceId', 'session_id', 'oauth_state'].includes(k) && typeof v === 'string') {
+              params.set(k, v);
+            } else {
+              walk(v, depth + 1);
+            }
+          }
+        }
+      };
+      walk(parsed);
+    } else {
+      for (const m of raw.matchAll(/[?&](state|ticket_id|login_trace_id|loginTraceId|session_id|oauth_state)=([^&\s"'<>]+)/g)) {
+        try { params.set(m[1], decodeURIComponent(m[2])); } catch { params.set(m[1], m[2]); }
+      }
+    }
+    let count = 0;
+    for (const [name, value] of params) {
+      if (!value || value.length > 512) continue;
+      this.rememberOAuthArtifact(workerId, `${name}:${value}`, { ttlMs });
+      count += 1;
+    }
+    return count;
+  }
+
+  resolveOAuthCallbackTarget(search) {
+    const params = new URLSearchParams(String(search || '').replace(/^\?/, ''));
+    const keys = [];
+    const collect = (usp) => {
+      for (const name of ['state', 'ticket_id', 'login_trace_id', 'loginTraceId', 'session_id', 'oauth_state']) {
+        const v = usp.get(name);
+        if (v) keys.push(`${name}:${v}`);
+      }
+    };
+    collect(params);
+    const redirect = params.get('redirect');
+    if (redirect) {
+      const qIdx = redirect.indexOf('?');
+      if (qIdx >= 0) collect(new URLSearchParams(redirect.slice(qIdx + 1)));
+      const tid = params.get('ticket_id');
+      if (tid && !keys.includes(`ticket_id:${tid}`)) keys.push(`ticket_id:${tid}`);
+    }
+    const now = Date.now();
+    for (const key of keys) {
+      const entry = this._oauthCallbackArtifacts.get(key);
+      if (!entry) continue;
+      if (entry.usedAt) {
+        return { ok: false, status: 409, code: 'oauth_callback_reused', message: 'OAuth callback state was already used' };
+      }
+      if (entry.expiresAt <= now) {
+        this._oauthCallbackArtifacts.delete(key);
+        return { ok: false, status: 400, code: 'oauth_state_expired', message: 'OAuth callback state has expired' };
+      }
+      entry.usedAt = now;
+      return { ok: true, workerId: entry.workerId };
+    }
+    return { ok: true, workerId: null };
   }
 
   getStatus() {
@@ -225,7 +347,13 @@ export class Gateway {
         modelsEnabled: models.enabled,
         providersCount: providerList.length,
         runtimesCount: runtimes.length,
+        shuttingDown: this._shuttingDown,
       },
+      configDiagnostics: {
+        providerConfig: this.providers.getDiagnostics ? this.providers.getDiagnostics() : null,
+        workerState: this.workers.stateStatus ? this.workers.stateStatus() : null,
+      },
+      shutdownStats: { ...this._shutdownStats },
       workers,
       models,
       providers: providerList,
@@ -247,8 +375,30 @@ export class Gateway {
 
   async start() {
     if (this._started) throw new Error('gateway already started');
+    this._shuttingDown = false;
+    this._shutdownRequested = false;
+    this._stopPromise = null;
+    this._shutdownStats = { abortedRequests: 0, abortedConnections: 0, drained: true };
     await assertGatewayPortAvailable(this.config.gateway.host, this.config.gateway.port);
     this.httpServer = http.createServer((req, res) => {
+      this._activeRequests += 1;
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        this._activeRequests = Math.max(0, this._activeRequests - 1);
+      };
+      res.once('finish', release);
+      res.once('close', release);
+      if (this._shuttingDown) {
+        res.writeHead(503, {
+          'content-type': 'application/json; charset=utf-8',
+          'cache-control': 'no-store',
+          connection: 'close',
+        });
+        res.end(JSON.stringify({ error: { message: 'gateway is shutting down', code: 'gateway_shutting_down' } }));
+        return;
+      }
       handleRequest(this, req, res).catch((err) => {
         this.events.push(`[gateway] request handler error: ${err?.message || err}`);
         if (!res.headersSent) {
@@ -258,6 +408,10 @@ export class Gateway {
           res.destroy();
         }
       });
+    });
+    this.httpServer.on('connection', (socket) => {
+      this._connections += 1;
+      socket.once('close', () => { this._connections = Math.max(0, this._connections - 1); });
     });
     this.httpServer.requestTimeout = 0;
     this.httpServer.headersTimeout = 60000;
@@ -313,6 +467,8 @@ export class Gateway {
   }
 
   requestShutdown(reason = 'requested') {
+    if (this._shutdownRequested) return;
+    this._shutdownRequested = true;
     this.events.push(`[gateway] shutdown requested (${reason})`);
     if (typeof this.onShutdown === 'function') this.onShutdown(reason);
   }
@@ -323,18 +479,58 @@ export class Gateway {
   }
 
   async stop() {
+    if (this._stopPromise) return this._stopPromise;
+    this._stopPromise = this._doStop();
+    return this._stopPromise;
+  }
+
+  async _doStop() {
     if (!this._started && !this.httpServer) return;
-    this._started = false;
-    await this.workers.shutdown();
-    try { await this.providers.shutdown(); } catch {}
-    if (this.httpServer) {
-      await new Promise((resolve) => {
-        try { this.httpServer.close(() => resolve()); } catch { resolve(); }
-        // Do not wait forever on keep-alive sockets.
-        setTimeout(resolve, 1500).unref?.();
+    const startedAt = Date.now();
+    this._shuttingDown = true;
+    this.events.push('[gateway] shutdown begin: rejecting new requests');
+    const server = this.httpServer;
+    let closePromise = Promise.resolve();
+    let abortedRequests = 0;
+    let abortedConnections = 0;
+    let drained = true;
+    if (server) {
+      closePromise = new Promise((resolve) => {
+        try { server.close(() => resolve()); } catch { resolve(); }
       });
+      try { server.closeIdleConnections?.(); } catch {}
+      const drainTimeout = this.config.gateway?.shutdownDrainTimeoutMs ?? 10000;
+      const deadline = Date.now() + drainTimeout;
+      while (this._activeRequests > 0 && Date.now() < deadline) {
+        await sleep(20);
+      }
+      if (this._activeRequests > 0) {
+        drained = false;
+        abortedRequests = this._activeRequests;
+        abortedConnections = await new Promise((resolve) => {
+          try { server.getConnections((err, n) => resolve(err ? 0 : n)); } catch { resolve(0); }
+        });
+        try { server.closeAllConnections?.(); } catch {}
+        this.events.push(`[gateway] shutdown drain timeout after ${drainTimeout}ms; force-closing activeRequests=${abortedRequests} connections=${abortedConnections}`);
+        const forceDeadline = Date.now() + 500;
+        while (this._activeRequests > 0 && Date.now() < forceDeadline) await sleep(20);
+        await Promise.race([closePromise, sleep(500)]);
+      }
+    }
+    this._shutdownStats = { abortedRequests, abortedConnections, drained };
+    // Stop sources only after active requests drained (or were force-closed).
+    await this.workers.shutdown();
+    try { await this.providers.shutdown(); } catch (err) {
+      this.events.push(`[gateway] providers shutdown error: ${err?.message || err}`);
+    }
+    if (server) {
+      // closePromise normally resolves once closeAllConnections/active
+      // requests release sockets; don't hang shutdown forever.
+      await Promise.race([closePromise, sleep(1500)]);
+      try { server.closeAllConnections?.(); } catch {}
       this.httpServer = null;
     }
-    this.events.push('[gateway] stopped');
+    this._started = false;
+    this.events.push(`[gateway] stopped ms=${Date.now() - startedAt} drained=${drained} abortedRequests=${abortedRequests} abortedConnections=${abortedConnections}`);
   }
 }
