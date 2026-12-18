@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfigFile } from '../src/server/config.mjs';
 import { SecretStore } from '../src/security/secret-store.mjs';
+import { ProviderSecrets } from '../src/security/provider-secrets.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -12,7 +13,15 @@ const configPath = process.argv[2] || process.env.AIGW_CONFIG || 'config/gateway
 
 async function main() {
   const config = loadConfigFile(configPath, ROOT);
-  const store = new SecretStore({ root: ROOT, localSecretsFile: config.security.localSecretsFile });
+  const providerSecrets = new ProviderSecrets({
+    root: ROOT,
+    file: config.storage?.providerSecretsFile || 'data/provider-secrets.json',
+  });
+  const store = new SecretStore({
+    root: ROOT,
+    localSecretsFile: config.security.localSecretsFile,
+    encryptedStore: providerSecrets,
+  });
   const password = store.resolve(config.security.adminAuthRef, { required: true });
   const host = config.gateway.host === '::1' ? '[::1]' : config.gateway.host;
   const base = `http://${host}:${config.gateway.port}`;
@@ -27,9 +36,12 @@ async function main() {
     const sc = login.headers.get('set-cookie');
     if (!sc) throw new Error('login response missing session cookie');
     sessionCookie = sc.split(';')[0];
+    const loginBody = await login.json();
+    const csrf = loginBody.csrfToken;
+    if (!csrf) throw new Error('login response missing CSRF token');
     const stop = await fetch(`${base}/api/gateway/shutdown`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', cookie: sessionCookie },
+      headers: { 'content-type': 'application/json', cookie: sessionCookie, 'x-aigw-csrf': csrf },
       body: '{}',
     });
     if (!stop.ok) throw new Error(`shutdown HTTP ${stop.status}`);

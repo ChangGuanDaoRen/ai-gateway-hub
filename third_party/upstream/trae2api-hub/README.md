@@ -47,4 +47,4 @@ python -X utf8 -u trae_proxy.py --port 8804
 
 ## 卸载
 
-停服务后删除本目录 `C:\tools\relay-hub\trae2api-hub`；如需保留历史先备份 `accounts/`、`usage/`。
+停服务后删除本目录即可；如需保留历史先备份 `accounts/`、`usage/`。

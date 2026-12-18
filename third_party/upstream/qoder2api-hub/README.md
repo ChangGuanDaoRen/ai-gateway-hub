@@ -45,4 +45,4 @@
 
 ## 卸载
 
-停服务后删除本目录 `C:\tools\relay-hub\qoder2api-hub`；如需保留历史可先备份 `accounts/`、`usage/`。
+停服务后删除本目录即可；如需保留历史可先备份 `accounts/`、`usage/`。

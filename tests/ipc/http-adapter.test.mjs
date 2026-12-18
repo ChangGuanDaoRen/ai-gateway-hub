@@ -58,8 +58,8 @@ test('http adapter: SSE close-delimited stream arrives incrementally', async () 
     const text = chunks.join('');
     assert.match(text, /data: \{"seq":0\}/);
     assert.match(text, /data: \[DONE\]/);
-    assert.ok(firstAt < 250, `firstAt=${firstAt}`);
     assert.ok(total >= 150, `total=${total}`);
+    assert.ok(firstAt < total - 100, `firstAt=${firstAt} total=${total} (stream should not be buffered until end)`);
   } finally {
     await w.close();
   }

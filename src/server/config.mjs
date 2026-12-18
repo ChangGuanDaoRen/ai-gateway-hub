@@ -91,7 +91,12 @@ export function normalizeConfig(input, root = process.cwd()) {
     gateway,
     security,
     limits,
-    storage: input.storage && typeof input.storage === 'object' ? input.storage : {},
+    storage: {
+      modelCacheFile: 'data/models.json',
+      providersFile: 'data/providers.json',
+      providerSecretsFile: 'data/provider-secrets.json',
+      ...(input.storage && typeof input.storage === 'object' ? input.storage : {}),
+    },
     workers: normalizedWorkers,
   };
 }

@@ -39,4 +39,4 @@
 
 ## 卸载
 
-停服务后删除本目录 `C:\tools\relay-hub\codearts2api`；如需保留凭证先备份 `auths/` 与 `data/`。
+停服务后删除本目录即可；如需保留凭证先备份 `auths/` 与 `data/`。

@@ -13,7 +13,7 @@
         <span class="brand-mark">AG</span>
         <div>
           <h1>AI Gateway Hub</h1>
-          <p class="muted">本机单端口统一网关 · 127.0.0.1:8788</p>
+          <p class="muted">本机单端口统一 AI 接入与管理中心 · <span id="brand-url">127.0.0.1:8788</span></p>
         </div>
       </div>
       <div class="top-actions">
@@ -25,7 +25,7 @@
 
     <section id="login-panel" class="panel login-panel hidden">
       <h2>管理员登录</h2>
-      <p class="muted">统一首页的启停、日志、模型目录管理需要独立的 Gateway 管理员密码；与推理 API Key 和各内核面板密码分开。</p>
+      <p class="muted">一个管理密码、一个全局 Session：登录后可管理首页、四个内核原面板、官方厂商 API 与本地 Runtime。</p>
       <form id="login-form" class="login-form">
         <input id="login-password" type="password" autocomplete="current-password" placeholder="Gateway 管理员密码" required>
         <button type="submit" class="btn primary">登录</button>
@@ -34,6 +34,20 @@
     </section>
 
     <main id="main-content" class="hidden">
+      <nav class="main-nav" id="main-nav" aria-label="主导航">
+        <button class="nav-btn active" data-tab="overview">总览</button>
+        <button class="nav-btn" data-tab="kernels">内核管理</button>
+        <div class="nav-group">
+          <span class="nav-group-label">模型来源</span>
+          <button class="nav-btn sub" data-tab="providers">官方厂商 API</button>
+          <button class="nav-btn sub" data-tab="runtimes">本地模型 Runtime</button>
+        </div>
+        <button class="nav-btn" data-tab="models">模型目录</button>
+        <button class="nav-btn" data-tab="api">API 接入</button>
+        <button class="nav-btn" data-tab="logs">日志与诊断</button>
+        <button class="nav-btn" data-tab="settings">系统设置</button>
+      </nav>
+
       <section class="status-strip" id="status-strip">
         <div class="stat-card">
           <div class="stat-label">Gateway</div>
@@ -46,7 +60,7 @@
           <div class="stat-sub" id="stat-api-sub">Gateway Key 认证</div>
         </div>
         <div class="stat-card">
-          <div class="stat-label">Worker 在线</div>
+          <div class="stat-label">内核 Worker 在线</div>
           <div class="stat-value" id="stat-workers">—</div>
           <div class="stat-sub" id="stat-workers-sub">—</div>
         </div>
@@ -57,59 +71,296 @@
         </div>
       </section>
 
-      <section class="section">
-        <div class="section-head">
-          <div>
-            <h2>来源内核</h2>
-            <p class="muted">管理按钮直接进入各项目原管理面板；启停/重启由 Gateway 管理 Worker 进程。</p>
+      <section class="tab-panel active" data-panel="overview" id="tab-overview">
+        <div class="section">
+          <div class="section-head">
+            <div>
+              <h2>总览</h2>
+              <p class="muted">三类来源统一入口：内核 Worker（stdio IPC）、官方厂商 API（Node 直连 HTTPS）、本地 Runtime（loopback 内部 HTTP 依赖）。</p>
+            </div>
+            <button id="btn-refresh-all" class="btn">刷新状态</button>
           </div>
-          <button id="btn-refresh-all" class="btn">刷新状态</button>
+          <div class="summary-grid" id="overview-cards"></div>
         </div>
-        <div id="worker-cards" class="card-grid"></div>
-      </section>
-
-      <section class="section">
-        <div class="section-head">
-          <div>
-            <h2>模型目录</h2>
-            <p class="muted">统一模型 ID 为 <code>provider/raw-model-id</code>；能力未知显示 unknown，不按名称猜测。</p>
+        <div class="section">
+          <div class="section-head">
+            <div>
+              <h2>最近事件</h2>
+              <p class="muted">仅显示脱敏后的网关、Worker、Provider 与 Runtime 状态摘要。</p>
+            </div>
           </div>
-          <div class="inline-actions">
-            <input id="model-search" type="search" placeholder="搜索模型 / 来源">
-            <select id="model-provider"><option value="">全部来源</option></select>
-            <button id="btn-refresh-models" class="btn">同步模型</button>
-          </div>
-        </div>
-        <div id="model-summary" class="muted small"></div>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>统一模型 ID</th>
-                <th>来源</th>
-                <th>原始模型 ID</th>
-                <th>协议</th>
-                <th>能力</th>
-                <th>状态 / 最近同步</th>
-                <th>元数据来源</th>
-                <th>启用</th>
-              </tr>
-            </thead>
-            <tbody id="model-rows"></tbody>
-          </table>
+          <div id="overview-events" class="event-list"></div>
         </div>
       </section>
 
-      <section class="section">
-        <div class="section-head">
-          <div>
-            <h2>最近事件</h2>
-            <p class="muted">仅显示脱敏后的网关/Worker 状态与错误摘要。</p>
+      <section class="tab-panel" data-panel="kernels" id="tab-kernels">
+        <div class="section">
+          <div class="section-head">
+            <div>
+              <h2>内核管理</h2>
+              <p class="muted">管理按钮直接进入原项目页面；Gateway 全局 SSO 已生效，不再需要输入各内核自己的面板密码或 API Key。</p>
+            </div>
+          </div>
+          <div id="worker-cards" class="card-grid"></div>
+        </div>
+      </section>
+
+      <section class="tab-panel" data-panel="providers" id="tab-providers">
+        <div class="section">
+          <div class="section-head">
+            <div>
+              <h2>官方厂商 API</h2>
+              <p class="muted">官方 API 由 Gateway 主进程直接发起 HTTPS 请求，不新增 Worker。API Key 只保存在后端加密存储，页面只显示“已配置”。</p>
+            </div>
+            <div class="inline-actions">
+              <button id="btn-add-provider" class="btn primary">新增官方厂商</button>
+              <button id="btn-refresh-providers" class="btn">刷新</button>
+            </div>
+          </div>
+          <div id="provider-cards" class="card-grid"></div>
+        </div>
+      </section>
+
+      <section class="tab-panel" data-panel="runtimes" id="tab-runtimes">
+        <div class="section">
+          <div class="section-head">
+            <div>
+              <h2>本地模型 Runtime</h2>
+              <p class="muted">Ollama / LM Studio / vLLM / llama.cpp 只允许连接回环地址。Runtime 的 HTTP 监听属于外部内部依赖，不等于 Gateway 对外入口；所有 Agent 仍只配置 Gateway 的 /v1。</p>
+            </div>
+            <div class="inline-actions">
+              <button id="btn-add-runtime" class="btn primary">新增本地 Runtime</button>
+              <button id="btn-refresh-runtimes" class="btn">刷新</button>
+            </div>
+          </div>
+          <div id="runtime-cards" class="card-grid"></div>
+        </div>
+      </section>
+
+      <section class="tab-panel" data-panel="models" id="tab-models">
+        <div class="section">
+          <div class="section-head">
+            <div>
+              <h2>模型目录</h2>
+              <p class="muted">统一模型 ID 为 <code>provider/raw-model-id</code>；来源类型区分 kernel-worker / cloud-api / local-runtime，不按名称猜测能力。</p>
+            </div>
+            <div class="inline-actions">
+              <input id="model-search" type="search" placeholder="搜索模型 / 来源 / 厂商">
+              <select id="model-provider"><option value="">全部来源</option></select>
+              <select id="model-type">
+                <option value="">全部类型</option>
+                <option value="kernel-worker">内核 Worker</option>
+                <option value="cloud-api">官方厂商 API</option>
+                <option value="local-runtime">本地 Runtime</option>
+              </select>
+              <select id="model-protocol">
+                <option value="">全部协议</option>
+                <option value="chat.completions">chat.completions</option>
+                <option value="responses">responses</option>
+                <option value="messages">messages</option>
+              </select>
+              <select id="model-capability">
+                <option value="">能力（全部）</option>
+                <option value="reasoning:true">reasoning=true</option>
+                <option value="vision:true">vision=true</option>
+                <option value="tools:true">tools=true</option>
+                <option value="reasoning:false">reasoning=false</option>
+                <option value="vision:false">vision=false</option>
+                <option value="tools:false">tools=false</option>
+                <option value="reasoning:unknown">reasoning=unknown</option>
+              </select>
+              <button id="btn-refresh-models" class="btn">同步全部模型</button>
+            </div>
+          </div>
+          <div id="model-summary" class="muted small"></div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>统一模型 ID</th>
+                  <th>来源</th>
+                  <th>类型 / 厂商</th>
+                  <th>原始模型 ID</th>
+                  <th>协议</th>
+                  <th>能力</th>
+                  <th>状态 / 最近同步</th>
+                  <th>元数据来源</th>
+                  <th>启用</th>
+                </tr>
+              </thead>
+              <tbody id="model-rows"></tbody>
+            </table>
           </div>
         </div>
-        <div id="event-list" class="event-list"></div>
+      </section>
+
+      <section class="tab-panel" data-panel="api" id="tab-api">
+        <div class="section">
+          <div class="section-head">
+            <div>
+              <h2>API 接入</h2>
+              <p class="muted">所有 Agent 只需要配置一次 Gateway Base URL 与 Gateway API Key；模型 ID 选择来源。</p>
+            </div>
+          </div>
+          <div class="api-grid">
+            <div class="info-card">
+              <h3>Base URL</h3>
+              <pre id="api-base-url">http://127.0.0.1:8788/v1</pre>
+              <p class="muted small">管理面板：<code id="api-root-url">http://127.0.0.1:8788/</code></p>
+            </div>
+            <div class="info-card">
+              <h3>认证</h3>
+              <p class="small">推理 API 使用 Gateway API Key：<code>Authorization: Bearer &lt;GATEWAY_API_KEY&gt;</code> 或 <code>x-api-key</code>。密钥不在浏览器显示，位置见 <code>data/secrets.json</code> 的 <code>gatewayApiKey</code>。</p>
+              <p class="small muted">管理员登录密码与推理 Key 相互独立；管理员 Session 不能调用 <code>/v1/*</code>。</p>
+            </div>
+            <div class="info-card">
+              <h3>端点</h3>
+              <ul class="plain-list mono">
+                <li>GET /v1/models</li>
+                <li>POST /v1/chat/completions</li>
+                <li>POST /v1/responses</li>
+                <li>POST /v1/messages</li>
+              </ul>
+            </div>
+            <div class="info-card">
+              <h3>调用示例</h3>
+              <pre>curl http://127.0.0.1:8788/v1/chat/completions \
+  -H "Authorization: Bearer &lt;GATEWAY_API_KEY&gt;" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"provider/raw-model-id","messages":[{"role":"user","content":"hi"}]}'</pre>
+            </div>
+            <div class="info-card wide">
+              <h3>监听边界</h3>
+              <p class="small">Gateway 对外只监听 <code>127.0.0.1:8788</code>。四个内核 Worker 通过 stdio IPC 运行，不监听 TCP 端口。若启用本地模型 Runtime（Ollama / LM Studio / vLLM / llama.cpp），Runtime 进程自身会在 loopback 上监听其默认端口（11434 / 1234 / 8000 / 8080）；这是 Gateway 的外部内部依赖，不是 Agent 入口，也不应暴露到局域网。</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="tab-panel" data-panel="logs" id="tab-logs">
+        <div class="section">
+          <div class="section-head">
+            <div>
+              <h2>日志与诊断</h2>
+              <p class="muted">环形日志只保留脱敏摘要；详细 Worker 日志可在内核卡片中打开。</p>
+            </div>
+            <div class="inline-actions">
+              <button id="btn-refresh-logs" class="btn">刷新</button>
+            </div>
+          </div>
+          <div id="event-list" class="event-list"></div>
+        </div>
+      </section>
+
+      <section class="tab-panel" data-panel="settings" id="tab-settings">
+        <div class="section">
+          <div class="section-head">
+            <div>
+              <h2>系统设置</h2>
+              <p class="muted">本机运行状态与安全边界；敏感值不在页面显示。</p>
+            </div>
+          </div>
+          <div class="info-grid" id="settings-info"></div>
+          <div class="section-head" style="margin-top:18px">
+            <div>
+              <h2>统一注销</h2>
+              <p class="muted">退出当前 Gateway 管理员 Session 后，所有 <code>/admin/*</code>、<code>/providers/*</code> 与管理 API 都需要重新登录。</p>
+            </div>
+            <button id="btn-logout-settings" class="btn danger">退出管理登录</button>
+          </div>
+        </div>
       </section>
     </main>
+
+    <section id="provider-editor" class="panel editor-panel hidden">
+      <div class="section-head">
+        <div>
+          <h2 id="editor-title">新增模型来源</h2>
+          <p class="muted">选择预设后自动填充 Base URL、认证方式和协议能力；API Key 保存后只显示“已配置”。</p>
+        </div>
+        <button id="btn-editor-close" class="btn small">关闭</button>
+      </div>
+      <form id="provider-form" class="editor-form">
+        <div class="form-grid">
+          <label class="field">
+            <span>预设</span>
+            <select id="provider-preset"></select>
+          </label>
+          <label class="field">
+            <span>实例 ID（可选，小写字母/数字/连字符）</span>
+            <input id="provider-id" type="text" placeholder="例如 deepseek-main" autocomplete="off">
+          </label>
+          <label class="field">
+            <span>显示名称</span>
+            <input id="provider-display-name" type="text" placeholder="例如 DeepSeek 官方" autocomplete="off">
+          </label>
+          <label class="field">
+            <span>启用</span>
+            <select id="provider-enabled">
+              <option value="1">启用</option>
+              <option value="0">禁用</option>
+            </select>
+          </label>
+        </div>
+        <div id="provider-preset-description" class="muted small"></div>
+        <div id="provider-dynamic-fields" class="form-grid"></div>
+        <div class="form-grid">
+          <label class="field">
+            <span>认证方式</span>
+            <select id="provider-auth-type">
+              <option value="bearer">Authorization: Bearer</option>
+              <option value="x-api-key">x-api-key</option>
+              <option value="api-key">api-key</option>
+              <option value="header">自定义 Header</option>
+              <option value="none">无认证</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>认证 Header 名</span>
+            <input id="provider-auth-header" type="text" placeholder="Authorization / x-api-key / X-Custom-Key">
+          </label>
+          <label class="field">
+            <span>API Key（留空表示保持现有配置）</span>
+            <input id="provider-api-key" type="password" autocomplete="new-password" placeholder="只发送到本机 Gateway，保存后不回显">
+          </label>
+          <label class="field checkbox-field" id="provider-clear-key-wrap">
+            <span><input id="provider-clear-key" type="checkbox"> 清除已保存的 API Key</span>
+          </label>
+        </div>
+        <div class="field">
+          <span>协议能力</span>
+          <div id="provider-protocols" class="check-row"></div>
+          <div class="small muted">可选协议只有在确认 Provider / Runtime 实际支持后才勾选；不支持时 Gateway 返回 <code>protocol_not_supported</code>。</div>
+        </div>
+        <div class="form-grid">
+          <label class="field">
+            <span>模型发现方式</span>
+            <select id="provider-discovery-mode">
+              <option value="api">API 拉取</option>
+              <option value="manual">手动维护</option>
+              <option value="static">静态目录</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>模型发现路径</span>
+            <input id="provider-discovery-path" type="text" placeholder="/models">
+          </label>
+          <label class="field">
+            <span>超时（毫秒）</span>
+            <input id="provider-timeout" type="number" min="1000" max="600000" value="120000">
+          </label>
+        </div>
+        <label class="field">
+          <span>手动模型 ID（每行一个，原始 ID 可包含 /）</span>
+          <textarea id="provider-manual-models" rows="3" placeholder="例如 deepseek-chat"></textarea>
+        </label>
+        <div class="inline-actions">
+          <button type="submit" class="btn primary" id="btn-provider-save">保存配置</button>
+          <button type="button" class="btn" id="btn-provider-reset">重置表单</button>
+          <span id="provider-form-error" class="error-text"></span>
+        </div>
+      </form>
+    </section>
 
     <div id="toast" class="toast hidden"></div>
   </div>

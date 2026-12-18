@@ -1,5 +1,5 @@
---- /c/tools/relay-hub/trae2api-hub/trae_proxy.py	2026-12-14 09:56:51.000000000 +0800
-+++ third_party/upstream/trae2api-hub/trae_proxy.py	2026-12-18 08:30:58.020299200 +0800
+--- a/third_party/upstream/trae2api-hub/trae_proxy.py
++++ b/third_party/upstream/trae2api-hub/trae_proxy.py
 @@ -11556,7 +11556,8 @@
              try:
                  started = POOL.start_login(realm=target_realm,

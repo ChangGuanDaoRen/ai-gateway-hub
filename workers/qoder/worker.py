@@ -32,6 +32,31 @@ def main():
     import qoder_proxy
     from http_worker import FakeServer, make_http_handler
 
+    def _is_trusted_admin(handler):
+        if os.environ.get("AIGW_MANAGED") != "1":
+            return False
+        try:
+            return str(handler.headers.get("X-AIGW-Trusted-Admin") or "").strip() == "1"
+        except Exception:
+            return False
+
+    _orig_panel_ok = qoder_proxy.Handler._panel_ok
+    _orig_panel_token = qoder_proxy.Handler._panel_token
+
+    def _panel_ok(self):
+        if _is_trusted_admin(self):
+            return True
+        return _orig_panel_ok(self)
+
+    def _panel_token(self):
+        if _is_trusted_admin(self):
+            token = _orig_panel_token(self)
+            return token or "aigw-managed-session"
+        return _orig_panel_token(self)
+
+    qoder_proxy.Handler._panel_ok = _panel_ok
+    qoder_proxy.Handler._panel_token = _panel_token
+
     class IpcServer(FakeServer):
         def __init__(self, server_address, RequestHandlerClass):
             super().__init__(RequestHandlerClass, address=("127.0.0.1", 8788), managed_panel=False)

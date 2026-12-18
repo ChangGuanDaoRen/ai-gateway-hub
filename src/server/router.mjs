@@ -2,39 +2,26 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  isLoopbackOrigin, logLine, readBody, safePathname, sendJson, validateHostHeader,
+  logLine, readBody, safePathname, sendJson, validateHostHeader,
 } from './http-utils.mjs';
 import { handleAdminRoute, proxyToWorker } from './admin-router.mjs';
 import { handleApiRoute } from './api-router.mjs';
+import { handleProviderRoute } from './provider-router.mjs';
 import { redactString } from '../security/redaction.mjs';
+import {
+  enforceAdminAccess, isAdminProtectedPath, validateAdminOrigin,
+} from '../security/admin-middleware.mjs';
 
 const STATIC_FILES = {
   '/': ['public/index.html', 'text/html; charset=utf-8'],
   '/index.html': ['public/index.html', 'text/html; charset=utf-8'],
+  '/login': ['public/login.html', 'text/html; charset=utf-8'],
   '/css/app.css': ['public/css/app.css', 'text/css; charset=utf-8'],
   '/js/app.js': ['public/js/app.js', 'application/javascript; charset=utf-8'],
 };
 
 function gatewayHost(req, app) {
   return req.headers.host || `${app.host}:${app.port}`;
-}
-
-function requireAdmin(app, req, res) {
-  const check = app.adminAuth.verify(req);
-  if (!check.ok) {
-    sendJson(res, 401, { error: { message: 'admin login required', code: check.reason || 'unauthorized' } });
-    return null;
-  }
-  return check;
-}
-
-function adminOriginOk(req, res) {
-  const origin = req.headers.origin;
-  if (origin && !isLoopbackOrigin(origin)) {
-    sendJson(res, 403, { error: { message: 'invalid origin for admin request', code: 'invalid_origin' } });
-    return false;
-  }
-  return true;
 }
 
 async function readJsonBody(req, res, limit = 1024 * 1024) {
@@ -153,6 +140,11 @@ async function handleTraeOAuthCallback(app, req, res, { search, host }) {
     'x-panel-token': token.panelToken,
     host,
   };
+  if (worker.gatewayManaged) {
+    headers['x-aigw-internal-auth'] = worker.createInternalAuthHeader({
+      method: 'POST', path: '/accounts/login/callback', query: '',
+    });
+  }
   await proxyToWorker(app, req, res, {
     worker,
     workerPath: '/accounts/login/callback',
@@ -167,35 +159,13 @@ async function handleTraeOAuthCallback(app, req, res, { search, host }) {
   });
 }
 
-async function handleAdminApi(app, req, res, { pathname, search }) {
-  const originOk = adminOriginOk(req, res);
-  if (!originOk) return;
-  if (pathname === '/api/gateway/session' && req.method === 'GET') {
-    const check = app.adminAuth.verify(req);
-    sendJson(res, 200, { authenticated: check.ok });
-    return;
-  }
-  if (pathname === '/api/gateway/login' && req.method === 'POST') {
-    const body = await readJsonBody(req, res, 64 * 1024);
-    if (!body) return;
-    const token = app.adminAuth.login(body.password);
-    if (!token) {
-      logLine(app, '[admin-auth] login failed');
-      sendJson(res, 401, { error: { message: 'invalid admin password', code: 'invalid_password' } });
-      return;
-    }
-    sendJson(res, 200, { ok: true }, { 'set-cookie': app.adminAuth.cookieHeader(token) });
-    return;
-  }
+async function handleAdminApi(app, req, res, { pathname, search, adminSession }) {
   if (pathname === '/api/gateway/logout' && req.method === 'POST') {
-    const token = app.adminAuth.getSessionToken(req);
-    app.adminAuth.logout(token);
+    app.adminAuth.logout(adminSession?.token || app.adminAuth.getSessionToken(req));
+    logLine(app, '[admin-auth] logout');
     sendJson(res, 200, { ok: true }, { 'set-cookie': app.adminAuth.clearCookieHeader() });
     return;
   }
-  const admin = requireAdmin(app, req, res);
-  if (!admin) return;
-
   if (pathname === '/api/gateway/status' && req.method === 'GET') {
     sendJson(res, 200, app.getStatus());
     return;
@@ -254,19 +224,38 @@ async function handleAdminApi(app, req, res, { pathname, search }) {
     const providerId = q.get('provider') || null;
     const searchText = (q.get('q') || '').trim().toLowerCase();
     const enabledOnly = q.get('enabled') === '1';
-    let models = app.registry.list({ providerId, enabledOnly });
+    const providerType = q.get('type') || q.get('providerType') || null;
+    const vendor = q.get('vendor') || null;
+    const protocol = q.get('protocol') || null;
+    const capability = q.get('capability') || null;
+    const capabilityValue = q.get('value');
+    let models = app.registry.list({ providerId, enabledOnly, providerType, vendor, protocol });
+    if (capability) {
+      models = models.filter((m) => {
+        const v = m.capabilities?.[capability];
+        if (capabilityValue === 'true') return v === true;
+        if (capabilityValue === 'false') return v === false;
+        if (capabilityValue === 'unknown') return v === 'unknown';
+        return v !== undefined;
+      });
+    }
     if (searchText) {
       models = models.filter((m) => m.publicModelId.toLowerCase().includes(searchText)
         || m.rawModelId.toLowerCase().includes(searchText)
-        || m.providerId.toLowerCase().includes(searchText));
+        || m.providerId.toLowerCase().includes(searchText)
+        || String(m.vendor || '').toLowerCase().includes(searchText));
     }
-    sendJson(res, 200, { models, summary: app.registry.summary() });
+    sendJson(res, 200, {
+      models,
+      summary: app.registry.summary(),
+      providers: app.providers.list(),
+    });
     return;
   }
   if (pathname === '/api/gateway/models/refresh' && req.method === 'POST') {
     try {
-      await app.refreshModels();
-      sendJson(res, 200, { ok: true, summary: app.registry.summary() });
+      const result = await app.refreshModels();
+      sendJson(res, 200, { ok: true, ...result, summary: app.registry.summary() });
     } catch (err) {
       sendJson(res, 500, { error: { message: redactString(err.message), code: 'model_refresh_failed' } });
     }
@@ -315,13 +304,66 @@ export async function handleRequest(app, req, res) {
       res.end();
       return;
     }
+    if (pathname === '/login' && req.method === 'GET') {
+      serveStatic(app, res, 'public/login.html', 'text/html; charset=utf-8');
+      return;
+    }
+    if (pathname === '/api/gateway/session' && req.method === 'GET') {
+      const check = app.adminAuth.verify(req);
+      sendJson(res, 200, {
+        authenticated: check.ok,
+        csrfToken: check.ok ? check.csrfToken : null,
+        expiresAt: check.ok ? new Date(check.expiresAt).toISOString() : null,
+      });
+      return;
+    }
+    if (pathname === '/api/gateway/login' && req.method === 'POST') {
+      if (!validateAdminOrigin(app, req, res)) return;
+      const body = await readJsonBody(req, res, 64 * 1024);
+      if (!body) return;
+      const session = app.adminAuth.loginSession(body.password);
+      if (!session) {
+        logLine(app, '[admin-auth] login failed');
+        sendJson(res, 401, { error: { message: 'invalid admin password', code: 'invalid_password' } });
+        return;
+      }
+      logLine(app, '[admin-auth] login ok');
+      sendJson(res, 200, { ok: true, csrfToken: session.csrfToken }, {
+        'set-cookie': app.adminAuth.cookieHeader(session.token),
+      });
+      return;
+    }
     if (req.method === 'GET' && Object.prototype.hasOwnProperty.call(STATIC_FILES, pathname)) {
       const [rel, type] = STATIC_FILES[pathname];
       serveStatic(app, res, rel, type);
       return;
     }
+    if (pathname === '/oauth/callback' || pathname === '/oauth/workbuddy/callback'
+        || pathname === '/oauth/codearts/callback' || pathname === '/auth/callback'
+        || pathname === '/oauth/trae/authorize') {
+      await handleOAuthRoute(app, req, res, { pathname, search, host: gatewayHost(req, app) });
+      return;
+    }
+    if (pathname === '/v1' || pathname.startsWith('/v1/')) {
+      await handleApiRoute(app, req, res, { pathname, search });
+      return;
+    }
+    let adminSession = null;
+    if (isAdminProtectedPath(pathname)) {
+      adminSession = enforceAdminAccess(app, req, res, { pathname, search });
+      if (!adminSession) return;
+    }
+    if (await handleProviderRoute(app, req, res, { pathname, search })) return;
     if (pathname.startsWith('/api/gateway/')) {
-      await handleAdminApi(app, req, res, { pathname, search });
+      await handleAdminApi(app, req, res, { pathname, search, adminSession });
+      return;
+    }
+    if (pathname === '/providers' || pathname.startsWith('/providers/')) {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        sendJson(res, 405, { error: { message: 'method not allowed', code: 'method_not_allowed' } });
+        return;
+      }
+      serveStatic(app, res, 'public/index.html', 'text/html; charset=utf-8');
       return;
     }
     if (pathname.startsWith('/admin/')) {
@@ -337,17 +379,8 @@ export async function handleRequest(app, req, res) {
         pathname,
         search,
         gatewayHost: `http://${gatewayHost(req, app)}`,
+        adminSession,
       });
-      return;
-    }
-    if (pathname === '/oauth/callback' || pathname === '/oauth/workbuddy/callback'
-        || pathname === '/oauth/codearts/callback' || pathname === '/auth/callback'
-        || pathname === '/oauth/trae/authorize') {
-      await handleOAuthRoute(app, req, res, { pathname, search, host: gatewayHost(req, app) });
-      return;
-    }
-    if (pathname === '/v1' || pathname.startsWith('/v1/')) {
-      await handleApiRoute(app, req, res, { pathname, search });
       return;
     }
     sendJson(res, 404, { error: { message: 'not found', code: 'not_found' } });

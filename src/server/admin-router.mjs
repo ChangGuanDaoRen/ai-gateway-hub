@@ -8,7 +8,17 @@ import { redactString } from '../security/redaction.mjs';
 
 function stripGatewayCookie(cookie) {
   if (typeof cookie !== 'string') return cookie;
-  return cookie.split(';').map((s) => s.trim()).filter((s) => s && !s.startsWith('aigw_admin_session=')).join('; ');
+  return cookie.split(';').map((s) => s.trim())
+    .filter((s) => s && !s.startsWith('aigw_admin_session=') && !s.startsWith('aigw_admin_csrf='))
+    .join('; ');
+}
+
+function stripInternalHeaders(headers) {
+  for (const key of Object.keys(headers)) {
+    const lower = key.toLowerCase();
+    if (lower.startsWith('x-aigw-')) delete headers[key];
+  }
+  return headers;
 }
 
 export async function proxyToWorker(app, req, res, {
@@ -23,15 +33,29 @@ export async function proxyToWorker(app, req, res, {
   body = null,
   headersOverride = null,
   captureBody = null,
+  managedAuth = false,
+  internalAuthHeader = null,
+  csrfToken = '',
+  sso = true,
 } = {}) {
   const ac = new AbortController();
   const onClose = () => {
     if (!res.writableEnded) ac.abort(new Error('client disconnected'));
   };
   res.on('close', onClose);
-  const requestHeaders = headersOverride || filterRequestHeaders(req, { drop: [], add: {} });
-  if (!headersOverride) {
-    // Admin panels keep their own auth headers; only strip Gateway session cookie.
+  let requestHeaders;
+  if (headersOverride) {
+    requestHeaders = { ...headersOverride };
+  } else {
+    requestHeaders = filterRequestHeaders(req, {
+      drop: managedAuth ? ['authorization', 'x-api-key', 'api-key', 'x-panel-token'] : [],
+      add: {},
+    });
+    if (managedAuth) {
+      stripInternalHeaders(requestHeaders);
+      if (internalAuthHeader) requestHeaders['x-aigw-internal-auth'] = internalAuthHeader;
+    }
+    // Never forward the Gateway admin session cookie to a worker panel.
     if (requestHeaders.cookie) requestHeaders.cookie = stripGatewayCookie(requestHeaders.cookie);
     // HTML may be rewritten (prefix shim); ask upstream for identity encoding so
     // we never try to inject into gzip bytes.
@@ -97,7 +121,9 @@ export async function proxyToWorker(app, req, res, {
       }
       await managed.completed;
       let html = Buffer.concat(chunks, total).toString('utf8');
-      if (!html.includes('__AIGW_ADMIN_PREFIX__')) html = injectAdminShim(html, adminPrefix);
+      if (!html.includes('__AIGW_ADMIN_PREFIX__')) {
+        html = injectAdminShim(html, adminPrefix, { csrfToken, sso });
+      }
       const out = Buffer.from(html, 'utf8');
       headers['content-length'] = String(out.length);
       if (!res.headersSent) res.writeHead(started.statusCode, headers);
@@ -132,7 +158,7 @@ export async function proxyToWorker(app, req, res, {
   }
 }
 
-export async function handleAdminRoute(app, req, res, { workerId, pathname, search, gatewayHost }) {
+export async function handleAdminRoute(app, req, res, { workerId, pathname, search, gatewayHost, adminSession = null }) {
   let worker;
   try {
     worker = app.workers.get(workerId);
@@ -152,6 +178,10 @@ export async function handleAdminRoute(app, req, res, { workerId, pathname, sear
   }
   const rest = pathname.slice(prefix.length - 1); // keep leading '/'
   const workerPath = rest || '/';
+  const query = search ? search.replace(/^\?/, '') : '';
+  const internalAuthHeader = worker.gatewayManaged
+    ? worker.createInternalAuthHeader({ method: req.method, path: workerPath, query })
+    : null;
   let body = null;
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     try {
@@ -164,7 +194,9 @@ export async function handleAdminRoute(app, req, res, { workerId, pathname, sear
   const admin = worker.adapter.admin || {};
   let captureBody = null;
   if (workerId === 'trae' && workerPath === '/accounts/login/start' && req.method === 'POST') {
-    const panelToken = req.headers['x-panel-token'];
+    const panelToken = worker.gatewayManaged
+      ? 'aigw-managed-session'
+      : req.headers['x-panel-token'];
     captureBody = ({ statusCode, body: respBody }) => {
       if (statusCode !== 200 || !panelToken) return;
       try {
@@ -176,7 +208,7 @@ export async function handleAdminRoute(app, req, res, { workerId, pathname, sear
   await proxyToWorker(app, req, res, {
     worker,
     workerPath,
-    query: search ? search.replace(/^\?/, '') : '',
+    query,
     adminPrefix: prefix,
     injectShim: Boolean(admin.injectPrefixShim),
     rewriteCookies: admin.rewriteCookies !== false,
@@ -184,5 +216,9 @@ export async function handleAdminRoute(app, req, res, { workerId, pathname, sear
     gatewayHost,
     body,
     captureBody,
+    managedAuth: worker.gatewayManaged,
+    internalAuthHeader,
+    csrfToken: adminSession?.csrfToken || '',
+    sso: true,
   });
 }

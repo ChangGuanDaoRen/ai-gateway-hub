@@ -3,6 +3,8 @@
 import http from 'node:http';
 import path from 'node:path';
 import { SecretStore } from '../security/secret-store.mjs';
+import { ProviderSecrets } from '../security/provider-secrets.mjs';
+import { ProviderManager } from '../providers/provider-manager.mjs';
 import { createApiAuth } from '../security/api-auth.mjs';
 import { AdminAuth } from '../security/admin-auth.mjs';
 import { RingLog } from '../security/redaction.mjs';
@@ -10,7 +12,7 @@ import { WorkerManager } from '../workers/worker-manager.mjs';
 import { ModelRegistry } from '../routing/model-registry.mjs';
 import { handleRequest } from './router.mjs';
 
-export const GATEWAY_VERSION = '0.1.0';
+export const GATEWAY_VERSION = '0.2.0';
 
 export class Gateway {
   constructor(config, { root = config.root || process.cwd() } = {}) {
@@ -18,9 +20,14 @@ export class Gateway {
     this.root = path.resolve(root);
     this.version = GATEWAY_VERSION;
     this.events = new RingLog(config.limits?.maxLogLines || 200);
+    this.providerSecrets = new ProviderSecrets({
+      root: this.root,
+      file: config.storage?.providerSecretsFile || 'data/provider-secrets.json',
+    });
     this.secretStore = new SecretStore({
       root: this.root,
       localSecretsFile: config.security.localSecretsFile || 'data/secrets.json',
+      encryptedStore: this.providerSecrets,
     });
     this.apiKey = this.secretStore.resolve(config.security.apiKeyRef, { required: true });
     this.adminPassword = this.secretStore.resolve(config.security.adminAuthRef, { required: true });
@@ -40,6 +47,16 @@ export class Gateway {
       limits: config.limits,
       onEvent: (ev) => this._onWorkerEvent(ev),
       gatewayUrl: () => this.url,
+    });
+    this.providers = new ProviderManager({
+      root: this.root,
+      config,
+      secretStore: this.secretStore,
+      providerSecrets: this.providerSecrets,
+      registry: this.registry,
+      workers: this.workers,
+      reservedIds: (config.workers || []).map((w) => w.id),
+      logger: (line) => this.events.push(`[providers] ${line}`),
     });
     this.httpServer = null;
     this.host = null;
@@ -90,18 +107,20 @@ export class Gateway {
   async refreshModels() {
     this._lastRefreshAttempt = Date.now();
     const running = this.workers.list().filter((w) => w.status().process === 'running');
-    const results = await Promise.all(running.map((w) => this.syncWorkerModels(w)));
+    const workerResults = await Promise.all(running.map((w) => this.syncWorkerModels(w)));
     for (const w of this.workers.list()) {
       if (w.status().process !== 'running') {
         const provider = this.registry.providerSummary(w.id);
         if (provider) this.registry.markProviderUnavailable(w.id, w.status().lastError || `worker ${w.status().process}`);
       }
     }
-    return results;
+    const providerResults = await this.providers.refreshAll();
+    return { workers: workerResults, providers: providerResults };
   }
 
   async ensureModelsFresh() {
     const ttl = this.config.limits.modelCacheTtlMs || 60000;
+    try { await this.providers.ensureFresh(ttl); } catch {}
     const running = this.workers.list().filter((w) => w.status().process === 'running');
     if (!running.length) return;
     const stale = running.some((w) => {
@@ -111,7 +130,9 @@ export class Gateway {
     });
     if (!stale) return;
     if (Date.now() - this._lastRefreshAttempt < 500 && this.registry.summary().total === 0) return;
-    await this.refreshModels();
+    const running2 = this.workers.list().filter((w) => w.status().process === 'running');
+    const workerResults = await Promise.all(running2.map((w) => this.syncWorkerModels(w)));
+    return { workers: workerResults };
   }
 
   // Trae OAuth state -> panel token map (used by /oauth/trae/authorize).
@@ -156,9 +177,22 @@ export class Gateway {
         modelsCount: models.total,
         modelsStale: models.stale,
         modelsEnabled: models.enabled,
+        providersCount: this.providers.entries.size,
+        runtimesCount: this.providers.listRuntimes().length,
       },
       workers,
       models,
+      providers: this.providers.list(),
+      runtimes: this.providers.listRuntimes(),
+      providerSummary: this.providers.getStatusSummary(),
+      security: {
+        adminSession: 'HttpOnly cookie Path=/ SameSite=Strict',
+        csrf: 'X-AIGW-CSRF',
+        loopbackOnly: true,
+        providerSecretBackend: process.platform === 'win32'
+          ? 'Windows DPAPI（当前用户）'
+          : 'AES-256-GCM（AIGW_SECRET_MASTER_KEY）',
+      },
       events: this.workers.events.tail(80),
       recentEvents: this.events.tail(80),
     };
@@ -217,6 +251,7 @@ export class Gateway {
     if (!this._started && !this.httpServer) return;
     this._started = false;
     await this.workers.shutdown();
+    try { await this.providers.shutdown(); } catch {}
     if (this.httpServer) {
       await new Promise((resolve) => {
         try { this.httpServer.close(() => resolve()); } catch { resolve(); }

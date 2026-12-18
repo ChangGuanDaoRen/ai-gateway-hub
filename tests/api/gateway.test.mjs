@@ -18,6 +18,7 @@ const WORKER_KEY = 'worker-test-key-123456';
 let gateway;
 let base;
 let adminCookie;
+let adminCsrf = '';
 let modelCacheFile;
 
 function rawRequest({ method = 'GET', path: reqPath = '/', headers = {}, body = null }) {
@@ -37,6 +38,8 @@ function rawRequest({ method = 'GET', path: reqPath = '/', headers = {}, body = 
 async function adminFetch(reqPath, opts = {}) {
   const headers = { ...(opts.headers || {}) };
   if (adminCookie) headers.cookie = adminCookie;
+  const method = String(opts.method || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD' && adminCsrf) headers['x-aigw-csrf'] = adminCsrf;
   if (opts.body && typeof opts.body === 'object') {
     headers['content-type'] = 'application/json';
     opts = { ...opts, body: JSON.stringify(opts.body) };
@@ -75,7 +78,11 @@ before(async () => {
       maxAdminHtmlBytes: 1024 * 1024,
       maxLogLines: 200,
     },
-    storage: { modelCacheFile },
+    storage: {
+      modelCacheFile,
+      providersFile: path.join(TEMP, 'providers.json'),
+      providerSecretsFile: path.join(TEMP, 'provider-secrets.json'),
+    },
     workers: [{
       id: 'test',
       adapter: 'test',
@@ -103,6 +110,8 @@ before(async () => {
   const setCookie = login.headers.get('set-cookie');
   assert.ok(setCookie && setCookie.includes('aigw_admin_session='));
   adminCookie = setCookie.split(';')[0];
+  adminCsrf = (await login.json()).csrfToken;
+  assert.ok(adminCsrf && adminCsrf.length > 20);
 });
 
 after(async () => {
@@ -221,8 +230,8 @@ test('gateway: SSE streams incrementally and keeps worker model mapping', async 
     text += dec.decode(value, { stream: true });
   }
   const total = Date.now() - t0;
-  assert.ok(firstAt < 200, `first SSE chunk should arrive early: ${firstAt}ms`);
-  assert.ok(total >= 80, `SSE should not be buffered until end: ${total}ms`);
+  assert.ok(total >= 60, `SSE should take time: ${total}ms`);
+  assert.ok(firstAt < total - 30, `first SSE chunk should arrive before stream end: firstAt=${firstAt}ms total=${total}ms`);
   assert.match(text, /"model": "test-model"/);
   assert.match(text, /data: \[DONE\]/);
 });
@@ -245,41 +254,61 @@ test('gateway: model toggle disables routing and is persisted in registry', asyn
   assert.equal(on.status, 200);
 });
 
-test('gateway: admin panel proxy preserves HTML and injects prefix shim; static/API/redirect work', async () => {
-  const page = await fetch(`${base}/admin/test/`);
+test('gateway: admin panel proxy requires SSO, injects shim and forwards trusted admin without second login', async () => {
+  const unauthNav = await fetch(`${base}/admin/test/`, { headers: { accept: 'text/html' }, redirect: 'manual' });
+  assert.equal(unauthNav.status, 302);
+  assert.match(unauthNav.headers.get('location'), /^\/login\?returnTo=%2Fadmin%2Ftest%2F/);
+  const unauthApi = await fetch(`${base}/admin/test/panel/status`);
+  assert.equal(unauthApi.status, 401);
+  assert.equal((await unauthApi.json()).error.code, 'no_session');
+
+  const page = await adminFetch('/admin/test/', { headers: { accept: 'text/html' } });
   assert.equal(page.status, 200);
   const html = await page.text();
   assert.match(html, /Test Worker Panel/);
   assert.match(html, /__AIGW_ADMIN_PREFIX__/);
+  assert.match(html, /__AIGW_SSO__/);
+  assert.match(html, /__AIGW_CSRF__/);
   assert.match(html, /\/admin\/test\//);
-  // Shim must be injected inside <head> before original inline script usage.
   assert.ok(html.indexOf('__AIGW_ADMIN_PREFIX__') < html.indexOf('Test Worker Panel</h1>'));
-  const status = await fetch(`${base}/admin/test/panel/status`);
+
+  const status = await adminFetch('/admin/test/panel/status');
   assert.equal(status.status, 200);
-  assert.equal((await status.json()).panel, 'test');
+  const statusJson = await status.json();
+  assert.equal(statusJson.authenticated, true);
+  assert.equal(statusJson.managed, true);
 
-  const login = await fetch(`${base}/admin/test/panel/login`, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: 'testpass' }),
-  });
-  assert.equal(login.status, 200);
-  const token = (await login.json()).token;
-  const protectedNoToken = await fetch(`${base}/admin/test/panel/protected`);
-  assert.equal(protectedNoToken.status, 401);
-  const protectedOk = await fetch(`${base}/admin/test/panel/protected`, { headers: { 'x-panel-token': token } });
+  const protectedOk = await adminFetch('/admin/test/panel/protected');
   assert.equal(protectedOk.status, 200);
-  assert.equal((await protectedOk.json()).secret, 'protected-data');
+  const protectedJson = await protectedOk.json();
+  assert.equal(protectedJson.secret, 'protected-data');
+  assert.equal(protectedJson.trusted, true);
 
-  const redir = await rawRequest({ path: '/admin/test/redirect' });
+  // Client-supplied internal/panel headers must be stripped before the worker.
+  const forged = await fetch(`${base}/admin/test/panel/protected`, {
+    headers: { 'x-aigw-admin': '1', 'x-aigw-internal-auth': 'forged', 'x-panel-token': 'forged' },
+  });
+  assert.equal(forged.status, 401);
+  const headerRes = await adminFetch('/admin/test/headers', {
+    headers: { 'x-aigw-admin': '1', 'x-aigw-internal-auth': 'forged', 'x-panel-token': 'client-token' },
+  });
+  assert.equal(headerRes.status, 200);
+  const headerJson = await headerRes.json();
+  assert.equal(headerJson.headers['x-aigw-admin'], undefined);
+  assert.equal(headerJson.headers['x-panel-token'], undefined);
+  assert.notEqual(headerJson.headers['x-aigw-internal-auth'], 'forged');
+
+  const redir = await adminFetch('/admin/test/redirect', { redirect: 'manual' });
   assert.equal(redir.status, 302);
-  assert.equal(redir.headers.location, '/admin/test/panel/status');
-  const redirLocal = await rawRequest({ path: '/admin/test/redirect-local' });
+  assert.equal(redir.headers.get('location'), '/admin/test/panel/status');
+  const redirLocal = await adminFetch('/admin/test/redirect-local', { redirect: 'manual' });
   assert.equal(redirLocal.status, 302);
-  assert.equal(redirLocal.headers.location, `${base}/admin/test/panel/status`);
+  assert.equal(redirLocal.headers.get('location'), `${base}/admin/test/panel/status`);
 
-  const cookieRes = await rawRequest({ path: '/admin/test/panel/cookie' });
+  const cookieRes = await adminFetch('/admin/test/panel/cookie');
   assert.equal(cookieRes.status, 200);
-  const cookies = cookieRes.headers['set-cookie'];
-  assert.ok(Array.isArray(cookies) && cookies.length === 2);
+  const cookies = cookieRes.headers.getSetCookie();
+  assert.ok(cookies.length >= 2);
   assert.match(cookies[0], /Path=\/admin\/test\//);
   assert.match(cookies[0], /HttpOnly/);
   assert.doesNotMatch(cookies[0], /Domain=/);

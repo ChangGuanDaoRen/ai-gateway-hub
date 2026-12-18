@@ -40,6 +40,8 @@ export async function handleApiRoute(app, req, res, { pathname, search }) {
       stale: Boolean(rec.stale),
       last_seen: rec.lastSeen,
       metadata_source: rec.metadataSource,
+      provider_type: rec.providerType || 'kernel-worker',
+      vendor: rec.vendor || null,
     }));
     sendJson(res, 200, { object: 'list', data: models, gateway: { updated_at: app.registry.updatedAt } });
     return;
@@ -79,6 +81,7 @@ export async function handleApiRoute(app, req, res, { pathname, search }) {
     routed = routeModel({
       registry: app.registry,
       workerManager: app.workers,
+      providerManager: app.providers,
       publicModelId: payload.model,
       protocol,
     });
@@ -89,47 +92,42 @@ export async function handleApiRoute(app, req, res, { pathname, search }) {
     }
     throw err;
   }
-  const { record, worker } = routed;
-  const rewritten = { ...payload, model: record.rawModelId };
-  const body = Buffer.from(JSON.stringify(rewritten), 'utf8');
-  const workerHeaders = filterRequestHeaders(req, {
-    drop: ['authorization', 'x-api-key', 'host', 'accept-encoding', 'content-length'],
-    add: {
-      'content-type': 'application/json',
-      'content-length': String(body.length),
-    },
-  });
-  if (worker.workerApiKey) workerHeaders.authorization = `Bearer ${worker.workerApiKey}`;
+  const { record, provider, worker } = routed;
+  if (!provider) {
+    sendOpenAiError(res, 503, `provider not available for ${record.providerId}`, {
+      type: 'upstream_error', code: 'provider_not_configured',
+    });
+    return;
+  }
   const ac = new AbortController();
+  let result = null;
   const onClose = () => {
-    if (!res.writableEnded) ac.abort(new Error('client disconnected'));
+    if (!res.writableEnded) {
+      ac.abort(new Error('client disconnected'));
+      try { result?.cancel?.('client disconnected'); } catch {}
+    }
   };
   res.on('close', onClose);
-  let managed;
   const startedAt = Date.now();
   try {
-    managed = worker.request({
-      method: 'POST',
-      path: pathname,
-      query: search ? search.replace(/^\?/, '') : '',
-      headers: workerHeaders,
-      body,
+    result = await provider.invoke({
+      protocol,
+      model: record.rawModelId,
+      request: payload,
       signal: ac.signal,
     });
-    const started = await managed.started;
-    const headers = buildResponseHeaders(started.headers);
-    if (!res.headersSent) res.writeHead(started.statusCode, headers);
+    const headers = buildResponseHeaders(result.headers);
+    if (!res.headersSent) res.writeHead(result.statusCode, headers);
     if (typeof res.flushHeaders === 'function') res.flushHeaders();
-    for await (const chunk of managed.body) {
+    for await (const chunk of result.body) {
       if (res.writableEnded || res.destroyed) break;
       if (!res.write(chunk)) await waitDrain(res);
     }
-    await managed.completed;
     if (!res.writableEnded) res.end();
-    logLine(app, `[api] ${req.method} ${pathname} provider=${record.providerId} model=${record.publicModelId} status=${started.statusCode} ms=${Date.now() - startedAt}`);
+    logLine(app, `[api] ${req.method} ${pathname} provider=${record.providerId} type=${record.providerType || 'kernel-worker'} model=${record.publicModelId} status=${result.statusCode} ms=${Date.now() - startedAt}`);
   } catch (err) {
-    if (ac.signal.aborted) {
-      try { managed?.cancel('client aborted'); } catch {}
+    if (ac.signal.aborted || err?.code === 'client_cancelled') {
+      try { result?.cancel?.('client aborted'); } catch {}
       if (!res.writableEnded) res.destroy();
       logLine(app, `[api] ${req.method} ${pathname} provider=${record.providerId} cancelled ms=${Date.now() - startedAt}`);
       return;
@@ -138,7 +136,9 @@ export async function handleApiRoute(app, req, res, { pathname, search }) {
     const message = redactString(err?.message || String(err));
     logLine(app, `[api] ${req.method} ${pathname} provider=${record.providerId} error=${code} ${message}`);
     if (!res.headersSent) {
-      const status = code === 'WORKER_NOT_RUNNING' || code === 'WORKER_EXITED' ? 502 : code === 'RESPONSE_BUFFER_LIMIT' ? 502 : 502;
+      const status = Number.isInteger(err?.status) && err.status >= 400 && err.status <= 599
+        ? err.status
+        : (code === 'WORKER_NOT_RUNNING' || code === 'WORKER_EXITED' || code === 'RESPONSE_BUFFER_LIMIT' ? 502 : 502);
       sendOpenAiError(res, status, message, { type: 'upstream_error', code });
     } else if (!res.writableEnded) {
       res.destroy();

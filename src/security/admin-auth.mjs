@@ -1,9 +1,11 @@
 // Gateway dashboard admin auth: password ref + in-memory HttpOnly session cookie.
-// Separate from Gateway API key and from each upstream panel's own auth.
+// One session cookie is valid for the whole Gateway origin and protects the
+// dashboard, Gateway management APIs, all worker admin panels and provider APIs.
 import crypto from 'node:crypto';
 import { timingSafeEqualString } from './api-auth.mjs';
 
 export const ADMIN_COOKIE = 'aigw_admin_session';
+export const CSRF_HEADER = 'x-aigw-csrf';
 
 export class AdminAuth {
   constructor({ password, sessionTtlMs = 12 * 3600 * 1000, cookieName = ADMIN_COOKIE } = {}) {
@@ -14,14 +16,20 @@ export class AdminAuth {
     this._sessions = new Map();
   }
 
-  login(password) {
+  loginSession(password) {
     if (typeof password !== 'string' || !timingSafeEqualString(password, this._password)) {
       return null;
     }
     const token = crypto.randomBytes(32).toString('base64url');
-    this._sessions.set(token, { expiresAt: Date.now() + this.sessionTtlMs });
+    const csrfToken = crypto.randomBytes(32).toString('base64url');
+    const session = { expiresAt: Date.now() + this.sessionTtlMs, csrfToken };
+    this._sessions.set(token, session);
     this._prune();
-    return token;
+    return { token, csrfToken, expiresAt: session.expiresAt };
+  }
+
+  login(password) {
+    return this.loginSession(password)?.token || null;
   }
 
   logout(token) {
@@ -35,7 +43,9 @@ export class AdminAuth {
       const idx = part.indexOf('=');
       if (idx < 0) continue;
       const name = part.slice(0, idx).trim();
-      if (name === this.cookieName) return decodeURIComponent(part.slice(idx + 1).trim());
+      if (name === this.cookieName) {
+        try { return decodeURIComponent(part.slice(idx + 1).trim()); } catch { return null; }
+      }
     }
     return null;
   }
@@ -49,7 +59,14 @@ export class AdminAuth {
       this._sessions.delete(token);
       return { ok: false, reason: 'expired_session' };
     }
-    return { ok: true, token };
+    return { ok: true, token, csrfToken: sess.csrfToken, expiresAt: sess.expiresAt };
+  }
+
+  verifyCsrf(req, check) {
+    if (!check || !check.ok || !check.csrfToken) return false;
+    const supplied = req.headers?.[CSRF_HEADER];
+    if (typeof supplied !== 'string' || !supplied) return false;
+    return timingSafeEqualString(supplied, check.csrfToken);
   }
 
   cookieHeader(token) {

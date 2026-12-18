@@ -26,6 +26,7 @@ const QODER_PANEL_PASSWORD = 'qoder-panel-test-pass';
 let gateway;
 let base;
 let adminCookie;
+let adminCsrf = '';
 
 function ensureCodeArtsBinary() {
   if (fs.existsSync(CODEARTS_BIN)) return;
@@ -71,6 +72,8 @@ $rows | ConvertTo-Json -Compress
 async function adminFetch(reqPath, opts = {}) {
   const headers = { ...(opts.headers || {}) };
   if (adminCookie) headers.cookie = adminCookie;
+  const method = String(opts.method || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD' && adminCsrf) headers['x-aigw-csrf'] = adminCsrf;
   let body = opts.body;
   if (body && typeof body === 'object') {
     headers['content-type'] = 'application/json';
@@ -136,7 +139,11 @@ before(async () => {
       maxAdminHtmlBytes: 16 * 1024 * 1024,
       maxLogLines: 200,
     },
-    storage: { modelCacheFile: path.join(TEMP, 'models.json') },
+    storage: {
+      modelCacheFile: path.join(TEMP, 'models.json'),
+      providersFile: path.join(TEMP, 'providers.json'),
+      providerSecretsFile: path.join(TEMP, 'provider-secrets.json'),
+    },
     workers: [
       {
         id: 'workbuddy', adapter: 'workbuddy', displayName: 'WorkBuddy', enabled: true,
@@ -190,6 +197,8 @@ before(async () => {
   });
   assert.equal(login.status, 200);
   adminCookie = login.headers.get('set-cookie').split(';')[0];
+  adminCsrf = (await login.json()).csrfToken;
+  assert.ok(adminCsrf);
 });
 
 after(async () => {
@@ -249,104 +258,101 @@ test('real workers: unified model catalog aggregates namespaces and protocol cap
   assert.ok(cj.error && cj.error.message, 'worker error body present');
 });
 
-test('real workers: original management panels load and login through /admin/{id}/', async () => {
-  // WorkBuddy panel + login
-  let res = await fetch(`${base}/admin/workbuddy/`);
+test('real workers: one Gateway login grants all four original panels without second login', async () => {
+  // Unauthenticated browser navigation redirects to the unified login page.
+  for (const id of ['workbuddy', 'qoder', 'trae', 'codearts']) {
+    const nav = await fetch(`${base}/admin/${id}/`, { headers: { accept: 'text/html' }, redirect: 'manual' });
+    assert.equal(nav.status, 302, `${id} unauth nav`);
+    assert.match(nav.headers.get('location'), new RegExp(`^/login\\?returnTo=%2Fadmin%2F${id}%2F`));
+  }
+  // Unauthenticated AJAX/API-style request gets JSON 401, never login HTML.
+  let res = await fetch(`${base}/admin/workbuddy/panel/status`);
+  assert.equal(res.status, 401);
+  assert.match(res.headers.get('content-type'), /application\/json/);
+  // Forged internal headers do not bypass Gateway SSO.
+  res = await fetch(`${base}/admin/codearts/admin/api/overview`, {
+    headers: { 'x-aigw-internal-auth': 'forged', 'x-aigw-admin': '1', 'x-panel-token': KEYS.codearts },
+  });
+  assert.equal(res.status, 401);
+
+  // WorkBuddy: page + status without panel login.
+  res = await adminFetch('/admin/workbuddy/', { headers: { accept: 'text/html' } });
   assert.equal(res.status, 200);
   let html = await res.text();
   assert.match(html, /WorkBuddy 控制台/);
   assert.match(html, /__AIGW_ADMIN_PREFIX__/);
-  let login = await fetch(`${base}/admin/workbuddy/panel/login`, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: 'admin' }),
-  });
-  assert.equal(login.status, 200);
-  let token = (await login.json()).token;
-  res = await fetch(`${base}/admin/workbuddy/panel/status`, { headers: { 'x-panel-token': token } });
+  assert.match(html, /__AIGW_SSO__/);
+  assert.match(html, /__AIGW_CSRF__/);
+  res = await adminFetch('/admin/workbuddy/panel/status');
   assert.equal(res.status, 200);
   assert.equal((await res.json()).authenticated, true);
-  res = await fetch(`${base}/admin/workbuddy/health`);
+  res = await adminFetch('/admin/workbuddy/health');
   assert.equal(res.status, 200);
   assert.equal((await res.json()).ok, true);
 
-  // Qoder panel + login (isolated test password)
-  res = await fetch(`${base}/admin/qoder/`);
+  // Qoder: page + status without panel login.
+  res = await adminFetch('/admin/qoder/', { headers: { accept: 'text/html' } });
   assert.equal(res.status, 200);
   html = await res.text();
   assert.match(html, /Qoder/);
   assert.match(html, /__AIGW_ADMIN_PREFIX__/);
-  login = await fetch(`${base}/admin/qoder/panel/login`, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: QODER_PANEL_PASSWORD }),
-  });
-  assert.equal(login.status, 200);
-  token = (await login.json()).token;
-  res = await fetch(`${base}/admin/qoder/panel/status`, { headers: { 'x-panel-token': token } });
+  res = await adminFetch('/admin/qoder/panel/status');
   assert.equal(res.status, 200);
   assert.equal((await res.json()).authenticated, true);
-  res = await fetch(`${base}/admin/qoder/ping`);
+  res = await adminFetch('/admin/qoder/ping');
   assert.equal(res.status, 200);
   assert.equal((await res.text()).trim(), 'pong');
 
-  // Trae panel + login (default admin in isolated empty data dir)
-  res = await fetch(`${base}/admin/trae/`);
+  // Trae: page + status without panel login; internal Qoder channel still disabled.
+  res = await adminFetch('/admin/trae/', { headers: { accept: 'text/html' } });
   assert.equal(res.status, 200);
   html = await res.text();
   assert.match(html, /Trae/);
   assert.match(html, /__AIGW_ADMIN_PREFIX__/);
-  login = await fetch(`${base}/admin/trae/panel/login`, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: 'admin' }),
-  });
-  assert.equal(login.status, 200);
-  token = (await login.json()).token;
-  res = await fetch(`${base}/admin/trae/panel/status`, { headers: { 'x-panel-token': token } });
+  res = await adminFetch('/admin/trae/panel/status');
   assert.equal(res.status, 200);
   assert.equal((await res.json()).authenticated, true);
-  res = await fetch(`${base}/admin/trae/ping`);
+  res = await adminFetch('/admin/trae/ping');
   assert.equal(res.status, 200);
   assert.equal((await res.text()).trim(), 'pong');
-  res = await fetch(`${base}/admin/trae/dashboard-v3.css`);
+  res = await adminFetch('/admin/trae/dashboard-v3.css');
   assert.equal(res.status, 200);
   assert.match(res.headers.get('content-type'), /text\/css/);
-  res = await fetch(`${base}/admin/trae/dashboard-v3.js`);
+  res = await adminFetch('/admin/trae/dashboard-v3.js');
   assert.equal(res.status, 200);
   assert.match(res.headers.get('content-type'), /javascript/);
-  // Trae internal Qoder channel must be disabled (separate Qoder worker exists).
-  res = await fetch(`${base}/admin/trae/v1/models`, { headers: { authorization: `Bearer ${KEYS.trae}` } });
+  res = await adminFetch('/admin/trae/v1/models');
   assert.equal(res.status, 200);
-  const tm = await res.json();
-  assert.equal(tm.qoder_count, 0);
+  assert.equal((await res.json()).qoder_count, 0);
 
-  // CodeArts panel + API key auth (panel computes BASE from location.pathname)
-  res = await fetch(`${base}/admin/codearts/`);
+  // CodeArts: page + management APIs work with Gateway SSO only; no API key
+  // in browser-visible responses and no Authorization header required.
+  res = await adminFetch('/admin/codearts/', { headers: { accept: 'text/html' } });
   assert.equal(res.status, 200);
   html = await res.text();
   assert.match(html, /CodeArts2API/);
   assert.match(html, /location\.pathname/);
-  res = await fetch(`${base}/admin/codearts/healthz`);
+  assert.match(html, /__AIGW_SSO__/);
+  assert.doesNotMatch(html, new RegExp(KEYS.codearts.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  res = await adminFetch('/admin/codearts/healthz');
   assert.equal(res.status, 200);
   assert.equal(await res.text(), 'ok');
-  res = await fetch(`${base}/admin/codearts/admin/api/overview`, {
-    headers: { authorization: `Bearer ${KEYS.codearts}` },
-  });
+  res = await adminFetch('/admin/codearts/admin/api/overview');
   assert.equal(res.status, 200);
-  const overview = await res.json();
+  const overviewText = await res.text();
+  assert.doesNotMatch(overviewText, new RegExp(KEYS.codearts.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  const overview = JSON.parse(overviewText);
   assert.ok(Array.isArray(overview.accounts));
-  res = await fetch(`${base}/admin/codearts/v1/models`, {
-    headers: { authorization: `Bearer ${KEYS.codearts}` },
-  });
+  res = await adminFetch('/admin/codearts/v1/models');
   assert.equal(res.status, 200);
   assert.ok((await res.json()).data.length >= 4);
 });
 
 test('real workers: Trae OAuth start uses Gateway callback and starts no loopback listener', async () => {
-  // Login to Trae panel to get a panel token.
-  const login = await fetch(`${base}/admin/trae/panel/login`, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: 'admin' }),
-  });
-  const token = (await login.json()).token;
-  const start = await fetch(`${base}/admin/trae/accounts/login/start`, {
+  const start = await adminFetch('/admin/trae/accounts/login/start', {
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-panel-token': token },
-    body: JSON.stringify({ realm: 'cn' }),
+    headers: { 'content-type': 'application/json' },
+    body: { realm: 'cn' },
   });
   assert.equal(start.status, 200);
   const started = await start.json();
@@ -356,11 +362,10 @@ test('real workers: Trae OAuth start uses Gateway callback and starts no loopbac
   const listeners = listListenersForTree(process.pid);
   assert.equal(listeners.length, 1, `Trae OAuth must not open a local listener: ${JSON.stringify(listeners)}`);
   assert.equal(listeners[0].port, gateway.port);
-  // Cancel the pending OAuth session to keep worker clean.
-  const cancel = await fetch(`${base}/admin/trae/accounts/login/cancel`, {
+  const cancel = await adminFetch('/admin/trae/accounts/login/cancel', {
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-panel-token': token },
-    body: JSON.stringify({ state: started.state }),
+    headers: { 'content-type': 'application/json' },
+    body: { state: started.state },
   });
   assert.equal(cancel.status, 200);
   await cancel.text();
@@ -374,11 +379,14 @@ test('real workers: OAuth callback root routes are explicit and never 404', asyn
   const raccoon = await fetch(`${base}/auth/callback`);
   assert.ok([400, 200].includes(raccoon.status), `raccoon oauth callback status ${raccoon.status}`);
   await wb.text(); await ca.text(); await raccoon.text();
+  const unknownTrae = await fetch(`${base}/oauth/trae/authorize?state=unknown-state`);
+  assert.equal(unknownTrae.status, 400);
+  assert.equal((await unknownTrae.json()).error.code, 'oauth_state_unknown');
 });
 
 test('real workers: cancelling a big panel stream does not poison the worker', async () => {
   const ac = new AbortController();
-  const res = await fetch(`${base}/admin/qoder/`, { signal: ac.signal });
+  const res = await adminFetch('/admin/qoder/', { signal: ac.signal });
   assert.equal(res.status, 200);
   const reader = res.body.getReader();
   const first = await reader.read();
@@ -386,7 +394,7 @@ test('real workers: cancelling a big panel stream does not poison the worker', a
   ac.abort();
   try { await reader.cancel(); } catch {}
   await new Promise((r) => setTimeout(r, 150));
-  const ping = await fetch(`${base}/admin/qoder/ping`);
+  const ping = await adminFetch('/admin/qoder/ping');
   assert.equal(ping.status, 200);
   assert.equal((await ping.text()).trim(), 'pong');
 });
@@ -406,4 +414,19 @@ test('real workers: CodeArts stop/start via Gateway preserves single listener an
   const listeners = listListenersForTree(process.pid);
   assert.equal(listeners.length, 1, `unexpected listeners after restart: ${JSON.stringify(listeners)}`);
   assert.equal(listeners[0].port, gateway.port);
+});
+
+
+test('real workers: unified logout invalidates all admin panels and APIs', async () => {
+  const out = await adminFetch('/api/gateway/logout', { method: 'POST', body: {} });
+  assert.equal(out.status, 200);
+  assert.match(out.headers.get('set-cookie') || '', /aigw_admin_session=;/);
+  for (const id of ['workbuddy', 'qoder', 'trae', 'codearts']) {
+    const nav = await fetch(`${base}/admin/${id}/`, { headers: { accept: 'text/html' }, redirect: 'manual' });
+    assert.equal(nav.status, 302, `${id} after logout`);
+  }
+  const api = await fetch(`${base}/api/gateway/status`, { headers: { cookie: adminCookie } });
+  assert.equal(api.status, 401);
+  const panel = await fetch(`${base}/admin/workbuddy/panel/status`, { headers: { cookie: adminCookie } });
+  assert.equal(panel.status, 401);
 });

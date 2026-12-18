@@ -64,3 +64,12 @@ M bytes  Binary Payload
 
 - 帧编解码/二进制 payload/部分 chunk/多帧粘包/截断/超长/非法 JSON/版本错误；
 - Python 与 Go 测试 Worker：ready 握手、20/12 并发、5 MiB/2 MiB 请求分块与 SHA-256 校验、慢消费者背压、SSE 首块提前到达与顺序、取消与 `cancelled` 事件、响应缓冲上限、Worker 崩溃时全部 pending 失败、崩溃后新会话恢复、启动失败 stderr 摘要。
+
+## 7. Gateway-managed 管理请求认证（第二轮）
+
+- Worker 由 Gateway 启动时通过环境变量接收：`AIGW_MANAGED=1`、`AIGW_WORKER_ID`、`AIGW_INTERNAL_KEY`（每 Worker 独立随机密钥，不落盘/不写日志）。
+- `/admin/{id}/*` 经 Gateway 管理员 Session + CSRF 校验后，Gateway 剥离客户端 `X-AIGW-*`、`X-Panel-Token`、`Authorization` 等头，并附加：
+  `X-AIGW-Internal-Auth: v1.<timestamp>.<nonce>.<hmac_sha256_hex>`
+- 签名 payload（UTF-8，`\n` 连接）：`v1\n<workerId>\n<METHOD>\n<path>\n<query>\n<timestamp>\n<nonce>`；时间窗口 60 秒；绑定 method/path/query，跨路径重放失败。
+- Python `workers/_lib/http_worker.py` 与 Go `internal/server/handler.go` 各自校验 HMAC；Python 校验通过后仅向上游 Handler 注入 `X-AIGW-Trusted-Admin: 1`，Go 在 `withAuth` 中直接放行。
+- 无 `AIGW_MANAGED=1` 的原生独立运行模式不启用内部认证，保留原面板密码/Token/API Key 认证。

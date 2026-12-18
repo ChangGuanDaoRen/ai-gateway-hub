@@ -8,6 +8,11 @@
     "adminAuthRef": "local:adminPassword",
     "localSecretsFile": "data/secrets.json"
   },
+  "storage": {
+    "modelCacheFile": "data/models.json",
+    "providersFile": "data/providers.json",
+    "providerSecretsFile": "data/provider-secrets.json"
+  },
   "limits": {
     "maxRequestBodyBytes": 67108864,
     "maxConcurrentRequestsPerWorker": 64,

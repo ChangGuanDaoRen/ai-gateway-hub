@@ -2,6 +2,7 @@
 """Python P1 test worker: exercises framing, concurrency, streaming, cancel, crash."""
 import argparse
 import hashlib
+import hmac
 import json
 import os
 import sys
@@ -14,6 +15,40 @@ from ipc import RequestCancelled, WorkerRuntime, install_signal_handlers  # noqa
 
 API_KEY = os.environ.get("API_KEY") or ""
 PANEL_TOKENS = set()
+AIGW_MANAGED = os.environ.get("AIGW_MANAGED") == "1"
+AIGW_WORKER_ID = os.environ.get("AIGW_WORKER_ID") or ""
+AIGW_INTERNAL_KEY = os.environ.get("AIGW_INTERNAL_KEY") or ""
+
+
+def _header(headers, name):
+    target = name.lower()
+    for k, v in (headers or {}).items():
+        if str(k).lower() == target:
+            if isinstance(v, list):
+                return str(v[0]) if v else ""
+            return str(v)
+    return ""
+
+
+def verify_internal_auth(req):
+    if not AIGW_MANAGED or not AIGW_INTERNAL_KEY or not AIGW_WORKER_ID:
+        return False
+    header = _header(req.headers, "x-aigw-internal-auth")
+    parts = header.split(".")
+    if len(parts) != 4 or parts[0] != "v1" or not parts[1].isdigit() or not parts[2]:
+        return False
+    if len(parts[3]) != 64:
+        return False
+    try:
+        ts = int(parts[1])
+    except ValueError:
+        return False
+    if abs(int(time.time()) - ts) > 60:
+        return False
+    payload = "\n".join(["v1", AIGW_WORKER_ID, str(req.method or "GET").upper(),
+                         str(req.path or "/"), str(req.query or ""), parts[1], parts[2]])
+    expected = hmac.new(AIGW_INTERNAL_KEY.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, parts[3].lower())
 PANEL_HTML = b"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>Test Panel</title></head>
 <body><h1>Test Worker Panel</h1>
 <button id="login">login</button><div id="status">loading</div>
@@ -34,6 +69,18 @@ def check_v1_auth(req):
 
 
 def handler(req):
+    if AIGW_MANAGED:
+        trusted = verify_internal_auth(req)
+        sanitized = {}
+        for k, v in (req.headers or {}).items():
+            lk = str(k).lower()
+            if lk.startswith("x-aigw-") or lk == "x-panel-token":
+                continue
+            sanitized[k] = v
+        req.headers = sanitized
+        req.aigw_trusted_admin = trusted
+    else:
+        req.aigw_trusted_admin = False
     parsed = urllib.parse.urlsplit(req.path)
     path = parsed.path
     query = urllib.parse.parse_qs(parsed.query)
@@ -74,7 +121,11 @@ def handler(req):
         req.send_response_end()
         return
     if path == "/panel/status":
-        req.send_json(200, {"ok": True, "panel": "test", "pid": os.getpid()})
+        req.send_json(200, {
+            "ok": True, "panel": "test", "pid": os.getpid(),
+            "authenticated": bool(getattr(req, "aigw_trusted_admin", False)),
+            "managed": AIGW_MANAGED,
+        })
         return
     if path == "/panel/login":
         raw = req.read_body()
@@ -91,10 +142,10 @@ def handler(req):
         return
     if path == "/panel/protected":
         token = req.headers.get("x-panel-token") or req.headers.get("X-Panel-Token") or ""
-        if token not in PANEL_TOKENS:
+        if not getattr(req, "aigw_trusted_admin", False) and token not in PANEL_TOKENS:
             req.send_json(401, {"error": {"message": "panel token required", "code": "unauthorized"}})
             return
-        req.send_json(200, {"ok": True, "secret": "protected-data"})
+        req.send_json(200, {"ok": True, "secret": "protected-data", "trusted": bool(getattr(req, "aigw_trusted_admin", False))})
         return
     if path == "/panel/cookie":
         body = b"cookie-ok"

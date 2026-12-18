@@ -1,0 +1,244 @@
+// Management API for cloud providers, local model runtimes and manual models.
+// All routes are protected by the unified admin middleware (session + CSRF).
+import { logLine, readBody, sendJson } from './http-utils.mjs';
+import { redactString } from '../security/redaction.mjs';
+import { AUTH_TYPES } from '../providers/provider-registry.mjs';
+
+async function readJson(req, res, limit = 1024 * 1024) {
+  let raw;
+  try { raw = await readBody(req, limit); } catch (err) {
+    sendJson(res, err.code === 'PAYLOAD_TOO_LARGE' ? 413 : 400, {
+      error: { message: err.message, code: err.code || 'bad_request' },
+    });
+    return null;
+  }
+  if (raw.length === 0) return {};
+  try {
+    const obj = JSON.parse(raw.toString('utf8'));
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new Error('JSON object required');
+    return obj;
+  } catch (err) {
+    sendJson(res, 400, { error: { message: `invalid JSON body: ${err.message}`, code: 'invalid_json' } });
+    return null;
+  }
+}
+
+function errorResponse(app, res, err, fallbackStatus = 500) {
+  const code = err?.code || 'provider_error';
+  const message = redactString(err?.message || String(err));
+  let status = fallbackStatus;
+  if (code === 'PROVIDER_NOT_FOUND' || code === 'PROVIDER_MODEL_NOT_FOUND' || code === 'NOT_A_LOCAL_RUNTIME') status = 404;
+  else if (code === 'PROVIDER_ALREADY_EXISTS' || code === 'PROVIDER_ID_CONFLICT' || code === 'PROVIDER_MODEL_EXISTS') status = 409;
+  else if (['PROVIDER_CONFIG_INVALID', 'PLAINTEXT_SECRET_FORBIDDEN', 'PROVIDER_PROTOCOL_UNSUPPORTED',
+    'PROVIDER_PRESET_UNKNOWN', 'PROVIDER_KEY_MISSING', 'PROVIDER_CONFIG_CONFLICT', 'LOCAL_RUNTIME_LOOPBACK_ONLY',
+    'RUNTIME_ACTION_UNSUPPORTED'].includes(code)) status = 400;
+  else if (code === 'PROVIDER_DISABLED') status = 409;
+  else if (Number.isInteger(err?.status) && err.status >= 400 && err.status <= 599) status = err.status;
+  logLine(app, `[providers] ${code}: ${message}`);
+  sendJson(res, status, { error: { message, code } });
+}
+
+function normalizeAlias(pathname) {
+  if (pathname === '/api/providers' || pathname.startsWith('/api/providers/')) {
+    return `/api/gateway/providers${pathname.slice('/api/providers'.length)}`;
+  }
+  if (pathname === '/api/runtime' || pathname.startsWith('/api/runtime/')) {
+    return `/api/gateway/runtimes${pathname.slice('/api/runtime'.length)}`;
+  }
+  if (pathname === '/api/models/manage' || pathname.startsWith('/api/models/manage/')) {
+    return `/api/gateway/models/manage${pathname.slice('/api/models/manage'.length)}`;
+  }
+  return pathname;
+}
+
+export async function handleProviderRoute(app, req, res, { pathname, search }) {
+  const p = normalizeAlias(pathname);
+  if (!(p.startsWith('/api/gateway/providers') || p.startsWith('/api/gateway/runtimes')
+    || p.startsWith('/api/gateway/provider-presets') || p.startsWith('/api/gateway/models/manage'))) {
+    return false;
+  }
+
+  if (p === '/api/gateway/provider-presets' && req.method === 'GET') {
+    sendJson(res, 200, { presets: app.providers.listPresets(), authTypes: AUTH_TYPES });
+    return true;
+  }
+
+  // ---- providers ----
+  if (p === '/api/gateway/providers') {
+    if (req.method === 'GET') {
+      sendJson(res, 200, { providers: app.providers.list(), summary: app.providers.getStatusSummary() });
+      return true;
+    }
+    if (req.method === 'POST') {
+      const body = await readJson(req, res);
+      if (!body) return true;
+      try {
+        const provider = app.providers.create(body);
+        sendJson(res, 201, { ok: true, provider });
+      } catch (err) { errorResponse(app, res, err); }
+      return true;
+    }
+    sendJson(res, 405, { error: { message: 'method not allowed', code: 'method_not_allowed' } });
+    return true;
+  }
+  const pm = /^\/api\/gateway\/providers\/([a-z0-9-]+)(?:\/(.*))?$/.exec(p);
+  if (pm) {
+    const id = pm[1];
+    const rest = pm[2] || '';
+    try {
+      if (rest === '' && req.method === 'GET') {
+        const entry = app.providers.getEntry(id);
+        sendJson(res, 200, { provider: app.providers.summary(entry) });
+        return true;
+      }
+      if (rest === '' && (req.method === 'PUT' || req.method === 'PATCH')) {
+        const body = await readJson(req, res);
+        if (!body) return true;
+        const provider = app.providers.update(id, body);
+        sendJson(res, 200, { ok: true, provider });
+        return true;
+      }
+      if (rest === '' && req.method === 'DELETE') {
+        const result = app.providers.remove(id);
+        sendJson(res, 200, result);
+        return true;
+      }
+      if (rest === 'test' && req.method === 'POST') {
+        const result = await app.providers.test(id);
+        sendJson(res, 200, result);
+        return true;
+      }
+      if (rest === 'refresh-models' && req.method === 'POST') {
+        const result = await app.providers.refreshModels(id);
+        sendJson(res, 200, result);
+        return true;
+      }
+      if (rest === 'models' && req.method === 'POST') {
+        const body = await readJson(req, res);
+        if (!body) return true;
+        const modelInput = body.id || body.model || body.rawModelId;
+        app.providers.addManualModel(id, {
+          id: modelInput,
+          ...(body.protocols !== undefined ? { protocols: body.protocols } : {}),
+          ...(body.capabilities !== undefined ? { capabilities: body.capabilities } : {}),
+        });
+        try { await app.providers.refreshModels(id); } catch {}
+        const entry = app.providers.getEntry(id);
+        sendJson(res, 200, { ok: true, provider: app.providers.summary(entry) });
+        return true;
+      }
+      if (rest === 'models' && req.method === 'DELETE') {
+        const q = new URLSearchParams(search || '');
+        const body = req.method === 'DELETE' ? await readJson(req, res) : {};
+        const modelId = q.get('model') || body?.id || body?.model || body?.rawModelId;
+        if (!modelId) {
+          sendJson(res, 400, { error: { message: 'model id is required', code: 'provider_model_required' } });
+          return true;
+        }
+        const provider = app.providers.removeManualModel(id, modelId);
+        try { await app.providers.refreshModels(id); } catch {}
+        sendJson(res, 200, { ok: true, provider });
+        return true;
+      }
+      sendJson(res, 404, { error: { message: 'unknown provider endpoint', code: 'not_found' } });
+      return true;
+    } catch (err) { errorResponse(app, res, err); return true; }
+  }
+
+  // ---- local runtimes ----
+  if (p === '/api/gateway/runtimes') {
+    if (req.method === 'GET') {
+      sendJson(res, 200, { runtimes: app.providers.listRuntimes() });
+      return true;
+    }
+    sendJson(res, 405, { error: { message: 'method not allowed', code: 'method_not_allowed' } });
+    return true;
+  }
+  const rm = /^\/api\/gateway\/runtimes\/([a-z0-9-]+)(?:\/(.*))?$/.exec(p);
+  if (rm) {
+    const id = rm[1];
+    const rest = rm[2] || '';
+    try {
+      const entry = app.providers.getEntry(id);
+      if (entry.config.kind !== 'local-runtime') {
+        sendJson(res, 404, { error: { message: `not a local runtime: ${id}`, code: 'not_a_local_runtime' } });
+        return true;
+      }
+      if (rest === '' && req.method === 'GET') {
+        sendJson(res, 200, { runtime: app.providers.summary(entry) });
+        return true;
+      }
+      if (rest === 'connect' && req.method === 'POST') {
+        const result = await app.providers.connectRuntime(id);
+        sendJson(res, 200, result);
+        return true;
+      }
+      if (rest === 'disconnect' && req.method === 'POST') {
+        const result = app.providers.disconnectRuntime(id);
+        sendJson(res, 200, result);
+        return true;
+      }
+      if (rest === 'refresh-models' && req.method === 'POST') {
+        const result = await app.providers.refreshModels(id);
+        sendJson(res, 200, result);
+        return true;
+      }
+      if (rest === 'models' && req.method === 'GET') {
+        sendJson(res, 200, { runtime: app.providers.summary(entry) });
+        return true;
+      }
+      const am = /^models\/(info|load|unload)$/.exec(rest);
+      if (am && req.method === 'POST') {
+        const body = await readJson(req, res);
+        if (!body) return true;
+        const model = body.model || body.id;
+        if (!model) {
+          sendJson(res, 400, { error: { message: 'model is required', code: 'runtime_model_required' } });
+          return true;
+        }
+        const result = await app.providers.runtimeModelAction(id, am[1], model);
+        sendJson(res, 200, result);
+        return true;
+      }
+      sendJson(res, 404, { error: { message: 'unknown runtime endpoint', code: 'not_found' } });
+      return true;
+    } catch (err) { errorResponse(app, res, err); return true; }
+  }
+
+  // ---- /api/models/manage aliases ----
+  if (p === '/api/gateway/models/manage' || p.startsWith('/api/gateway/models/manage/')) {
+    const action = p.slice('/api/gateway/models/manage'.length).replace(/^\//, '');
+    if ((action === '' || action === 'list') && req.method === 'GET') {
+      const q = new URLSearchParams(search || '');
+      const models = app.registry.list({
+        providerId: q.get('provider') || null,
+        providerType: q.get('type') || null,
+        vendor: q.get('vendor') || null,
+        protocol: q.get('protocol') || null,
+        enabledOnly: q.get('enabled') === '1',
+      });
+      sendJson(res, 200, { models, summary: app.registry.summary() });
+      return true;
+    }
+    if (action === 'refresh' && req.method === 'POST') {
+      const result = await app.refreshModels();
+      sendJson(res, 200, { ok: true, ...result, summary: app.registry.summary() });
+      return true;
+    }
+    if (action === 'toggle' && req.method === 'POST') {
+      const body = await readJson(req, res);
+      if (!body) return true;
+      const rec = app.registry.setEnabled(body.publicModelId, Boolean(body.enabled));
+      if (!rec) {
+        sendJson(res, 404, { error: { message: 'model not found', code: 'model_not_found' } });
+        return true;
+      }
+      sendJson(res, 200, { ok: true, model: rec });
+      return true;
+    }
+    sendJson(res, 404, { error: { message: 'unknown model manage endpoint', code: 'not_found' } });
+    return true;
+  }
+
+  return false;
+}

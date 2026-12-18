@@ -1,5 +1,5 @@
---- /c/tools/relay-hub/codearts2api/cmd/server/main.go	2026-12-08 18:43:58.000000000 +0800
-+++ third_party/upstream/codearts2api/cmd/server/main.go	2026-12-18 08:30:58.021304600 +0800
+--- a/third_party/upstream/codearts2api/cmd/server/main.go
++++ b/third_party/upstream/codearts2api/cmd/server/main.go
 @@ -20,6 +20,7 @@
  
  func main() {
@@ -26,7 +26,7 @@
  		Addr:              cfg.Listen,
  		Handler:           h,
 --- /dev/null	2026-12-18 08:30:58.000000000 +0800
-+++ third_party/upstream/codearts2api/internal/server/stdio.go	2026-12-18 08:30:58.022306900 +0800
++++ b/third_party/upstream/codearts2api/internal/server/stdio.go
 @@ -0,0 +1,513 @@
 +package server
 +

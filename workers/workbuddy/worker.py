@@ -32,7 +32,32 @@ def main():
     sys.path.insert(0, app_dir)
     os.chdir(ROOT)
     import wb_proxy
+    import wb_http_auth
     from http_worker import FakeServer, make_http_handler
+
+    def _is_trusted_admin(handler):
+        if os.environ.get("AIGW_MANAGED") != "1":
+            return False
+        try:
+            return str(handler.headers.get("X-AIGW-Trusted-Admin") or "").strip() == "1"
+        except Exception:
+            return False
+
+    _orig_panel_ok = wb_http_auth.RequestAuth._panel_ok
+    _orig_key_ok = wb_http_auth.RequestAuth._key_ok
+
+    def _panel_ok(self):
+        if _is_trusted_admin(self):
+            return True
+        return _orig_panel_ok(self)
+
+    def _key_ok(self):
+        if _is_trusted_admin(self):
+            return True
+        return _orig_key_ok(self)
+
+    wb_http_auth.RequestAuth._panel_ok = _panel_ok
+    wb_http_auth.RequestAuth._key_ok = _key_ok
 
     class IpcServer(FakeServer):
         def __init__(self, handler_cls):

@@ -6,5 +6,5 @@ export const codeartsAdapter = {
   panelEntry: '/',
   apiKeyEnv: 'CA2A_API_KEY',
   apiProtocols: ['chat.completions'],
-  admin: { injectPrefixShim: false, rewriteCookies: true, rewriteLocation: true },
+  admin: { injectPrefixShim: true, rewriteCookies: true, rewriteLocation: true },
 };

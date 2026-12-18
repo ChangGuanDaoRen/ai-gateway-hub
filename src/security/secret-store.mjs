@@ -11,9 +11,10 @@ export class SecretError extends Error {
 }
 
 export class SecretStore {
-  constructor({ root, localSecretsFile = 'data/secrets.json' } = {}) {
+  constructor({ root, localSecretsFile = 'data/secrets.json', encryptedStore = null } = {}) {
     this.root = root || process.cwd();
     this.localSecretsFile = path.resolve(this.root, localSecretsFile);
+    this.encryptedStore = encryptedStore;
     this._local = null;
     this._localError = null;
   }
@@ -60,6 +61,13 @@ export class SecretStore {
           else { cur = undefined; break; }
         }
         value = cur;
+      } else if (ref.startsWith('vault:') || ref.startsWith('dpapi:')) {
+        const name = ref.slice(ref.indexOf(':') + 1).trim();
+        if (!name) throw new SecretError('SECRET_REF_INVALID', 'vault secret ref needs a name');
+        if (!this.encryptedStore) {
+          throw new SecretError('SECRET_REF_UNSUPPORTED', 'encrypted secret store is not configured');
+        }
+        value = this.encryptedStore.resolve(name);
       } else if (ref.startsWith('file:')) {
         const spec = ref.slice(5);
         const [filePart, jsonPath] = spec.split('#', 2);

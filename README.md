@@ -1,17 +1,37 @@
 # AI Gateway Hub
 
-本机单端口 AI 反代网关：把 WorkBuddy2API-Hub、Qoder2API-Hub、Trae2API-Hub、CodeArts2API 四个独立内核整合到一个入口：
+本机运行的统一 AI 接入与管理中心：把三类模型来源整合到同一个管理面板与同一个推理入口：
 
 ```text
-http://127.0.0.1:8788/
+管理面板：http://127.0.0.1:8788/
+统一 API：http://127.0.0.1:8788/v1
 ```
 
-- 唯一常态 TCP Listener：Gateway（Node.js 26，ES Modules，零第三方运行时依赖）。
-- 四个 Worker 各自独立进程，通过 **stdio 二进制帧 IPC** 调用各自**原有 HTTP Handler**；Worker 不启动 HTTP Server、不监听任何 TCP 端口。
-- 原管理面板保留原貌：`/admin/workbuddy/`、`/admin/qoder/`、`/admin/trae/`、`/admin/codearts/`（同源、当前标签页导航，不用 iframe）。
-- 统一推理 API：`http://127.0.0.1:8788/v1`，模型 ID 为 `provider/raw-model-id`。
+三类来源：
 
-> 本机当前 `127.0.0.1:8788` 可能仍被旧 `C:\tools\workbuddy-hub` 服务占用。启动 Gateway 前请先停止旧 8788 进程；不要同时运行旧 WorkBuddy 与 Gateway 内的 WorkBuddy Worker（共享账号池可能冲突）。本项目未修改旧 `C:\tools\workbuddy-hub` 与 `C:\tools\relay-hub`。
+1. **内核 Worker（原有反代）**：WorkBuddy2API-Hub、Qoder2API-Hub、Trae2API-Hub、CodeArts2API。
+2. **官方云厂商 API**：OpenAI、Anthropic、Google Gemini、DeepSeek、阿里云 DashScope / Qwen、智谱 GLM、Moonshot Kimi、MiniMax、Azure OpenAI、自定义 OpenAI-Compatible。
+3. **本地模型 Runtime**：Ollama、LM Studio、vLLM、llama.cpp（仅允许回环地址）。
+
+所有 Agent / 客户端只需要配置一次：
+
+```text
+Base URL = http://127.0.0.1:8788/v1
+API Key  = Gateway API Key
+Model    = provider/raw-model-id
+```
+
+> 当前本机 `127.0.0.1:8788` 可能仍被旧 `C:\tools\workbuddy-hub` 服务占用；启动本 Gateway 前请先停止旧进程。不要同时运行旧 WorkBuddy 与 Gateway 内的 WorkBuddy Worker（共享账号池可能冲突）。本项目为自包含目录，运行时不依赖其他反代部署目录。
+
+## 核心能力
+
+- **一次管理员登录（全局 SSO）**：一个 Gateway 管理员密码、一个 HttpOnly Session Cookie（`Path=/; SameSite=Strict`），保护 `/api/gateway/*`、`/admin/*`、`/providers/*`、`/api/providers/*`、`/api/models/manage/*`、`/api/runtime/*`。
+- **四个原面板免二次登录**：WorkBuddy / Qoder / Trae / CodeArts 通过 Gateway-managed 内部认证自动继承管理员身份；原页面、原业务 Handler 保留，不再要求各面板密码或 CodeArts 浏览器 API Key。
+- **统一 Provider 抽象**：`KernelProvider`（内核 Worker）、`CloudProviderAdapter`（Node 直连 HTTPS 官方 API）、`LocalRuntimeAdapter`（loopback 本地 Runtime）面向同一接口。
+- **统一模型目录与路由**：模型记录区分 `providerType`（`kernel-worker` / `cloud-api` / `local-runtime`）、`vendor`、`rawModelId`、`publicModelId`、协议、能力、元数据来源、启用状态；不使用 `split('/')` 猜来源。
+- **密钥安全**：Provider API Key 只存后端，使用 Windows 当前用户 DPAPI 加密（非 Windows 使用显式配置的 AES-256-GCM），配置文件只保存 `vault:...` 引用；旧 `data/secrets.json` 支持非破坏性迁移（默认 dry-run，迁移前备份）。
+- **原内核单端口**：四个内核 Worker 继续通过 **stdio 二进制帧 IPC** 运行，不启动 HTTP Server、不监听 TCP 端口。
+- **本地 Runtime 边界透明**：Ollama / LM Studio / vLLM / llama.cpp 的外部进程本身会在 loopback 上监听各自端口（默认 11434 / 1234 / 8000 / 8080）；这是 Gateway 的内部推理依赖，不是 Agent 入口，也不应暴露到局域网。
 
 ## 架构
 
@@ -19,153 +39,230 @@ http://127.0.0.1:8788/
 浏览器 / Agent
    │  http://127.0.0.1:8788
    ▼
-Node Gateway（server.mjs + src/server/*）
-   ├── /                 统一首页（状态/模型目录/事件/启停/日志）
-   ├── /api/gateway/*    管理员 API（独立密码 + HttpOnly session cookie）
-   ├── /admin/{id}/*     去前缀 → Worker → 原管理页面/登录/API
-   ├── /oauth/*          OAuth 回调映射（Trae 已改为 Gateway 回调）
-   └── /v1/*             统一 API Key → 模型路由 → Worker
-          │ stdio 二进制帧（无 TCP）
-          ├── WorkBuddy Worker（Python 3.13；原 wb_proxy.Handler；Python 经典内核）
-          ├── Qoder Worker（Python 3.13；原 qoder_proxy.Handler）
-          ├── Trae Worker（Python 3.13；原 trae_proxy.Handler；QODER_DISABLE=1）
-          └── CodeArts Worker（Go 1.27 编译；原 internal/server.Handler；--stdio-worker）
+Node.js 26 Gateway（单 http.Server；默认 127.0.0.1:8788）
+   ├── /                         统一首页（原生 HTML/CSS/JS，无前端框架）
+   ├── /login                    统一登录页（支持 returnTo）
+   ├── /api/gateway/*            管理 API（Session + CSRF）
+   │     ├── /providers...       官方厂商 Provider 配置/测试/模型同步
+   │     ├── /runtimes...        本地 Runtime 连接/断开/模型同步/模型管理
+   │     └── /models...          统一模型目录/刷新/启停
+   ├── /admin/{id}/*             原管理面板（Gateway SSO + 内部 HMAC 认证）
+   ├── /providers/*              受保护的 Provider/Runtime 页面入口
+   ├── /oauth/*                  OAuth 回调（state 校验 + 原 Handler）
+   └── /v1/*                     统一推理 API（Gateway API Key）
+          │
+          ├── stdio IPC（无 TCP Listener）
+          │     ├── WorkBuddy Worker（Python 3.13，原 wb_proxy.Handler）
+          │     ├── Qoder Worker（Python 3.13，原 qoder_proxy.Handler）
+          │     ├── Trae Worker（Python 3.13，原 trae_proxy.Handler）
+          │     └── CodeArts Worker（Go 1.27，--stdio-worker）
+          ├── 官方云厂商 API（Node 主进程直接 HTTPS 请求，不新增 Worker）
+          └── 本地 Runtime（Node 主进程连接 loopback HTTP；Runtime 为外部进程）
 ```
 
-详细设计见 `docs/ARCHITECTURE.md`、`docs/ROUTING.md`、`docs/RPC_PROTOCOL.md`；源码审计见 `docs/INTEGRATION_AUDIT.md`；状态见 `docs/INTEGRATION_STATUS.md`；测试见 `docs/TEST_REPORT.md`。
+详细文档：
+
+- [架构](docs/ARCHITECTURE.md)
+- [路由与认证](docs/ROUTING.md)
+- [SSO 验收报告](docs/SSO_ACCEPTANCE.md)
+- [官方 Provider 支持矩阵](docs/PROVIDER_MATRIX.md)
+- [Local Runtime 支持矩阵](docs/RUNTIME_MATRIX.md)
+- [未完成事项清单](docs/INCOMPLETE.md)
+- [集成状态](docs/INTEGRATION_STATUS.md)
+- [测试计划](docs/TEST_PLAN.md) / [测试报告](docs/TEST_REPORT.md)
+- [P0 源码审计](docs/INTEGRATION_AUDIT.md) / [RPC 协议](docs/RPC_PROTOCOL.md)
 
 ## 环境依赖
 
-- Windows 10+（本机实测 Windows 10 LTSC 19044 x64）
-- Node.js **>= 26**（实测 v26.13.1），无需 `npm install`（无第三方运行时依赖）
-- Python **3.13**（实测 3.13.17，用于 WorkBuddy/Qoder/Trae Worker；只需标准库）
-- Go **1.27**（仅构建 CodeArts Worker 时需要；已构建时可只带 `data/codearts/bin/codearts2api.exe`）
-- Git（可选，用于本地版本管理；本项目未提交/未推送）
+- Windows 10+（本机实测 Windows 10 LTSC 19044 x64）；DPAPI 使用系统自带 PowerShell `System.Security.Cryptography.ProtectedData`，无额外组件。
+- Node.js **>= 26**（实测 v26.13.1），零第三方运行时依赖，无需 `npm install`。
+- Python **3.13**（用于 WorkBuddy/Qoder/Trae Worker；仅标准库）。
+- Go **1.27**（仅重新构建 CodeArts Worker 时需要；`data/codearts/bin/codearts2api.exe` 为构建产物，已被 `.gitignore` 忽略）。
+- 可选：本机 Ollama / LM Studio / vLLM / llama.cpp（未安装也可先完成配置，连接测试会明确失败）。
 
-## 目录与数据
+## 目录
 
 | 路径 | 说明 |
 |---|---|
-| `server.mjs` / `start.cmd` / `stop.cmd` | 入口与启停脚本 |
-| `src/` | Gateway、IPC、Worker 管理、路由、安全、进程身份 |
-| `workers/` | Python Worker 启动器与公共 IPC/HTTP 适配库 |
-| `third_party/upstream/` | 四个上游隔离源码副本（来源/commit 见 `third_party/UPSTREAM.md`，许可证保留） |
-| `patches/` | 对上游的最小修改 patch（CodeArts stdio 模式、Trae OAuth 回调） |
-| `config/gateway.example.json` | 配置示例（env refs；不含真实秘密） |
-| `config/gateway.json` | 本机正式配置（已被 `.gitignore` 忽略） |
-| `data/secrets.json` | 本机 Gateway/Worker 密钥（已被忽略；不要提交/外发） |
-| `data/workbuddy/` | WorkBuddy 账号/usage/catalog/pricing（从 relay-hub 快照复制的隔离副本） |
-| `data/qoder/` | Qoder accounts/usage/logs（当前无账号） |
-| `data/trae/` | Trae accounts/usage（当前无账号） |
-| `data/codearts/` | CodeArts `config.json`（api_key 留空，环境变量注入）、`auths/`、`data/`、`bin/` |
-| `data/models.json` | 模型目录缓存（标记 stale 时不伪装实时） |
-| `logs/` | 预留日志目录；Worker stderr 也进入环形日志供首页查看 |
+| `server.mjs` / `start.cmd` / `stop.cmd` | Gateway 入口与启停脚本 |
+| `src/server/` | Gateway、路由、管理中间件接入、管理面板代理、Provider/Runtime API |
+| `src/security/` | 管理员 Session/CSRF、内部 HMAC、API Key、SecretStore、DPAPI ProviderSecrets、日志脱敏 |
+| `src/providers/` | Provider 抽象、Preset、云厂商适配器、本地 Runtime 适配器、KernelProvider、ProviderManager |
+| `src/routing/` | 协议能力、模型注册表（含三类来源）、模型路由 |
+| `src/workers/` / `workers/` | Worker 生命周期、Python stdio IPC 运行时与 HTTP 适配、四个 Worker 启动器 |
+| `third_party/upstream/` | 四个上游隔离源码副本（许可证保留；来源见 `third_party/UPSTREAM.md`） |
+| `patches/` | 上游最小 patch（CodeArts stdio、CodeArts SSO 内部认证、Trae OAuth 回调） |
+| `public/` | 原生首页、登录页、CSS、JS |
+| `config/gateway.example.json` | 配置示例（只含 secret 引用，不含明文） |
+| `config/gateway.json` | 本机正式配置（`.gitignore` 忽略） |
+| `data/secrets.json` | 本机旧格式 Gateway/Worker 密钥（忽略；勿提交/外发） |
+| `data/provider-secrets.json` | Provider 加密密钥库（忽略；Windows DPAPI / AES-256-GCM） |
+| `data/providers.json` | Provider/Runtime 实例配置（忽略；只含 secret 引用） |
+| `data/workbuddy/`、`data/qoder/`、`data/trae/`、`data/codearts/` | 各 Worker 数据目录（忽略；不要提交） |
+| `data/models.json` | 模型目录缓存（忽略；stale 不伪装实时） |
+| `logs/` | 预留日志目录（忽略） |
 
 ## 安装/初始化
 
-1. 确认 Node/Python/Go 可用：
-   ```bat
-   node --version
-   python --version
-   go version
-   ```
-2. 初始化本地配置与密钥（幂等；不会覆盖已有文件）：
+1. 确认运行时：`node --version`、`python --version`、`go version`。
+2. 初始化本地配置与密钥（幂等；不覆盖已有文件）：
    ```bat
    node scripts\init-local.mjs
    npm run build:codearts
    ```
-   - `config/gateway.json` 使用 `local:gatewayApiKey`、`local:adminPassword`、`local:workerKeys.*` 引用 `data/secrets.json`。
-   - 如从零搭建：把 `config/gateway.example.json` 复制为 `config/gateway.json` 并配置 `security.apiKeyRef`/`adminAuthRef` 与各 Worker `secretRefs`（支持 `env:NAME`、`local:path.to.key`、`file:path#json.path`）。
-3. 准备 `data/codearts/config.json`（`api_key` 可留空，由 Gateway 通过 `CA2A_API_KEY` 环境变量注入；`listen` 写 `127.0.0.1:8788` 用于生成 OAuth 回调端口；`auth_dir`/`state_file` 指向 `data/codearts/...`）。
-4. 账号数据：本项目不会自动复制账号。需要复用时，从 `C:\tools\relay-hub` 对应目录复制到 `data/<worker>/`（WorkBuddy 已复制一份快照；Qoder/Trae/CodeArts 当前为空）。**不要同时运行旧 WorkBuddy（8788）和 Gateway 内的 WorkBuddy Worker。**
+3. 启动/停止：
+   ```bat
+   start.cmd
+   ```
+   或 `node server.mjs`（默认读取 `config/gateway.json`，监听 `127.0.0.1:8788`；`--port 0` 可用于临时测试）。
+   ```bat
+   stop.cmd
+   ```
+   `stop.cmd` 通过管理员登录 + CSRF 调用 `/api/gateway/shutdown` 优雅停止 Gateway 与全部 Worker，不盲目 kill 进程。
 
-## 启动/停止
-
-- 启动（前台窗口，关窗即停）：双击 `start.cmd`，或：
-  ```bat
-  node server.mjs
-  ```
-  默认读取 `config/gateway.json`，监听 `127.0.0.1:8788`；可用 `--port 0` 临时测试（端口由系统分配），`--config <path>` 指定配置。
-- 停止（优雅停止 Gateway 与全部 Worker）：
-  ```bat
-  stop.cmd
-  ```
-  等价 `node scripts/stop-gateway.mjs`：通过管理员 API 登录后调用 `/api/gateway/shutdown`，不盲目 kill 进程。
-
-启动后查看日志中的 `listening`、各 Worker `process/ipc/api/version`；若 8788 被占用会报 `EADDRINUSE`，请先停旧服务。
-
-## 访问地址
+## 访问与认证
 
 | 用途 | 地址 |
 |---|---|
-| 统一管理首页 | `http://127.0.0.1:8788/` |
+| 统一首页 | `http://127.0.0.1:8788/` |
+| 统一登录页 | `http://127.0.0.1:8788/login` |
 | WorkBuddy 原面板 | `http://127.0.0.1:8788/admin/workbuddy/` |
 | Qoder 原面板 | `http://127.0.0.1:8788/admin/qoder/` |
 | Trae 原面板 | `http://127.0.0.1:8788/admin/trae/` |
 | CodeArts 原面板 | `http://127.0.0.1:8788/admin/codearts/` |
-| 模型列表 | `http://127.0.0.1:8788/v1/models` |
-| 统一 API | `http://127.0.0.1:8788/v1` |
+| 官方厂商 API 页面 | `http://127.0.0.1:8788/providers/openai`（或其他 preset） |
+| 本地 Runtime 页面 | `http://127.0.0.1:8788/providers/ollama` 等 |
+| 统一推理 API | `http://127.0.0.1:8788/v1` |
 
-### 认证说明
+### 一次管理员登录（SSO）
 
-- **首页管理**：用 `data/secrets.json` 的 `adminPassword` 登录；`adminAuthRef` 指向它。登录后获得 HttpOnly session cookie；与推理 API Key 完全分离。
-- **统一 API Key**：`data/secrets.json` 的 `gatewayApiKey`；客户端用 `Authorization: Bearer <gatewayApiKey>`（或 `x-api-key`）。
-- **上游面板**：
-  - WorkBuddy：沿用 `data/workbuddy/accounts/settings.json` 中旧面板密码（快照复制；非默认 `admin`）；测试用空数据目录时为默认 `admin`。
-  - Qoder：面板密码沿用本地 `data/qoder/accounts/settings.json` 中的面板密码哈希（从本机 relay-hub 部署复制）。
-  - Trae：默认 `admin`（可在面板修改）。
-  - CodeArts：面板/API 用本地 `api_key`，即 `data/secrets.json` 的 `workerKeys.codearts`（`CA2A_API_KEY` 注入）。
-- 以上密钥只存在本地忽略文件；不要在日志/Issue/聊天中粘贴。Gateway 转发 `/v1/*` 时会自动注入各 Worker 自己的 Key；浏览器访问 `/admin/*` 时 Gateway 不会注入 Worker Key（保留原面板认证）。
+- 首次访问 `/admin/{id}/` 或 `/providers/...` 未登录时，浏览器导航 302 跳转到 `/login?returnTo=...`；登录成功后自动返回原地址。
+- AJAX/API 请求未登录时返回 JSON 401，不返回登录 HTML。
+- 登录成功后设置全局 Cookie：`aigw_admin_session`，`Path=/; HttpOnly; SameSite=Strict`。
+- 写操作（POST/PUT/PATCH/DELETE）必须携带 `X-AIGW-CSRF`（值由 `/api/gateway/session` 返回；原面板 HTML shim 会自动注入并加到同源 fetch/XHR 请求）。
+- 原面板页面通过 Gateway 代理时，Gateway 删除客户端提供的 `X-AIGW-*`、`X-Panel-Token`、`Authorization` 等头，使用每个 Worker 独立的内部密钥签名短期凭据（`X-AIGW-Internal-Auth`，HMAC-SHA256 绑定 workerId/method/path/query/时间戳/nonce）；Worker 验证后进入原 Handler。CodeArts Go Worker 同样校验内部 HMAC；浏览器不再需要填写 CodeArts API Key。
+- 原面板前端注入 `window.__AIGW_SSO__ = true`、`window.__AIGW_CSRF__`、隐藏重复登录闸门/登录表单/独立注销按钮，并显示「← 返回 AI Gateway Hub」；真正权限控制在 Gateway + Worker 后端。
+- 统一注销后所有 `/admin/*`、`/providers/*`、管理 API 立即失效，无需逐个退出四个内核。
 
-## 模型与协议
+### 密钥位置（只记位置，不在此写值）
 
-- 统一模型 ID：`workbuddy/<raw>`、`qoder/<raw>`、`trae/<raw>`、`codearts/<raw>`；原始 ID 可含 `/`，注册表显式映射，不用 `split('/')`。
-- `/v1/models` 聚合各 Worker 模型；未知能力为 `"unknown"`，不按模型名猜测；Worker 停止/同步失败时模型标为 `stale`。
-- 支持协议按 Worker 实际能力：
-  - WorkBuddy / Qoder / Trae：`chat.completions`、`responses`、`messages`
-  - CodeArts：`chat.completions`（`/v1/messages` 等返回 400 `protocol_not_supported`）
-- 支持 `GET /v1/models`、`POST /v1/chat/completions`、`POST /v1/responses`、`POST /v1/messages`；SSE 逐块转发、不整包缓存；客户端断开向 Worker 发送 `cancel`。
-- 当前模型目录状态：Qoder/WorkBuddy/CodeArts 有模型列表（无账号时来自各自静态/内置目录）；Trae 无账号时 `/v1/models` 为空。真实账号推理成功与真实上游 SSE 尚未实测（见 `docs/TEST_REPORT.md`）。
+- Gateway 推理 API Key：`data/secrets.json` 的 `gatewayApiKey`（`security.apiKeyRef` 引用）。
+- Gateway 管理员密码：`data/secrets.json` 的 `adminPassword`（`security.adminAuthRef` 引用）。
+- Worker 内部 API Key：`data/secrets.json` 的 `workerKeys.{workbuddy,qoder,trae,codearts}`（Worker 启动时由环境变量注入）。
+- Provider API Key：`data/provider-secrets.json` 加密存储，Provider 配置只保存 `vault:providerKeys.<id>` 引用；页面保存后只显示「API Key：已配置」。
+- 原面板密码（仅 Worker 原生独立运行模式仍使用）：各 Worker 自己的数据目录；Gateway-managed 模式下浏览器无需输入。
 
-## 各 Worker 状态
+### Provider 密钥迁移
 
-- 首页卡片显示：版本、进程状态、IPC 状态、API 健康、账号状态、模型路由、最近错误、PID、数据目录、日志。
-- Worker 启停/重启由 Gateway 管理；停止前校验 PID/可执行路径/创建时间；Worker 崩溃时 pending 请求失败、模型标 stale、可手动重启。
-- 当前第一版状态见 `docs/INTEGRATION_STATUS.md`：四个真实内核均已完成启动、IPC、健康、原面板 HTML/登录/状态、统一 `/v1/models` 接入；真实账号推理/SSE 因账号池为空尚未实测。
+`data/secrets.json` 仍按原格式保留（不破坏现有引用）。新增 Provider 密钥默认使用加密库。可把旧明文 secrets 非破坏性迁移到加密库：
+
+```bat
+node scripts\migrate-secrets.mjs            :: 默认 dry-run，只列出条目名/引用，不写文件
+node scripts\migrate-secrets.mjs --apply    :: 加密写入 data/provider-secrets.json；已存在则先备份
+```
+
+迁移不会修改源明文文件；`--apply` 会先备份源文件（及已有加密库）；输出不包含任何密钥值。可加 `--update-config config/gateway.json` 在备份配置后把匹配的 `local:<path>` 引用改写为 `vault:migrated.<path>`；Provider 配置也可使用 `vault:migrated.<path>`。
+
+## 官方厂商 Provider
+
+管理入口：首页「模型来源 → 官方厂商 API」，或 `/providers/openai` 等。
+
+- 预设：`openai`、`anthropic`、`gemini`、`deepseek`、`dashscope`、`zhipu`、`moonshot`、`minimax`、`azure-openai`、`custom-openai`。
+- 表单自动填充默认 Base URL、认证方式、协议能力；支持认证类型：`Authorization: Bearer`、`x-api-key`、`api-key`、自定义 Header、无认证。
+- 测试连接只调用非计费的模型列表/健康接口，不自动发起推理；若厂商没有模型列表接口可切换 `manual` 并手动添加模型 ID，元数据标记为 `manual`，不伪装实时发现。
+- DashScope 支持地域（`cn` / `intl`）自动切换 Base URL、Workspace 请求头 `X-DashScope-WorkSpace`、计费方案字段；配置校验阻止已知地域 Base URL 与所选地域错配。
+- Azure OpenAI 支持 `endpoint`、`apiVersion`、`deployment` 字段；认证 `api-key`；模型发现默认手动，测试连接探测 `/openai/models?api-version=...`。
+- Anthropic 支持原生 `/v1/messages` 透传，以及 `/v1/chat/completions` → Anthropic Messages 的协议转换与 SSE 回译（单独实现并测试）。
+- 支持矩阵与未验证项见 [docs/PROVIDER_MATRIX.md](docs/PROVIDER_MATRIX.md)。
+
+## 本地模型 Runtime
+
+管理入口：首页「模型来源 → 本地模型 Runtime」，或 `/providers/ollama` 等。
+
+| Runtime | 默认地址（可修改，仅回环） | 已实现 |
+|---|---|---|
+| Ollama | `http://127.0.0.1:11434` | `/api/tags` 发现、`/api/show` 模型信息、Chat Completions、SSE/取消；不提供下载/加载/卸载按钮 |
+| LM Studio | `http://127.0.0.1:1234` | `/v1/models`、Chat Completions、可选 `/v1/messages`、`/api/v0/models` 状态/加载/卸载/详情（需实际版本支持） |
+| vLLM | `http://127.0.0.1:8000` | `/health`、`/v1/models`、Chat Completions、可选 Responses（需版本支持）、SSE/取消；可选 Bearer Key |
+| llama.cpp | `http://127.0.0.1:8080` | `/health`、`/v1/models`、Chat Completions、可选 Responses / Anthropic Messages（需实际支持）、SSE/取消 |
+
+- 所有本地 Runtime `baseUrl` 强制校验为 `127.0.0.1` / `localhost` / `::1`，拒绝局域网/公网地址。
+- 支持连接、断开（不杀外部 Runtime 进程）、测试、模型同步、手动模型、离线/恢复；仅当 Runtime 能力声明支持时才显示加载/卸载/详情按钮。
+- 统一路由暂未实现 `/v1/embeddings`，因此 Embeddings 未纳入支持矩阵（见 [docs/RUNTIME_MATRIX.md](docs/RUNTIME_MATRIX.md) 与 [docs/INCOMPLETE.md](docs/INCOMPLETE.md)）。
+- **监听边界**：Gateway 对外仍然只有 `127.0.0.1:8788`；启用本地 Runtime 时，Runtime 进程自身会在 loopback 上监听其端口（如 11434），属于 Gateway 的外部内部依赖，不是 Agent 入口，也不能宣称“所有进程只有一个 TCP Listener”。第一版未做 embedded-runtime，不冒充零监听。
+
+## 统一模型目录与 API
+
+- 统一模型 ID：`provider/raw-model-id`；原始 ID 可含 `/`，注册表显式映射，绝不 `split('/')` 解析。
+- 模型记录包含：`providerId`、`providerType`、`vendor`、`rawModelId`、`publicModelId`、`protocols`、`capabilities`（未知为 `unknown`）、`enabled`、`status`、`lastSeen`、`metadataSource`。
+- 模型目录支持搜索、来源、类型、协议、能力筛选、启用/禁用、刷新全部；缓存中停止/失败来源的模型标记 `stale`。
+- API：
+  - `GET /v1/models`（Gateway API Key）
+  - `POST /v1/chat/completions`
+  - `POST /v1/responses`
+  - `POST /v1/messages`
+- 认证：`Authorization: Bearer <gatewayApiKey>` 或 `x-api-key: <gatewayApiKey>`；管理员 Session 不能调用 `/v1/*`。
+- 不支持协议返回 400 `protocol_not_supported`；模型禁用 409 `model_disabled`；Provider 错误分类包含 `provider_auth_error`、`provider_rate_limited`、`provider_timeout`、`provider_upstream_error` 等；已输出响应后不盲目自动切换 Provider 重试。
+- SSE 逐块转发、不整包缓存、保持事件顺序与 `[DONE]`；客户端断开传递取消信号。
+
+## 管理 API 摘要
+
+所有管理 API 均需管理员 Session；写操作需 `X-AIGW-CSRF`；同时支持 `/api/providers/*`、`/api/runtime/*`、`/api/models/manage/*` 别名（同样受统一中间件保护）。
+
+```text
+GET    /api/gateway/status
+GET    /api/gateway/workers
+POST   /api/gateway/workers/{id}/{start,stop,restart}
+GET    /api/gateway/workers/{id}/logs
+GET    /api/gateway/models
+POST   /api/gateway/models/refresh
+POST   /api/gateway/models/toggle
+POST   /api/gateway/shutdown
+
+GET    /api/gateway/provider-presets
+GET    /api/gateway/providers
+POST   /api/gateway/providers
+PUT    /api/gateway/providers/{id}
+DELETE /api/gateway/providers/{id}
+POST   /api/gateway/providers/{id}/test
+POST   /api/gateway/providers/{id}/refresh-models
+POST   /api/gateway/providers/{id}/models
+DELETE /api/gateway/providers/{id}/models?model=<raw-id>
+
+GET    /api/gateway/runtimes
+POST   /api/gateway/runtimes/{id}/connect
+POST   /api/gateway/runtimes/{id}/disconnect
+POST   /api/gateway/runtimes/{id}/refresh-models
+POST   /api/gateway/runtimes/{id}/models/{info,load,unload}
+```
+
+## 安全边界
+
+- 仅绑定 loopback（`127.0.0.1` / `::1` / `localhost`）；`Host` 头必须是 loopback（否则 421）。
+- 管理中间件统一处理 Session、登录跳转/401、Origin/`Sec-Fetch-Site`、CSRF、过期与注销；所有管理路由进入处理函数前都经过它。
+- 客户端提交的 `X-AIGW-*` 内部头、`X-Panel-Token`、管理面板 Authorization 在托管代理前被剥离；内部 HMAC 绑定 method/path/query/时间戳/nonce，无法伪造或跨路径重放（时间窗口 60 秒）。
+- 原 Worker 原生独立运行模式（无 `AIGW_MANAGED=1`）仍保留原面板密码/API Key 认证；托管模式仅通过可信 Gateway 内部认证跳过二次认证。
+- Provider API Key 不进入前端响应、HTML、JavaScript、LocalStorage 或 Git；Provider 配置只存引用；日志脱敏；不以命令行参数传递密钥（DPAPI 通过 stdin 传递明文）。
+- 本地 Runtime 只允许 loopback 地址；Provider 上游 URL 来自管理员配置，不从推理请求体读取 URL，禁止 URL 内嵌凭据与非 loopback HTTP（测试 loopback 例外）。
+- 停止 Worker 前校验 PID + 可执行路径 + 创建时间；身份不符拒绝结束进程。
 
 ## 备份
 
-停 Gateway 后备份：
-
-- `config/gateway.json`
-- `data/secrets.json`
-- `data/workbuddy/`、`data/qoder/`、`data/trae/`、`data/codearts/`（含 config/auths/data）
-- `data/models.json`（可选，缓存）
-
-不要备份/提交到公开仓库；不要把 `data/`、`logs/`、`*.local.json` 加入 Git。
+停 Gateway 后备份：`config/gateway.json`、`data/secrets.json`、`data/provider-secrets.json`、`data/providers.json`、`data/models.json`（可选）、`data/<worker>/`。不要提交/外发；`.gitignore` 已忽略 `data/`、`logs/`、`config/gateway.json`、`config/models.json`、`*.local.json`、`.env*` 等。
 
 ## 更新上游内核
 
-1. 从各自上游仓库获取新版本，核对仓库所有者、commit/release、LICENSE。
-2. 停 Gateway；备份 `data/` 与当前 `third_party/upstream/<id>`。
-3. 替换 `third_party/upstream/<id>` 源码（保留 `UPSTREAM.md` 记录的 commit），重新应用 `patches/` 中对应 patch（CodeArts `--stdio-worker`、Trae OAuth 回调；如上游已变更需重新评估）。
-4. 重新构建 CodeArts：`npm run build:codearts`。
-5. 启动 Gateway，检查首页状态、原面板、`/v1/models` 与自动化测试（`npm test`）。不要覆盖 `data/` 中的账号数据。
+1. 获取上游新版本，核对仓库所有者、commit/release、LICENSE。
+2. 停 Gateway，备份 `data/` 与 `third_party/upstream/<id>`。
+3. 替换源码并重新应用 `patches/` 中对应 patch（CodeArts `--stdio-worker` + `codearts2api-sso.patch`；Trae OAuth 回调）。
+4. `npm run build:codearts` 重新构建 CodeArts Worker。
+5. 启动 Gateway，检查首页/SSO/模型/测试（`npm test`）。不要覆盖 `data/` 中账号数据。
 
-## 排查问题
+## 排查
 
-- **8788 被占用**：`netstat -ano | findstr :8788` 查 PID；先停旧 WorkBuddy，再启动 Gateway。
-- **首页 Worker 失败**：展开卡片“诊断信息”或点“查看日志”；看 `lastError`（含启动失败 stderr 摘要）；检查 `data/<id>` 与 `config/gateway.json` 命令/路径。
-- **面板打不开/登录失败**：确认 `/admin/<id>/` 带尾斜杠；WorkBuddy/Qoder/Trae 面板登录用各自面板密码（非 Gateway 管理员密码，也不是 Gateway API Key）；CodeArts 用 `workerKeys.codearts`。
-- **API 401**：确认 `Authorization: Bearer <gatewayApiKey>`；不是 Worker Key。`/v1/models` 为空时先在首页“同步模型”，并确认对应 Worker 在运行。
-- **模型找不到/协议不支持**：`/v1/models` 确认 `publicModelId`；CodeArts 仅 `chat.completions`；模型可在首页禁用/启用。
-- **OAuth**：Qoder 设备码轮询（无本地监听）；Trae 通过 `/oauth/trae/authorize` 回 Gateway；WorkBuddy 根 `/oauth/callback`、`/auth/callback`；独立 CodeArts `/oauth/codearts/callback`。根 `/oauth/callback` 默认给运行中的 WorkBuddy（两套 CodeArts 回调冲突时见 `docs/ARCHITECTURE.md`）。
-- **测试**：`npm test`；单独：`node --test tests/ipc/*.test.mjs`、`node --test tests/api/*.test.mjs`、`node --test tests/integration/*.test.mjs`。
-
-## 已知限制 / 未完成
-
-1. **真实上游推理与 SSE 未实测**：Qoder/Trae/CodeArts 账号池为空；WorkBuddy 测试用空数据目录，未触碰真实账号快照；真实账号 chat 成功、真实上游 SSE/取消需用户登录账号后补测。
-2. **WorkBuddy Go 原生内核未接入**：第一版使用上游推荐的 Python 经典内核；Go 源码/说明保留，后续可做独立 Worker。
-3. **根 `/oauth/callback` 冲突**：WorkBuddy CodeArts/Raccoon 与独立 CodeArts 都要求根路径；Gateway 默认给 WorkBuddy，独立 CodeArts 用 `/oauth/codearts/callback` 或面板粘贴回调 URL。
-4. **旧 8788 服务**：本机当前被旧 WorkBuddy 占用，开发测试用临时端口；正式启动前需用户停旧服务（本项目未擅自停止）。
-5. **未提交/未推送 Git**：按要求本地开发，未配置远程、未 push。
+- **8788 被占用**：`netstat -ano | findstr :8788`；先停旧 WorkBuddy 再启动。
+- **面板仍弹登录**：确认是通过 `/admin/<id>/` 经 Gateway 访问，且 Gateway 已注入 shim；检查 `panel/status.authenticated=true`；查看 Worker 是否 `gatewayManaged=true`。
+- **API 401**：`/v1/*` 用 Gateway API Key；管理 API 用管理员 Cookie + CSRF，不要混用。
+- **Provider 测试失败**：看首页卡片最近错误/`lastError`；确认 Base URL、认证 Header、地域/Workspace/Deployment 配置；`manual` 模式不会自动发现模型，需要手动添加。
+- **本地 Runtime 连接失败**：确认外部 Runtime 已启动且只监听回环地址；vLLM/llama.cpp 的 Responses/Messages 等可选协议需在配置中显式启用；LM Studio 加载/卸载接口需当前版本支持。
+- **未完成/未验证项**：见 [docs/INCOMPLETE.md](docs/INCOMPLETE.md) 与 [docs/TEST_REPORT.md](docs/TEST_REPORT.md)。

@@ -1,8 +1,20 @@
 // Namespaced model registry. Raw model IDs may contain '/', so parsing is by
 // explicit provider + rawModelId mapping, never split('/') on the public ID.
+// Supports kernel workers, cloud API providers and local model runtimes.
 import fs from 'node:fs';
 import path from 'node:path';
 import { normalizeProtocols } from './protocol-capabilities.mjs';
+
+function normalizeCapabilities(input) {
+  const capabilities = { reasoning: 'unknown', vision: 'unknown', tools: 'unknown' };
+  if (input && typeof input === 'object') {
+    for (const key of ['reasoning', 'vision', 'tools']) {
+      const v = input[key];
+      if (typeof v === 'boolean') capabilities[key] = v;
+    }
+  }
+  return capabilities;
+}
 
 export class ModelRegistry {
   constructor({ root, cacheFile = 'data/models.json', logger = () => {} } = {}) {
@@ -23,10 +35,26 @@ export class ModelRegistry {
       this.updatedAt = parsed.updatedAt || null;
       for (const rec of Array.isArray(parsed.models) ? parsed.models : []) {
         if (!rec || !rec.publicModelId || !rec.providerId || !rec.rawModelId) continue;
-        this.models.set(rec.publicModelId, { ...rec, status: 'stale', stale: true });
+        this.models.set(rec.publicModelId, {
+          ...rec,
+          providerType: rec.providerType || 'kernel-worker',
+          vendor: rec.vendor || 'kernel',
+          protocols: normalizeProtocols(rec.protocols || []),
+          capabilities: normalizeCapabilities(rec.capabilities),
+          metadataSource: rec.metadataSource || 'upstream',
+          status: 'stale',
+          stale: true,
+        });
       }
       for (const p of Array.isArray(parsed.providers) ? parsed.providers : []) {
-        if (p && p.providerId) this.providers.set(p.providerId, { ...p, status: 'stale' });
+        if (p && p.providerId) {
+          this.providers.set(p.providerId, {
+            ...p,
+            providerType: p.providerType || 'kernel-worker',
+            vendor: p.vendor || 'kernel',
+            status: 'stale',
+          });
+        }
       }
     } catch (err) {
       this.logger(`model cache load failed: ${err.message}`);
@@ -37,7 +65,7 @@ export class ModelRegistry {
     try {
       fs.mkdirSync(path.dirname(this.cacheFile), { recursive: true });
       const payload = {
-        version: 1,
+        version: 2,
         updatedAt: this.updatedAt,
         providers: [...this.providers.values()],
         models: [...this.models.values()],
@@ -50,61 +78,118 @@ export class ModelRegistry {
     }
   }
 
+  _syncProviderModels(provider, rawModels, {
+    providerType = 'cloud-api',
+    vendor = null,
+    displayName = null,
+    protocols = [],
+    metadataSource = 'provider-api',
+    ownedBy = null,
+  } = {}) {
+    const providerId = provider.id;
+    const adapterProtocols = normalizeProtocols(protocols);
+    const now = new Date().toISOString();
+    const next = new Map();
+    for (const raw of rawModels || []) {
+      if (!raw) continue;
+      let rec = null;
+      if (typeof raw === 'object' && raw.publicModelId && raw.providerId === providerId && raw.rawModelId) {
+        const prev = this.models.get(raw.publicModelId);
+        rec = {
+          providerId,
+          providerType: raw.providerType || providerType,
+          vendor: raw.vendor || vendor,
+          rawModelId: raw.rawModelId,
+          publicModelId: raw.publicModelId,
+          protocols: normalizeProtocols(raw.protocols || adapterProtocols),
+          capabilities: normalizeCapabilities(raw.capabilities),
+          enabled: prev ? prev.enabled !== false : true,
+          status: 'available',
+          stale: false,
+          lastSeen: now,
+          metadataSource: raw.metadataSource || metadataSource,
+          ownedBy: raw.ownedBy || ownedBy || providerId,
+        };
+      } else {
+        if (typeof raw !== 'object') {
+          if (typeof raw !== 'string') continue;
+        }
+        const rawId = typeof raw === 'string' ? raw : (raw.id ?? raw.model ?? raw.name);
+        if (typeof rawId !== 'string' || !rawId.trim()) continue;
+        const id = rawId.trim();
+        const publicModelId = `${providerId}/${id}`;
+        const prev = this.models.get(publicModelId);
+        rec = {
+          providerId,
+          providerType,
+          vendor,
+          rawModelId: id,
+          publicModelId,
+          protocols: normalizeProtocols(raw.protocols || adapterProtocols),
+          capabilities: normalizeCapabilities(raw.capabilities),
+          enabled: prev ? prev.enabled !== false : true,
+          status: 'available',
+          stale: false,
+          lastSeen: now,
+          metadataSource: raw.metadataSource || metadataSource,
+          ownedBy: typeof raw.owned_by === 'string' ? raw.owned_by : (ownedBy || providerId),
+        };
+      }
+      next.set(rec.publicModelId, rec);
+    }
+    for (const [key, rec] of [...this.models.entries()]) {
+      if (rec.providerId === providerId) this.models.delete(key);
+    }
+    for (const [key, rec] of next) this.models.set(key, rec);
+    this.providers.set(providerId, {
+      providerId,
+      providerType,
+      vendor,
+      displayName: displayName || provider.displayName || providerId,
+      status: 'ok',
+      modelCount: next.size,
+      lastSync: now,
+      lastError: null,
+    });
+    this.updatedAt = now;
+    if (provider && typeof provider.setModelCount === 'function') {
+      provider.setModelCount(next.size, null);
+    }
+    this._persist();
+    return { providerId, modelCount: next.size, models: [...next.values()] };
+  }
+
+  async syncProvider(provider, rawModels) {
+    const providerId = provider.id;
+    const caps = typeof provider.getCapabilities === 'function' ? provider.getCapabilities() : {};
+    const protocols = caps.protocols || provider.config?.protocols || provider.protocols || [];
+    return this._syncProviderModels(provider, rawModels, {
+      providerType: provider.providerType || provider.kind || 'cloud-api',
+      vendor: provider.vendor || provider.config?.vendor || null,
+      displayName: provider.displayName || provider.config?.displayName || providerId,
+      protocols,
+      metadataSource: 'provider-api',
+    });
+  }
+
   async syncWorker(worker) {
     const providerId = worker.id;
     const adapterProtocols = normalizeProtocols(worker.status().protocols || worker.adapter.apiProtocols || []);
-    const now = new Date().toISOString();
     if (!worker.status || worker.status().process !== 'running') {
       return this.markProviderUnavailable(providerId, 'worker is not running');
     }
     try {
       const rawModels = await worker.listModels();
-      const next = new Map();
-      for (const raw of rawModels) {
-        if (!raw || typeof raw !== 'object') continue;
-        const rawId = raw.id ?? raw.model ?? raw.name;
-        if (typeof rawId !== 'string' || !rawId) continue;
-        const publicModelId = `${providerId}/${rawId}`;
-        const prev = this.models.get(publicModelId);
-        const protocols = normalizeProtocols(raw.protocols || adapterProtocols);
-        const capabilities = { reasoning: 'unknown', vision: 'unknown', tools: 'unknown' };
-        if (raw.capabilities && typeof raw.capabilities === 'object') {
-          for (const key of ['reasoning', 'vision', 'tools']) {
-            const v = raw.capabilities[key];
-            if (typeof v === 'boolean') capabilities[key] = v;
-          }
-        }
-        const rec = {
-          providerId,
-          rawModelId: rawId,
-          publicModelId,
-          protocols,
-          capabilities,
-          enabled: prev ? prev.enabled !== false : true,
-          status: 'available',
-          stale: false,
-          lastSeen: now,
-          metadataSource: 'upstream',
-          ownedBy: typeof raw.owned_by === 'string' ? raw.owned_by : providerId,
-        };
-        next.set(publicModelId, rec);
-      }
-      // Replace only this provider's models; keep other providers untouched.
-      for (const [key, rec] of [...this.models.entries()]) {
-        if (rec.providerId === providerId) this.models.delete(key);
-      }
-      for (const [key, rec] of next) this.models.set(key, rec);
-      this.providers.set(providerId, {
-        providerId,
-        status: 'ok',
-        modelCount: next.size,
-        lastSync: now,
-        lastError: null,
+      const result = this._syncProviderModels(worker, rawModels, {
+        providerType: 'kernel-worker',
+        vendor: 'kernel',
+        displayName: worker.displayName || providerId,
+        protocols: adapterProtocols,
+        metadataSource: 'upstream',
+        ownedBy: providerId,
       });
-      this.updatedAt = now;
-      worker.setModelCount(next.size, null);
-      this._persist();
-      return { providerId, modelCount: next.size, models: [...next.values()] };
+      worker.setModelCount(result.modelCount, null);
+      return result;
     } catch (err) {
       return this.markProviderUnavailable(providerId, err.message);
     }
@@ -119,9 +204,12 @@ export class ModelRegistry {
       rec.stale = true;
       count += 1;
     }
+    const prev = this.providers.get(providerId) || { providerId };
     this.providers.set(providerId, {
-      ...(this.providers.get(providerId) || { providerId }),
+      ...prev,
       providerId,
+      providerType: prev.providerType || 'kernel-worker',
+      vendor: prev.vendor || (prev.providerType === 'kernel-worker' ? 'kernel' : null),
       status: 'unavailable',
       modelCount: count,
       lastError: String(error || 'unavailable'),
@@ -132,18 +220,30 @@ export class ModelRegistry {
     return { providerId, error: String(error || 'unavailable'), modelCount: count };
   }
 
+  removeProvider(providerId) {
+    for (const [key, rec] of [...this.models.entries()]) {
+      if (rec.providerId === providerId) this.models.delete(key);
+    }
+    this.providers.delete(providerId);
+    this.updatedAt = new Date().toISOString();
+    this._persist();
+  }
+
   async syncAll(workerManager) {
     const workers = workerManager.list().filter((w) => w.status().process === 'running');
     return Promise.all(workers.map((w) => this.syncWorker(w)));
   }
 
-  list({ providerId = null, enabledOnly = false, includeStale = true } = {}) {
+  list({ providerId = null, enabledOnly = false, includeStale = true, providerType = null, vendor = null, protocol = null } = {}) {
     const out = [];
     for (const rec of this.models.values()) {
       if (providerId && rec.providerId !== providerId) continue;
+      if (providerType && rec.providerType !== providerType) continue;
+      if (vendor && rec.vendor !== vendor) continue;
+      if (protocol && !(rec.protocols || []).includes(protocol)) continue;
       if (enabledOnly && rec.enabled === false) continue;
       if (!includeStale && rec.stale) continue;
-      out.push({ ...rec });
+      out.push({ ...rec, capabilities: { ...(rec.capabilities || {}) }, protocols: [...(rec.protocols || [])] });
     }
     out.sort((a, b) => a.publicModelId.localeCompare(b.publicModelId));
     return out;
@@ -151,7 +251,11 @@ export class ModelRegistry {
 
   get(publicModelId) {
     const rec = this.models.get(publicModelId);
-    return rec ? { ...rec } : null;
+    return rec ? {
+      ...rec,
+      protocols: [...(rec.protocols || [])],
+      capabilities: { ...(rec.capabilities || {}) },
+    } : null;
   }
 
   setEnabled(publicModelId, enabled) {
@@ -169,10 +273,16 @@ export class ModelRegistry {
 
   summary() {
     const models = [...this.models.values()];
+    const byType = {};
+    for (const m of models) {
+      const t = m.providerType || 'unknown';
+      byType[t] = (byType[t] || 0) + 1;
+    }
     return {
       total: models.length,
       enabled: models.filter((m) => m.enabled !== false).length,
       stale: models.filter((m) => m.stale).length,
+      byType,
       providers: Object.fromEntries([...this.providers.entries()]),
       updatedAt: this.updatedAt,
     };

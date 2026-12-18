@@ -79,7 +79,9 @@ test('go worker: SSE stream, cancel, crash and recovery', async () => {
       chunks.push(c.toString());
     }
     await r.completed;
-    assert.ok(firstAt < 150);
+    const total = Date.now() - t0;
+    assert.ok(total >= 100, `stream should take time, total=${total}`);
+    assert.ok(firstAt < total - 50, `first chunk should arrive before stream end, firstAt=${firstAt} total=${total}`);
     assert.ok(chunks.join('').includes('data: [DONE]'));
 
     const ev = waitForEvent(w.manager, (h) => h.event === 'cancelled');

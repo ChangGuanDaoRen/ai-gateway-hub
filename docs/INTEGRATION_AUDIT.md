@@ -16,7 +16,7 @@
 | Go | `go1.27.4 windows/amd64` |
 | Rust | `rustc 1.100.0`（四个上游均不需要 Rust） |
 | Git | `2.56.1.windows.1` |
-| 本地上游来源 | `C:\tools\relay-hub\{workbuddy-hub,qoder2api-hub,trae2api-hub,codearts2api}`（只读复制；原目录未修改） |
+| 上游源码副本 | `third_party/upstream/{workbuddy-hub,qoder2api-hub,trae2api-hub,codearts2api}`（项目内自包含副本；运行时不依赖外部目录） |
 | 当前 8788 占用 | 2026-12-18 08:15 实测已有进程监听 `127.0.0.1:8788`（旧 WorkBuddy 服务）；开发期用测试端口验证，最终默认配置仍为 8788 |
 
 ## 1. WorkBuddy2API-Hub（`niyouqianma/workbuddy2api-hub` v2.7.8）
@@ -45,7 +45,7 @@
   - Raccoon 出口：`wb_raccoon.oauth_start(cfg, port=8788)` 生成 `redirect=http://127.0.0.1:<port>/auth/callback`；Gateway 根路径 `/auth/callback` 路由到 WorkBuddy Worker。
 - 数据目录：
   - 默认由 `wb_layout.py` 解析：`DATA = APP`（源码/便携目录）；支持 `--accounts-dir`、`--usage-dir`；catalog/media/subbridge 支持环境变量 `WB_PROXY_CATALOG_DIR`、`WB_MEDIA_DIR`、`WB_SUBBRIDGE_DATA_DIR`。
-  - 本机原数据位于 `C:\tools\relay-hub\workbuddy-hub\internal\wb-proxy\{accounts,usage,catalog,pricing}`（12+23+2+1 文件）；本项目复制到 `data/workbuddy/`，不改原目录。
+  - 本项目数据目录 `data/workbuddy/` 为隔离副本（Git 忽略；运行时不读取外部反代部署目录）。
 - 双内核：
   - README/CHANGELOG 明确：Python 经典内核「稳定·推荐」；Go 原生内核「性能好、仍可能少量 Bug、稳定性不如 Python」；Go 代码位于独立仓库 `niyouqianma/workbuddy2api-hub-go`，本便携包内 `bin/` 为可选原生桥/Go 网关二进制（本次未复制 bin，不改变 Python 内核）。
   - 第一版 Worker 复用 **Python 经典内核**（`wb_proxy.py` + 原 Handler），不启动 Go 原生内核/混合管理器；Go 原生内核不丢弃，源码/文档保留，后续可作为独立 Worker 适配（记录为未完成项）。
@@ -81,7 +81,7 @@
   - `qoder_accounts.AccountPool.start_login()`（约 4887 行）构造 `https://…/device/selectAccounts?...` 设备授权 URL（CN `redirect_uri=qoder-work-cn://`，Intl `qoder://aicoding.aicoding-agent/login-success`，`send_redirect_uri` 按区配置）；`poll_login()` 轮询 `/api/v1/deviceToken/poll`；**不使用本地 HTTP 回调监听器**。Gateway 只需把面板 API 原样经 IPC 转发，无需额外 `/oauth/qoder/callback` 监听。
 - 数据目录：
   - 默认 `ACCOUNTS_DIR = <app>/accounts`、`USAGE_DIR` 由 `qoder_logpaths.resolve_usage_dir(<app>)` 解析；`--accounts-dir`/`--usage-dir` 可覆盖；`BASEPROMPT_PATH` 位于源码目录 `baseprompt.json`。
-  - 本机 `C:\tools\relay-hub\qoder2api-hub\accounts` 当前含 `settings.json`（面板密码 hash 与调度器目录），项目复制到 `data/qoder/accounts`；无账号凭据（空池）。
+  - 本项目 `data/qoder/accounts` 为隔离副本（含 `settings.json` 面板密码 hash 与调度器目录；无账号凭据，空池）。
 - 改造方式：新增 `workers/qoder/worker.py`：
   1. 保存协议 stdout、重定向 fd1 到 stderr；
   2. 导入 `qoder_proxy`，Monkeypatch `qoder_proxy._ExclusiveHTTPServer` 为非绑定 FakeServer（`server_address=('127.0.0.1', 8788)`、`serve_forever()` 进入 stdio IPC 循环、`server_close()` 清理）；Monkeypatch 端口探活相关函数/用 `--port` 不冲突端口避免实际探测（或设置 `--port 0`）；调用 `qoder_proxy.main()` 完成原有初始化（POOL、调度器、设置、日志）；
@@ -178,3 +178,38 @@
 - **CodeArts**：`cmd/server/main.go` 增加 `--stdio-worker` 并新增 `internal/server/stdio.go`（见 `patches/codearts2api.patch`）；Go 1.27.4 编译成功。`/healthz` 200、带本地 Key `/v1/models` 200、`/` 200；经 `/admin/codearts/` 返回原 panel.html（其自身用 `location.pathname` 计算 BASE，无需 shim），`/admin/api/overview` 与 `/v1/models` 带 Key 200；停止/启动后模型路由恢复且单监听不变。`/v1/messages` 对 CodeArts 模型返回 400 `protocol_not_supported`；chat 到达 Worker 因无账号返回 503。
 - **统一 API**：`/v1/models` 聚合 WorkBuddy/Qoder/CodeArts 模型（Trae 空池 0 模型）；命名空间保留 raw ID（含斜杠）；能力未知为 unknown；模型禁用/启用与 stale 标记经测试验证。
 - **未验证**：真实账号 chat 成功、真实上游 SSE/取消（账号池为空；测试 Worker 覆盖协议/SSE/取消/崩溃）；账号增删/签到/配置保存等管理操作；WorkBuddy Go 原生内核；根 `/oauth/callback` 并发冲突。
+
+---
+
+# 第二轮 P0：基线、认证审计与改造范围（2026-12-18）
+
+## 1. 基线检查
+
+| 项 | 实测 |
+|---|---|
+| Git 分支 | `main` |
+| 基线提交 | `01e60a6` `初始提交：AI Gateway Hub 单端口网关与四内核 stdio Worker` |
+| 工作区状态 | 干净（修改前 `git status --short` 无输出） |
+| 保护分支 | 创建本地备份分支 `backup/pre-round2-20261218` 指向基线提交（未推送） |
+| 测试基线 | `npm test`：43 tests / 43 pass / 0 fail / 0 skipped |
+| `config/gateway.json` | 已检查结构（host/port/workers/secretRefs/storage）；未修改真实文件 |
+| `data/secrets.json` | 只读检查结构与引用；未打印值、未修改；未创建真实 `data/providers.json` / `data/provider-secrets.json` |
+| 真实账号数据 | `data/workbuddy/` 快照、`data/qoder/`、`data/trae/`、`data/codearts/` 未修改；测试均用临时目录或空数据目录 |
+| 其他项目 | 未修改外部反代部署目录；本项目运行时自包含，无外部依赖 |
+
+## 2. 认证位置审计（改造前）
+
+| 项目 | 原有认证位置 | 改造前问题 | 改造方式 |
+|---|---|---|---|
+| Gateway 首页/API | `src/security/admin-auth.mjs`、`src/server/router.mjs` 的 `requireAdmin` | 只保护 `/api/gateway/*`；`/admin/*` 无统一 Session；无 CSRF | 新增 `admin-middleware.mjs` 全局中间件；Session 绑定 CSRF；登录/跳转/401/注销统一；`/admin`、`/providers`、别名 API 全部保护 |
+| WorkBuddy | `wb_http_auth.py` `RequestAuth._panel_ok`（`X-Panel-Token` → `PANEL.valid`）、`_key_ok`、`wb_management_panel.py` `/panel/login` | 浏览器需第二次输入面板密码；`/admin/workbuddy/` 直接暴露原面板认证 | Gateway 剥离客户端 `X-AIGW-*`/`X-Panel-Token`/`Authorization`，签名内部 HMAC；`workers/workbuddy/worker.py` monkeypatch `_panel_ok`/`_key_ok` 对可信请求返回 True；原 Handler 保留；前端 shim 隐藏登录闸门 |
+| Qoder | `qoder_proxy.py` `Handler._panel_ok`（`X-Panel-Token` + 密码绑定）、`_key_ok`、`/panel/login` | 浏览器需第二次输入 Qoder 面板密码；`_is_panel_route` 直接 401 | 同上：`workers/qoder/worker.py` monkeypatch `_panel_ok`/`_panel_token`；内部 HMAC 由 `http_worker.py` 校验 |
+| Trae | `trae_proxy.py` `Handler._panel_ok`（`X-Panel-Token`）、`_key_ok`、`/panel/login`；OAuth `POOL` 以 `_panel_token()` 作为 owner | 浏览器需第二次登录；OAuth owner 依赖面板 token | 同上：`workers/trae/worker.py` monkeypatch `_panel_ok`/`_panel_token`（可信时返回兼容 owner）；OAuth start/callback 经 Gateway 内部 HMAC 与 state 映射，仍无临时 TCP 监听 |
+| CodeArts | `internal/server/handler.go` `withAuth` 校验 `Authorization: Bearer api_key`；`panel.html` 用 `localStorage` 保存 API Key 并显示登录表单 | 浏览器必须输入 CodeArts API Key；Key 可能进入 LocalStorage/前端请求；管理 API 401 | 新增 `patches/codearts2api-sso.patch`：Go `verifyInternalAdmin` 校验 Gateway HMAC，`withAuth` 通过则跳过原 Key 检查；原 Key 检查保留给 native/推理；Gateway 剥离客户端 Authorization，不注入 Worker Key；前端 shim 隐藏 `#loginView`/`#btnLogout`，无 Key 泄露；重新构建 `data/codearts/bin/codearts2api.exe` |
+| 四个面板前端 | WorkBuddy/Qoder/Trae `#panelGate`、`panelLogout()`；CodeArts `#loginView`、`#btnLogout` | 二次登录表单/独立注销按钮仍显示 | `admin-rewrite.mjs` 注入 CSS/JS shim：`window.__AIGW_SSO__=true`、`window.__AIGW_CSRF__`、隐藏重复登录入口、自动加 CSRF Header、返回首页链接；不依赖前端变量做安全认证 |
+
+## 3. 改造后新增/修改核心文件
+
+- 新增：`src/security/admin-middleware.mjs`、`src/security/internal-auth.mjs`、`src/security/provider-secrets.mjs`、`src/server/provider-router.mjs`、`src/providers/**`、`public/login.html`、`scripts/migrate-secrets.mjs`、`docs/{SSO_ACCEPTANCE,PROVIDER_MATRIX,RUNTIME_MATRIX,INCOMPLETE}.md`。
+- 修改：`src/security/admin-auth.mjs`、`secret-store.mjs`、`src/server/{router,admin-router,admin-rewrite,api-router,config,gateway}.mjs`、`src/workers/base-worker.mjs`、`src/workers/codearts/adapter.mjs`、`src/routing/{model-registry,model-router}.mjs`、`workers/_lib/http_worker.py`、`workers/{workbuddy,qoder,trae}/worker.py`、`third_party/upstream/codearts2api/internal/server/handler.go`、`public/{index.html,js/app.js,css/app.css}`、`scripts/{init-local,stop-gateway}.mjs`、`config/gateway.example.json`、`package.json`、测试文件。
+- 未改动真实账号/密钥值；`data/secrets.json` 保持原样；`data/codearts/bin/codearts2api.exe` 为按新 patch 重建的构建产物（忽略在 Git 外）。

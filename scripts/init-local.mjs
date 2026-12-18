@@ -41,7 +41,11 @@ if (!fs.existsSync(configFile)) {
     adminAuthRef: 'local:adminPassword',
     localSecretsFile: 'data/secrets.json',
   };
-  cfg.storage = { modelCacheFile: 'data/models.json' };
+  cfg.storage = {
+    modelCacheFile: 'data/models.json',
+    providersFile: 'data/providers.json',
+    providerSecretsFile: 'data/provider-secrets.json',
+  };
   for (const w of cfg.workers || []) {
     if (w.id === 'trae') {
       w.env = { ...(w.env || {}), AIGW_TRAE_OAUTH_REDIRECT: '${GATEWAY_URL}/oauth/trae/authorize' };

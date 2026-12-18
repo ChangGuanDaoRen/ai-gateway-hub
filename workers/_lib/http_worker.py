@@ -5,11 +5,57 @@ handler instance; the original handler reads/writes standard HTTP/1.1 bytes.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
+import os
 import socket
 import threading
 import time
 
 from ipc import RequestCancelled
+
+
+
+def _header_value(headers, name):
+    target = name.lower()
+    for key, value in (headers or {}).items():
+        if str(key).lower() != target:
+            continue
+        if isinstance(value, list):
+            return str(value[0]) if value else ""
+        return str(value)
+    return ""
+
+
+def verify_internal_auth(req):
+    """Verify a Gateway-signed internal admin credential for this request."""
+    if os.environ.get("AIGW_MANAGED") != "1":
+        return False
+    key = os.environ.get("AIGW_INTERNAL_KEY") or ""
+    worker_id = os.environ.get("AIGW_WORKER_ID") or ""
+    if not key or not worker_id:
+        return False
+    header = _header_value(req.headers, "x-aigw-internal-auth")
+    parts = header.split(".") if header else []
+    if len(parts) != 4 or parts[0] != "v1":
+        return False
+    _, ts_raw, nonce, signature = parts
+    if not ts_raw.isdigit() or not nonce:
+        return False
+    if len(signature) != 64:
+        return False
+    try:
+        timestamp = int(ts_raw)
+    except ValueError:
+        return False
+    if abs(int(time.time()) - timestamp) > 60:
+        return False
+    payload = "\n".join([
+        "v1", worker_id, str(req.method or "GET").upper(),
+        str(req.path or "/"), str(req.query or ""), ts_raw, nonce,
+    ])
+    expected = hmac.new(key.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature.lower())
 
 
 class FakeServer:
@@ -266,6 +312,17 @@ def make_http_handler(handler_cls, server_obj, log=None):
                 except Exception:
                     pass
 
+        if os.environ.get("AIGW_MANAGED") == "1":
+            trusted = verify_internal_auth(req)
+            sanitized = {}
+            for key, value in (req.headers or {}).items():
+                lk = str(key).lower()
+                if lk.startswith("x-aigw-") or lk == "x-panel-token":
+                    continue
+                sanitized[key] = value
+            if trusted:
+                sanitized["X-AIGW-Trusted-Admin"] = "1"
+            req.headers = sanitized
         headers = _request_headers(req)
         has_content_length = any(str(k).lower() == "content-length" for k in headers)
         prefetched_body = None

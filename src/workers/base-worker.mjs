@@ -1,4 +1,5 @@
 // One managed worker process: stdio RPC, health, models, safe lifecycle.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { RpcClient } from '../ipc/rpc-client.mjs';
@@ -7,6 +8,7 @@ import { RingLog, redactString } from '../security/redaction.mjs';
 import { buildWorkerEnv, resolveWorkerCommand, captureWorkerIdentity, checkWorkerIdentity, stopVerifiedWorker } from '../process/process-manager.mjs';
 import { isProcessAlive } from '../process/process-identity.mjs';
 import { getAdapter } from './adapters.mjs';
+import { createInternalAuthHeader } from '../security/internal-auth.mjs';
 
 function timeoutSignal(ms) {
   const ac = new AbortController();
@@ -27,6 +29,10 @@ export class BaseWorker {
     this.gatewayUrl = gatewayUrl;
     this.adapter = getAdapter(config);
     this.enabled = config.enabled !== false;
+    this.gatewayManaged = config.gatewayManaged !== false && config.mode !== 'native';
+    // Per-process internal auth key. It is generated at runtime and injected
+    // only into this worker's environment; never persisted or logged.
+    this._internalKey = crypto.randomBytes(32).toString('hex');
     this.adminPrefix = config.adminPrefix || `/admin/${this.id}/`;
     if (!this.adminPrefix.startsWith('/') || !this.adminPrefix.endsWith('/')) {
       throw new Error(`worker ${this.id}: adminPrefix must start and end with '/': ${this.adminPrefix}`);
@@ -75,6 +81,16 @@ export class BaseWorker {
       }
     }
     if (this.id === 'trae' && extraEnv.QODER_DISABLE === undefined) extraEnv.QODER_DISABLE = '1';
+    if (this.gatewayManaged) {
+      // Force these after config env so a config file cannot override them.
+      extraEnv.AIGW_MANAGED = '1';
+      extraEnv.AIGW_WORKER_ID = this.id;
+      extraEnv.AIGW_INTERNAL_KEY = this._internalKey;
+    } else {
+      delete extraEnv.AIGW_MANAGED;
+      delete extraEnv.AIGW_WORKER_ID;
+      delete extraEnv.AIGW_INTERNAL_KEY;
+    }
     if (this.adapter.defaultEnv) {
       for (const [k, v] of Object.entries(this.adapter.defaultEnv)) {
         if (extraEnv[k] === undefined) extraEnv[k] = v;
@@ -111,6 +127,7 @@ export class BaseWorker {
       displayName: this.displayName,
       adapter: this.adapter.id,
       enabled: this.enabled,
+      gatewayManaged: this.gatewayManaged,
       adminPrefix: this.adminPrefix,
       adminUrl: this.adminPrefix,
       version: this._version || 'unknown',
@@ -226,6 +243,17 @@ export class BaseWorker {
     this._identity = null;
     this._setState({ process: 'failed', ipc: 'disconnected', api: 'error', lastError: msg });
     this._log(msg);
+  }
+
+  createInternalAuthHeader({ method, path, query = '' }) {
+    if (!this.gatewayManaged) return null;
+    return createInternalAuthHeader({
+      key: this._internalKey,
+      workerId: this.id,
+      method,
+      path,
+      query,
+    });
   }
 
   request(opts) {
