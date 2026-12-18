@@ -157,3 +157,13 @@ Node.js 26 Gateway（server.mjs / src/server/*）
 - API 日志：时间戳 + `[api]` + `action=` + path + `provider=` + `type=` + `model=` + `status=` + `ms=`。
 - Worker 日志/状态事件带时间戳与 workerId；所有日志经 `redactString` 脱敏（API Key、Token、Cookie、Authorization、OAuth 凭据、内部 HMAC）。
 - `/api/gateway/status` 返回 `recentErrors`、`recentEvents`、三类管理单元状态、`providerSummary` 与模型汇总；Provider/Runtime 详情页有独立日志/错误显示。
+
+
+## 5.7 第五轮：运行一致性、异步竞态与交互
+
+- **托管 Runtime 生命周期事务**：`setEnabled(false)` 与 `remove()` 对 Gateway 自有进程改为“先停进程 → 再持久化 → 失败补偿”；停止失败返回 `RUNTIME_STOP_FAILED` 且不改配置；持久化失败尝试重启并验证，补偿失败返回 `RUNTIME_TRANSACTION_PARTIAL_FAILURE`（`partial_failure`）并保留 PID/identity/cleanupPending。外部 Runtime 永不停止。
+- **运行中托管配置保护**：`ProviderManager.update()` 检测自有进程存活时，对 `baseUrl`、`hosting.command/args/cwd/env/envRefs`、`enabled` 变更返回 `RUNTIME_STOP_REQUIRED`（409），避免配置与实际 OS 进程不一致；非关键字段仍可编辑；生命周期操作用 `_lifecycleBusy` 去重，冲突返回 `PROVIDER_OPERATION_CONFLICT`。
+- **前端异步竞态**：`loadModels()` 递增请求序号、280ms 防抖、AbortController，旧响应/失败忽略；`refreshStatus()` 返回 `{ok, skipped, error}` 并维护 in-flight Promise，跳过不当成功；`performOperation()` 同时检查响应 `ok` 字段，区分 success/failed/partial_failure/cancelled_wait/pending_confirmation/stale。
+- **统一 Modal Controller**：焦点进入、Tab/Shift+Tab 循环、Esc 策略关闭、背景 `inert`、焦点栈与恢复、危险操作统一确认弹窗（对象名/ID/影响范围/确认前重查状态）；移动端抽屉键盘与焦点管理。
+- **详情局部更新**：编辑/焦点/脏状态期间仅更新状态/健康/PID/错误/时间字段，不重建 DOM，保留输入、光标、滚动、筛选与展开状态；日志独立刷新保留滚动。
+- **管理员密码迁移**：`scripts/migrate-admin-password.mjs`（`npm run migrate:admin-password -- --apply`）显式设置 `adminPassword='admin'`，只改该字段、先备份、严格校验、临时文件校验+原子替换、失败保留原文件、不输出密钥；`init-local.mjs` 不重置已有密码。

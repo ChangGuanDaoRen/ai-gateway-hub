@@ -1,6 +1,6 @@
 # 集成状态
 
-更新时间：2026-12-18（第四轮改造后）
+更新时间：2026-12-18（第五轮改造后）
 
 口径严格区分：未开始 → 已审计 → 已实现 → 自动化/Mock 测试通过 → 真实环境验证 → 完整验收通过。未实测项保持未完成。
 
@@ -36,6 +36,17 @@
 | 面板整体改版（侧栏/顶栏/主题/Operation Center/stale/详情轮询/响应式/无障碍） | ✅ | ✅ 真实 Chrome E2E `ui.e2e.test.mjs`；`lifecycle.test.mjs` 静态/路由断言 | ✅ Chrome headless 临时 profile；未做真实云/Runtime/真实账号面板点击 |
 | 文档同步（README/架构/路由/矩阵/SSO/测试/排查/未完成） | ✅ | — | — |
 
+## 1.2 第五轮运行一致性与交互状态（2026-12-18）
+| 项目 | 实现 | 验证 | 真实环境边界 |
+|---|---|---|---|
+| 托管 Runtime 禁用/删除事务（先停进程再持久化、失败补偿、partial_failure、保留 PID/cleanupPending） | ✅ `provider-manager.mjs` | ✅ `runtime-consistency.test.mjs`（5 项）+ `transactions.test.mjs`（删除部分失败） | ⚠️ 真实 Runtime 进程停止失败用注入模拟，未用真实二进制验证 |
+| 运行中修改托管关键配置 `RUNTIME_STOP_REQUIRED` | ✅ 拒绝保存 baseUrl/command/args/cwd/env/envRefs/enabled 变更 | ✅ E2E + 单测 6 类字段 | ⚠️ 真实 Runtime 未安装 |
+| 模型搜索竞态（防抖/请求序号/AbortController/忽略旧响应） | ✅ `app.js` | ✅ E2E（旧请求晚返回/取消失败不覆盖） | — |
+| 详情轮询输入保持 + 局部状态更新 | ✅ 焦点/脏/草稿/展开/滚动保护 | ✅ E2E（跨两次轮询+失焦同步） | — |
+| 手动刷新结果对象 + 统一操作结果判断（ok/skipped/error/partial_failure/cancelled_wait） | ✅ | ✅ E2E（ok:false、失败、部分失败、取消后重读） | — |
+| 统一 Modal Controller + 确认弹窗 + 移动端抽屉键盘 | ✅ inert/焦点陷阱/焦点恢复/栈 | ✅ E2E（1920/1440/1024/768/390、纯键盘、焦点） | — |
+| 默认管理员密码显式迁移脚本 `migrate:admin-password -- --apply` | ✅ 只改密码+备份+校验+原子+不输出密钥 | ✅ `auth.test.mjs` | ⚠️ 未对本机真实 secrets 执行（当前已是 admin） |
+
 ## 2. 四个内核状态（真实 Worker，隔离数据）
 
 | 项目 | 启动/IPC | 原面板 SSO | 管理操作 | 真实账号推理/SSE |
@@ -45,11 +56,11 @@
 | Trae v1.11.0 | ✅ stdio，无 TCP Listener | ✅ `/admin/trae/`；dashboard 资源 | ✅ OAuth start/cancel（Gateway 回调、无临时 listener、state 校验）；账号管理未实测 | ❌ 未用真实账号验证 |
 | CodeArts2API `4047d1f` | ✅ `--stdio-worker`，无 TCP Listener | ✅ `/admin/codearts/`；overview/models 无 Authorization 头 200 | ⚠️ overview/models/启停重启已验证；OAuth 完整回调/账号管理未实测 | ❌ 未用真实账号验证 |
 
-## 3. 本轮验证读数（2026-12-18）
+## 3. 本轮验证读数（2026-12-18，第五轮）
 
-- `npm test`：**94 tests / 94 pass / 0 fail / 0 skipped**（串行 `--test-concurrency=1`，含真实 Worker 集成与浏览器 E2E；约 110 秒）。
-- `npm run test:e2e`：**1 test / 1 pass / 0 fail / 0 skipped**（Chrome headless/CDP，约 28–32 秒）。
-  - IPC 23；Gateway 9；Security 4；SSO 3；Providers 6；Runtimes 5；Lifecycle 7；真实 Worker 集成 8。
+- `npm test`：**104 tests / 104 pass / 0 fail / 0 skipped**（串行 `--test-concurrency=1`，含真实 Worker 集成与浏览器 E2E；约 130 秒）。
+- `npm run test:e2e`：**2 tests / 2 pass / 0 fail / 0 skipped**（Chrome headless/CDP，两个场景约 55–60 秒）。
+  - IPC 23；Gateway 9；Security 4；SSO 3；Providers 6；Runtimes 5；Lifecycle 7；真实 Worker 集成 8；HTTP Client 7；Provider Retry 2；Transactions 6；Process Lifecycle 7；Auth 5；Config Validation 2；OAuth State 3；Runtime Consistency 5；浏览器 E2E 2。
 - 默认启动：Gateway 启动后 `workersRunning=0`（两 Worker autoStart=false）；`/v1/models` 为空；autoStart=true 仅启动对应实例；autoStart 修改后重启恢复。
 - Cloud Provider：同厂商多实例 `cloud-a`/`cloud-b` 独立；stop/disable 后 `/v1/models` 排除并返回 `provider_stopped`/`provider_disabled`，另一实例照常推理；失败 Provider 不影响其他；`autoStart` 重启恢复。
 - Local Runtime：connect/disconnect 独立；停止/断开/禁用后模型不可用，恢复连接/同步后恢复；同 raw ID 在来源间不冲突；含 `/` ID 保留 `rawModelId`；别名保存；禁用模型 409、协议不支持 400；`/v1/models` 不含密钥。
@@ -60,4 +71,4 @@
 
 ## 4. 未完成与边界
 
-见 [docs/INCOMPLETE.md](docs/INCOMPLETE.md)。核心：真实云 API Key 未验证；本地 Runtime 未安装/未真实连接；Runtime 真实进程托管未用真实 Runtime 验证；真实账号推理/原面板业务操作未验证；浏览器 E2E 已在 Mock/测试 Worker 环境通过；`/v1/embeddings` 未实现；真实 `data/secrets.json` 未迁移；第三轮已提交推送；**第四轮改动仅保留本地工作区（未 push、未创建远程提交/Release）**；旧外部 WorkBuddy 服务未停止；真实 WorkBuddy 数据已本地导入并验证（数据目录 Git 忽略，未发起真实推理）。
+见 [docs/INCOMPLETE.md](docs/INCOMPLETE.md)。核心：真实云 API Key 未验证；本地 Runtime 未安装/未真实连接；Runtime 真实进程托管未用真实 Runtime 验证；真实账号推理/原面板业务操作未验证；浏览器 E2E 已在 Mock/测试 Worker 环境通过；`/v1/embeddings` 未实现；真实 `data/secrets.json` 未迁移；第三轮已提交推送；**第四轮三个提交已推送到 origin/main；第五轮改动仅保留本地工作区（未 push、未创建远程提交/Release）**；旧外部 WorkBuddy 服务未停止；真实 WorkBuddy 数据已本地导入并验证（数据目录 Git 忽略，未发起真实推理）。

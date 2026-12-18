@@ -1,6 +1,6 @@
 # 故障排查
 
-更新时间：2026-12-18（第四轮）
+更新时间：2026-12-18（第五轮）
 
 > 不要打印、提交或外发 `data/secrets.json`、`data/provider-secrets.json`、Worker 账号数据、Cookie/Token/CSRF。查看密钥文件时只看键名/状态，不输出值。修改任何配置前先停 Gateway 并备份 `data/` 与 `config/gateway.json`。
 
@@ -8,7 +8,7 @@
 
 ### `429 login_rate_limited` / 登录被限速
 - 原因：首次安装默认管理员密码为 `admin`，连续失败会按来源渐进延迟（默认前 2 次失败免费，第 3 次后从 250ms 起指数增长，最大 30s；5 分钟失败窗口自动过期，不永久锁死）。
-- 处理：等待 `Retry-After` 秒后重试；若密码已忘记/改错，停止 Gateway 后修复 `data/secrets.json` 的 `adminPassword`（保留其他字段）再启动；不要用脚本暴力尝试。
+- 处理：等待 `Retry-After` 秒后重试；若密码已忘记/改错，停止 Gateway 后修复 `data/secrets.json` 的 `adminPassword`（保留其他字段）再启动；若要把已有安装密码显式设回默认 `admin`，执行 `npm run migrate:admin-password -- --apply`（只改该字段、先备份、原子替换、不打印密钥），不要用脚本暴力尝试。
 - 日志：查看管理面板“日志与诊断”或控制台 `[admin-auth] login failed/rate limited`，日志不含密码、Cookie、Session Token、CSRF Token。
 
 ### 默认密码风险
@@ -71,3 +71,23 @@
 - 管理面板：总览“最近错误/最近活动”、日志与诊断“配置与状态文件诊断”、各实例详情日志、Operation Center 结果。
 - 控制台：`start.cmd` 窗口输出；日志经 `src/security/redaction.mjs` 脱敏。
 - 本机文件：`logs/`（如启用），`data/*.bak-*`、`data/providers.json`、`data/worker-state.json`（不提交/外发）。
+
+
+## 第五轮新增故障与处理
+
+### 运行中修改托管 Runtime 配置报 `RUNTIME_STOP_REQUIRED`（409）
+- 原因：Gateway 自有托管进程正在运行，修改 `baseUrl`/`hosting.command/args/cwd/env/envRefs`/`enabled` 不会影响已启动的 OS 进程，会导致配置与实际进程不一致。
+- 处理：先执行“停止托管进程”（仅 Gateway 自有、验证 PID/路径/创建时间），再修改配置并重启；非关键字段（显示名、超时、模型管理输入）可直接修改。
+
+### `RUNTIME_TRANSACTION_PARTIAL_FAILURE` / `PROVIDER_OPERATION_CONFLICT`
+- `RUNTIME_TRANSACTION_PARTIAL_FAILURE`（`partial_failure`）：禁用/删除托管 Runtime 时进程已停止但配置写入失败，且重启补偿也失败。检查托管卡片的 PID、`cleanupPending`、退出原因与配置/密钥备份；按实际状态处理，不要反复保存覆盖。
+- `PROVIDER_OPERATION_CONFLICT`（409）：同一实例正在执行其他生命周期操作。等待 Operation Center 中该实例的操作完成后重试。
+
+### 操作结果显示“失败/部分完成”而不是成功
+- 第五轮起所有写操作同时检查 HTTP 状态与响应 `ok` 字段：HTTP 200 但 `{ok:false}` 也显示失败；回滚失败显示部分完成；取消客户端等待显示“已取消等待”并重读真实状态。无需处理即可看到真实结果；按错误码提示的后续动作执行。
+
+### 弹窗/抽屉焦点异常
+- 弹窗打开后焦点进入弹窗、Tab/Shift+Tab 在弹窗内循环、Esc 关闭并回到触发元素；背景 `inert` 不可交互。若焦点异常，确认浏览器支持 `inert`（Chrome 159 已支持）；移动端抽屉同理，Esc/遮罩/导航会关闭并把焦点还给菜单按钮。
+
+### 模型搜索结果“跳回旧结果”
+- 第五轮起搜索有 280ms 防抖、递增请求序号与 AbortController；旧请求即使晚返回或被取消失败也不会覆盖最新结果。若仍异常，检查浏览器控制台是否有脚本错误，或用详情页模型筛选（局部、无网络竞态）确认。

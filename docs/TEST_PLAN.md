@@ -83,3 +83,9 @@
 ## 8. 真实环境边界
 
 当前本机隔离数据中 Qoder/Trae/CodeArts 账号池为空；WorkBuddy 测试用空数据目录，未启动真实账号快照。官方云 API 无真实 Key；本地 Runtime 未安装；浏览器 E2E 使用 Mock 云/Runtime fixture 与测试 Worker，不等同真实账号/云 API/本地 Runtime 验证。以上均不得标记为真实验证通过。
+## 第五轮新增测试文件
+- `tests/api/runtime-consistency.test.mjs`（5）：禁用停止失败不静默成功、补偿失败 partial_failure、删除持久化失败补偿、运行中改关键字段 `RUNTIME_STOP_REQUIRED`、并发更新/删除冲突。
+- `tests/api/transactions.test.mjs`：新增 Provider 删除事务回滚失败 `partial_failure`。
+- `tests/api/process-lifecycle.test.mjs`：新增关闭期间 503 `gateway_shutting_down`、关闭超时强关 SSE 并安全清理托管子进程且幂等。
+- `tests/api/auth.test.mjs`：新增 `migrate-admin-password.mjs --apply` 只改密码、备份、保留字段、无效 JSON 不覆盖、不输出密钥。
+- `tests/e2e/ui.e2e.test.mjs`：新增第二个 E2E 场景（Modal 焦点/inert、搜索竞态、详情输入保持、刷新真实性、操作失败/部分失败/取消、运行中托管配置保护、移动端抽屉、1920/1440/1024/768/390 视口）。

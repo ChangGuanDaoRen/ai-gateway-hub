@@ -264,3 +264,19 @@
 
 - 真实云 API Key、真实 Ollama/LM Studio/vLLM/llama.cpp、真实账号推理/OAuth 完整回调仍不可用/未测，均保持未完成口径；浏览器 E2E 使用 Mock 云/Runtime fixture 与测试 Worker。
 - 第四轮开始前工作区干净、HEAD `a3c984a` 与 `origin/main` 一致；按本轮要求未执行 git push、未创建远程提交/Release，改动保留本地工作区。
+
+
+## 10. 第五轮（2026-12-18）
+
+### 10.1 修复与实现
+- **运行一致性**：`provider-manager.mjs` 的 `setEnabled(false)`/`remove()` 改为先停 Gateway 自有进程再持久化，失败补偿；补偿失败 `RUNTIME_TRANSACTION_PARTIAL_FAILURE` 保留 PID/cleanupPending；外部 Runtime 不受影响。
+- **运行中托管配置保护**：`update()` 检测自有进程存活时拒绝 `baseUrl`/`hosting.command/args/cwd/env/envRefs`/`enabled` 变更（`RUNTIME_STOP_REQUIRED` 409），`_lifecycleBusy` 阻止并发冲突。
+- **异步竞态**：模型搜索防抖+请求序号+AbortController；详情轮询编辑时局部更新不重建 DOM；`refreshStatus` 返回明确结果；`performOperation` 检查响应 `ok` 字段并区分六种结果状态。
+- **交互**：统一 Modal Controller（焦点陷阱/inert/焦点恢复/栈）、危险操作确认弹窗、详情分区与局部刷新、Operation Center 状态语义、移动端抽屉键盘与焦点、表单必填/字段定位/未保存确认/preset 切换保留输入。
+- **迁移**：`scripts/migrate-admin-password.mjs` 显式迁移脚本；`init-local` 不重置已有密码。
+- **路由修复**：`/models`、`/api`、`/logs`、`/settings` SPA 路由直接加载纳入 SSO 保护并返回 index.html。
+
+### 10.2 测试与时间线
+- `npm test`：**104 tests / 104 pass / 0 fail / 0 skipped**；`npm run test:e2e`：**2 tests / 2 pass / 0 fail / 0 skipped**（真实 Chrome headless）。
+- Git 时间线：第四轮三个提交 `6832b21`/`61f7266`/`bcc045d` 已推送到 `origin/main`；第五轮改动按本轮要求未提交/未 push。
+- 真实环境边界同第 9.2 节：云 API/Runtime/账号推理未用真实环境验证；第五轮失败路径均为 Mock/故障注入验证。

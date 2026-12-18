@@ -41,6 +41,7 @@ Model    = 公开模型 ID（provider/raw-model-id）
 - **事务化持久化**：Provider/Secret Store/Worker State 写入使用临时文件、校验、备份与原子替换；跨配置与密钥库的更新失败时回滚原配置/密钥/内存状态，回滚失败明确报 `partial_failure`；损坏的 Provider 配置或 Worker 状态文件保留原文件并阻止覆盖写入，在日志与管理界面报告。
 - **优雅关闭**：收到 `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGBREAK` 或管理员关闭接口后先进入 `shuttingDown` 拒绝新请求（503），停止接受新连接、在可配置 `gateway.shutdownDrainTimeoutMs` 内排空活动请求/SSE，超时强制关闭并记录被中止连接数，随后停止 Worker/Provider/自有托管 Runtime；关闭流程幂等。
 - **第四轮管理面板**：左侧分组导航（236px，可折叠/移动端抽屉）+ 顶部工具栏/面包屑 + 独立详情页；统一设计 token 的浅色（默认）、深色、暖色（纸感经典）主题并记忆到浏览器；中文状态标签/状态点；Operation Center（操作对象、阶段、实际耗时、成功/失败/错误、可取消等待）；轮询失败保留最后成功数据并显示 stale 提示，不再轮询重绘模型表或覆盖正在编辑的表单；响应式与键盘/屏幕阅读器基础支持。
+- **第五轮运行一致性与交互**：托管 Runtime 禁用/删除先停进程再持久化、失败补偿并保留 PID/cleanupPending；运行中修改关键托管配置返回 `RUNTIME_STOP_REQUIRED`；模型搜索防抖+请求序号+取消，旧响应不覆盖新结果；详情轮询在编辑时只更新状态字段不重建 DOM；统一 Modal Controller（焦点陷阱/inert/焦点恢复）与危险操作确认弹窗；Operation Center 区分成功/失败/部分完成/取消等待/等待确认/stale；移动端抽屉键盘与焦点管理；新增 `npm run migrate:admin-password -- --apply` 显式迁移脚本。
 - **原内核单端口**：四个内核 Worker 通过 **stdio 二进制帧 IPC** 运行，不启动 HTTP Server、不监听 TCP 端口。
 
 ## 架构
@@ -128,6 +129,7 @@ Node.js 26 Gateway（单 http.Server；默认 127.0.0.1:18787；端口可配置�
    ```
    - 首次初始化：`data/secrets.json` 的 `adminPassword` 固定为 `admin`（明确要求；`gatewayApiKey` 和各 Worker Key 仍随机生成）；**登录后请尽快修改默认管理员密码并注意弱口令风险**。
    - 已有安装同步管理员密码：先确认 `data/secrets.json` 是合法 JSON、备份为带时间戳文件，再以临时文件校验+原子替换仅修改 `adminPassword` 为 `admin`，保留 `gatewayApiKey`/`workerKeys` 等所有其他字段；解析或备份失败时保留原文件并停止。
+   - 让用户主动执行迁移：`npm run migrate:admin-password -- --apply`（只把已有安装 `adminPassword` 设为 `admin`，先备份、严格校验、原子替换、校验其他字段不变、失败保留原文件、不打印密钥；不带 `--apply` 只打印说明不改文件）。`init-local.mjs` 不会重置用户已修改的密码。
    - 配置文件校验严格：`enabled`/`autoStart`/`autoStartWorkers`/`hosting.enabled` 必须是 JSON 布尔，数值配置必须是有限且在范围内的数字（不使用 `Boolean("false")` 或 `Number("NaN")` 之类隐式转换）；`gateway.host` 只允许 `127.0.0.1`/`::1`/`localhost`，非回环直接拒绝启动。
 3. 启动/停止：
    ```bat

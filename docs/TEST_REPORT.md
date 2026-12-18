@@ -1,15 +1,15 @@
 # 测试报告
 
-日期：2026-12-18（第四轮完成后）
+日期：2026-12-18（第五轮完成后）
 环境：Windows 10 LTSC 19044 x64；Node v26.13.1；Python 3.13.17；Go 1.27.4；Chrome 159（headless/CDP）；项目根 `C:\tools\ai-gateway-hub`。
 
 ## 1. 自动化测试结果
 
 命令：`npm test`（包含 API/IPC/真实 Worker 集成与浏览器 E2E；串行 `--test-concurrency=1`）
 
-结果：**94 tests / 94 pass / 0 fail / 0 skipped**（约 110 秒；随机器负载、DPAPI 调用与浏览器启动波动）。
+结果：**104 tests / 104 pass / 0 fail / 0 skipped**（约 130 秒；随机器负载、DPAPI 调用与浏览器启动波动）。
 
-单独运行浏览器 E2E：`npm run test:e2e` → **1 test / 1 pass / 0 fail / 0 skipped**（真实 Chrome headless 独立临时 profile，约 28–32 秒）。
+单独运行浏览器 E2E：`npm run test:e2e` → **2 tests / 2 pass / 0 fail / 0 skipped**（真实 Chrome headless 独立临时 profile，两个场景合计约 55–60 秒：第四轮完整工作流 + 第五轮交互深度场景）。
 
 明细：
 
@@ -28,12 +28,13 @@
 | `tests/integration/real-workers.test.mjs` | 8 | 真实四 Worker 启动/单监听/模型聚合；一次登录四面板 SSO；Trae OAuth Gateway 回调/无 listener/state；OAuth 根回调 + 未知 state；面板流取消；CodeArts 启停恢复；统一注销 |
 | `tests/api/http-client.test.mjs` | 7 | **第四轮新增**：小/分块/恰好等于限制 JSON；流式 chunk 大小限制（含非 2xx 错误体）与提前关流；响应正文阶段超时；首包/流式空闲超时区分与长流；客户端取消 `client_cancelled`；慢消费者/背压；认证头不泄漏 |
 | `tests/api/provider-retry.test.mjs` | 2 | **第四轮新增**：首次刷新失败后冷却；连续 `/v1/models` 与推理不重复探测；指数退避、阈值熔断、`nextRetryAt`、stale 目录保留、单 Provider 故障隔离；手动同步/测试绕过冷却且同实例并发去重 |
-| `tests/api/transactions.test.mjs` | 5 | **第四轮新增**：Secret Store set/delete 失败回滚磁盘/缓存、损坏库不覆盖；Provider create/update/remove/setAutoStart/setEnabled 配置/密钥写入失败回滚；回滚失败 `PROVIDER_TRANSACTION_PARTIAL_FAILURE`；Worker State 写失败回滚与损坏保留；Provider 配置顶层损坏阻止覆盖与无效记录保留报告 |
-| `tests/api/process-lifecycle.test.mjs` | 5 | **第四轮新增**：Worker 启动失败/IPC 超时/身份捕获失败返回非 2xx 并清理子进程；停止拒绝保留 PID/identity 并报 500；Hosted Runtime 身份失败清理真实子进程、cleanupPending 阻止重启、外部 Runtime 不杀；Gateway 活跃请求排空、长 SSE 超时强关统计、关闭幂等 |
-| `tests/api/auth.test.mjs` | 4 | **第四轮新增**：`init-local` 首次安装 admin 密码且 API/Worker Key 随机；默认密码 admin 登录；渐进限速自动解除不永久锁死、来源隔离；Session 过期与注销失效；Gateway 429 与脱敏日志不含密码/CSRF |
+| `tests/api/transactions.test.mjs` | 6 | **第四轮新增/第五轮扩展**：Secret Store set/delete 失败回滚磁盘/缓存、损坏库不覆盖；Provider create/update/remove/setAutoStart/setEnabled 配置/密钥写入失败回滚；回滚失败 `PROVIDER_TRANSACTION_PARTIAL_FAILURE`；Worker State 写失败回滚与损坏保留；Provider 配置顶层损坏阻止覆盖与无效记录保留报告 |
+| `tests/api/process-lifecycle.test.mjs` | 7 | **第四轮新增/第五轮扩展**：Worker 启动失败/IPC 超时/身份捕获失败返回非 2xx 并清理子进程；停止拒绝保留 PID/identity 并报 500；Hosted Runtime 身份失败清理真实子进程、cleanupPending 阻止重启、外部 Runtime 不杀；Gateway 活跃请求排空、长 SSE 超时强关统计、关闭幂等 |
+| `tests/api/auth.test.mjs` | 5 | **第四轮新增/第五轮扩展**：`init-local` 首次安装 admin 密码且 API/Worker Key 随机；默认密码 admin 登录；渐进限速自动解除不永久锁死、来源隔离；Session 过期与注销失效；Gateway 429 与脱敏日志不含密码/CSRF |
 | `tests/api/config-validation.test.mjs` | 2 | **第四轮新增**：严格 JSON 布尔与有限数字范围（port/limits/worker/restartPolicy/Provider timeout/hosting/timeoutMs 等）；Provider 布尔/数值/托管明文环境拒绝 |
 | `tests/api/oauth-state.test.mjs` | 3 | **第四轮新增**：Trae 多 state 隔离、一次性消费、过期/重复错误；provider-specific OAuth artifact（state/ticket/session）路由、重复拒绝；公开 OAuth 回调不被管理员 Session 拦截 |
-| `tests/e2e/ui.e2e.test.mjs` | 1 | **第四轮新增**：真实 Chrome/CDP 完整管理面板工作流（见第 2 节） |
+| `tests/e2e/ui.e2e.test.mjs` | 2 | **第四轮新增/第五轮扩展**：真实 Chrome/CDP 完整管理面板工作流 + 第五轮交互深度场景（见第 2 节） |
+| `tests/api/runtime-consistency.test.mjs` | 5 | **第五轮新增**：托管 Runtime 禁用停止失败不静默成功；补偿失败 `partial_failure` 保留 PID/cleanup；删除持久化失败补偿、运行中修改关键字段 `RUNTIME_STOP_REQUIRED`、并发更新/删除冲突 `PROVIDER_OPERATION_CONFLICT` |
 
 ## 2. 浏览器 E2E 实测（真实 Chrome headless，独立临时 profile）
 
@@ -52,12 +53,23 @@
 - 轮询失败（CDP 阻断 `/api/gateway/status`）时显示 stale 提示并保留最后成功来源列表，解除阻止后手动重试恢复。
 - 1024px / 768px / 390px 视口无页面横向溢出；390px 菜单按钮与抽屉开合；图标按钮/导航项/表单控件具有 label/title/aria-label；页面无未捕获异常。
 
+### 第五轮浏览器 E2E 场景（同一文件第二个 test）
+- 统一 Modal Controller：打开后焦点进入初始控件、背景 `inert`、Tab/Shift+Tab 在弹窗内循环、Esc 关闭并恢复触发元素焦点；未保存修改关闭时确认弹窗（默认焦点取消、下层弹窗 inert、Esc 取消返回编辑字段）。
+- 模型搜索竞态：拦截 `/api/gateway/models` 让旧查询晚于新查询返回（含请求取消失败场景），最终仅显示最新查询的结果，旧请求不覆盖成功、不制造 stale。
+- 详情页输入保持：Runtime 详情模型输入框跨两次 5 秒轮询保留值、光标位置、焦点、滚动与诊断展开状态；失焦后同步渲染仍保留草稿；详情模型搜索/筛选/复制、日志独立刷新保留滚动。
+- 手动刷新真实性：并发刷新时返回明确结果，失败显示错误 Toast 与 stale、保留旧数据，不误报成功。
+- 操作结果判断：HTTP 200 但 `{ok:false}` 显示失败；`RUNTIME_STOP_FAILED` 停用失败保留启用状态；`PROVIDER_TRANSACTION_PARTIAL_FAILURE` 显示“部分完成”；取消客户端等待后重新读取真实状态。
+- 运行中托管 Runtime 修改 `baseUrl` 返回 `RUNTIME_STOP_REQUIRED` 且保留用户输入、不显示保存成功；非关键字段可保存；停止托管/删除均通过统一确认弹窗并再次校验状态。
+- 移动端抽屉（390px）：焦点进入导航、背景 inert、`aria-expanded/controls`、Esc 关闭并恢复焦点、遮罩点击关闭、导航后自动关闭。
+- 视口 1920/1440/1024/768/390 无横向溢出；纯键盘与焦点行为通过；页面无未捕获异常。
+
 ## 3. 第四轮专项实测结论
 
 ### 默认管理员密码
 - `scripts/init-local.mjs` 临时目录首次运行：`adminPassword === 'admin'`；`gatewayApiKey` 与 4 个 Worker Key 均为随机长字符串且不等于 `admin`；重复运行幂等不覆盖。
 - 用生成的配置启动 Gateway，`admin` 可登录；错误密码 401。
 - 当前本地真实 `data/secrets.json` 已按备份+校验+原子替换仅更新 `adminPassword` 为 `admin`（其他字段保留；备份文件在 `data/` 下，Git 忽略，不打印密钥）。
+- 第五轮新增 `scripts/migrate-admin-password.mjs`（`npm run migrate:admin-password -- --apply`）：用户主动执行才把已有安装 `adminPassword` 设为 `admin`，只改该字段、先备份、严格 JSON 校验、临时文件校验+原子替换、校验其他字段未变、失败保留原文件、不打印任何密钥；无 `--apply` 只打印说明不改文件。测试覆盖首次/备份/字段保留/无效 JSON 不覆盖/不输出密钥。
 
 ### 登录限速
 - 连续失败触发渐进延迟；延迟随失败增长并受 `maxDelayMs` 上限约束；失败窗口自动解除，正确密码恢复登录；不同来源互不影响；限速期间返回 429 `login_rate_limited` 与 `Retry-After`。
@@ -82,6 +94,14 @@
 ### 真实 Worker 集成（隔离空账号数据）
 - 四个真实 Worker 启动/唯一监听/模型聚合；一次登录四面板 SSO；Trae OAuth Gateway 回调无临时 listener；OAuth 根回调/未知 state；面板流取消；CodeArts 启停恢复；统一注销。未使用真实账号数据。
 
+## 3b. 第五轮专项实测结论
+
+- **运行一致性**：禁用带自有托管进程的 Runtime 时先停止进程再持久化；停止失败返回 `RUNTIME_STOP_FAILED` 且不改配置/不返回成功；持久化失败尝试重启补偿，补偿失败返回 `RUNTIME_TRANSACTION_PARTIAL_FAILURE`/`partial_failure` 并保留 PID/cleanupPending。删除流程同序审查。
+- **运行中改托管配置**：自有进程存活时修改 `baseUrl`/`hosting.command/args/cwd/env/envRefs`/`enabled` 返回 `RUNTIME_STOP_REQUIRED`（409），提示先停止；非关键字段（显示名、超时、模型管理输入）仍可编辑；并发更新/删除返回 `PROVIDER_OPERATION_CONFLICT`。
+- **异步竞态**：模型搜索请求递增序号+防抖+AbortController，旧响应（即使取消失败）被忽略；详情轮询在输入/脏状态只做局部字段更新，不重建 DOM；手动刷新返回 `{ok, skipped, error}`。
+- **前端交互**：统一 Modal Controller（焦点陷阱/inert/焦点恢复/栈）、统一确认弹窗（对象名/ID/影响范围/默认取消/危险色/确认前重查状态）、Operation Center 六种结果状态、详情页分区与局部刷新、移动端抽屉键盘操作。
+- **配置损坏与真实 Runtime**：均沿用 Mock/隔离环境验证，真实场景边界见第 4 节。
+
 ## 4. 真实环境边界（未验证）
 
 - **真实云官方 API**：全部未用真实 Key 验证；Mock HTTP Server 只验证适配器协议/认证/错误/流式行为；未产生计费调用。
@@ -89,7 +109,7 @@
 - **真实内核账号推理**：隔离测试账号池为空，未用真实账号验证 chat 成功/真实上游 SSE/取消/原面板业务操作。
 - **真实浏览器 E2E 边界**：使用 Chrome headless + 本地 Mock 云 Provider/Mock Runtime fixture；未对真实云 API/真实本地 Runtime/真实账号面板业务做浏览器点击；原面板 SSO 已有真实 Worker HTTP 集成测试。
 - **真实 `data/secrets.json` 未执行 Provider 密钥迁移**：第四轮只同步 `adminPassword`；`scripts/migrate-secrets.mjs --apply` 未对真实安装执行。
-- **第四轮改动未执行 git push / 未创建远程提交**：按本轮要求保留在本地工作区；未修改真实账号/用量数据/配置（除本地管理员密码同步及备份）。
+- **Git 时间线**：第四轮三个提交（`6832b21`、`61f7266`、`bcc045d`）已推送到 `origin/main`；第五轮改动按本轮要求**未提交/未 push**，保留在本地工作区；未修改真实账号/用量数据/配置（除本地管理员密码同步及备份）。
 - **未创建 Release**；旧外部 `work-hub` 服务未启动/停止；未同时运行旧外部 WorkBuddy 与 Gateway 内 WorkBuddy Worker。
 
 ## 5. 本地手动验收：窗口启停与真实 WorkBuddy 数据导入（历史记录，不进入 Git）

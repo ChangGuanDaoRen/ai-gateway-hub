@@ -1,6 +1,6 @@
 # 未完成事项清单
 
-日期：2026-12-18（第四轮结束后）
+日期：2026-12-18（第五轮结束后）
 说明：以下为截至本轮结束仍未实现、未实测或仅有 Mock/fixture 验证的事项；不把 Mock/局部验证写成真实完成。
 
 ## 1. 真实账号与真实上游验证
@@ -36,10 +36,10 @@
 - **根 `/oauth/callback` 旧回调兼容边界**：已提供显式 `/oauth/workbuddy/callback`、`/oauth/codearts/callback`、`/auth/callback`，并捕获 OAuth start 响应中的 state/ticket_id/session_id 映射到发起 Worker（一次性/过期明确错误）；未捕获的旧根回调按稳定配置默认路由（不依赖运行中 Worker），若同时存在多个未捕获的并发旧式回调仍需使用显式 provider-specific 回调。
 - **Provider/Runtime 模型管理并发锁**：单 Gateway 进程内状态 + 原子写文件/事务备份回滚；未做多进程同时管理写锁。
 - **浏览器 E2E 依赖本机 Chrome**：使用 `Chrome/Edge` 可执行文件启动 headless/CDP（当前本机 `Chrome 159` 通过）；无浏览器可执行文件的 CI 环境需安装 Chrome 或跳过 `npm run test:e2e`。未增加 Playwright 等 devDependency。
-- **第四轮改动未 push**：按本轮明确要求不执行 `git push`、不创建远程提交/Release；第四轮代码与文档仅保留在本地工作区。
-- **默认管理员密码风险**：按明确要求默认 `admin`；本机真实 `data/secrets.json` 已备份并仅同步 `adminPassword`，尚未改为用户自定义强口令（请用户自行修改并重启）。
+- **第五轮改动未 push**：第四轮三个提交已推送到 `origin/main`；第五轮按本轮明确要求不执行 `git push`、不创建远程提交/Release，代码与文档仅保留在本地工作区。
+- **默认管理员密码风险**：按明确要求默认 `admin`；本机真实 `data/secrets.json` 已备份并仅同步 `adminPassword`，尚未改为用户自定义强口令（请用户自行修改并重启）。第五轮新增 `npm run migrate:admin-password -- --apply`（用户主动执行才把已有安装密码设为 admin，只改该字段、先备份、原子替换、不输出密钥）。
 - **真实本地 Runtime 进程托管身份捕获失败/拒绝退出的真机验证**：自动化用 Node fixture 与模拟拒绝退出路径验证；真实 Ollama/LM Studio/vLLM/llama.cpp 二进制仍未安装。
-- **真实 `data/secrets.json` 未执行 Provider 密钥迁移**：第四轮已按用户要求备份并仅同步 `adminPassword='admin'`，其他字段保持；`scripts/migrate-secrets.mjs --apply` 未对真实安装执行；如需切换由用户执行并先备份。
+- **真实 `data/secrets.json` 未执行 Provider 密钥迁移**：已按用户要求备份并仅同步 `adminPassword='admin'`，其他字段保持；`scripts/migrate-secrets.mjs --apply` 未对真实安装执行；如需切换由用户执行并先备份。
 - **本机旧 WorkBuddy 服务未停止**：未启动/停止旧外部服务；Gateway 新默认端口 18787，避免与旧服务端口冲突；不要同时运行旧 WorkBuddy 与 Gateway 内 WorkBuddy Worker（共享账号池风险）。
 - **真实 `data/codearts/config.json` 未改动**：其中既有 `listen` 字段属于本地真实配置，未自动改写；若使用 CodeArts OAuth 回调，请将其中虚拟 listen 端口与 Gateway 当前端口对齐（示例/初始化脚本新默认 18787）。
 - **已脱敏提交并推送 GitHub；未创建 Release**：第三轮与窗口启停改造已按用户要求提交推送；真实账号/用量数据目录与备份保持在本地 `data/`（Git 忽略），未进入仓库；未在真实账号上发起推理请求。
