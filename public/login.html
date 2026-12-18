@@ -1,35 +1,34 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>登录 · AI Gateway Hub</title>
+  <title>管理员登录 · AI Gateway Hub</title>
+  <script>
+    try {
+      var t = localStorage.getItem('aigw-theme');
+      if (t === 'light' || t === 'dark' || t === 'classic') document.documentElement.dataset.theme = t;
+    } catch (e) {}
+  </script>
   <link rel="stylesheet" href="/css/app.css">
-  <style>
-    .login-page { min-height: 100vh; display: grid; place-items: center; padding: 24px; }
-    .login-card { width: min(440px, 100%); background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 26px 28px; }
-    .login-card h1 { margin-bottom: 6px; }
-    .login-card p { margin: 0 0 18px; color: var(--muted); font-size: 13px; }
-    .login-card form { display: flex; flex-direction: column; gap: 12px; }
-    .login-card input { width: 100%; background: #12161a; color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 9px 11px; font: inherit; }
-    .login-card button { width: 100%; padding: 9px 12px; }
-    .login-error { min-height: 18px; color: var(--err); font-size: 12px; }
-    .login-note { margin-top: 16px; color: var(--muted); font-size: 12px; line-height: 1.6; }
-  </style>
 </head>
 <body>
-  <div class="login-page">
+  <div class="login-screen">
     <div class="login-card">
-      <h1>AI Gateway Hub</h1>
-      <p>一次登录，管理首页、四个内核面板与所有模型来源。</p>
-      <form id="login-form">
-        <input id="password" type="password" autocomplete="current-password" placeholder="Gateway 管理员密码" required>
-        <button type="submit" class="btn primary" id="submit-btn">登录</button>
-        <div id="error" class="login-error"></div>
-      </form>
-      <div class="login-note">
-        管理密码与推理 API Key 相互独立。登录后统一 Session 对 <code>/admin/*</code>、<code>/providers/*</code> 与全部管理 API 生效。
+      <div class="login-brand">
+        <span class="brand-mark" aria-hidden="true">AG</span>
+        <div><h1>AI Gateway Hub</h1><p>一次登录，管理首页、四个内核面板与所有模型来源。</p></div>
       </div>
+      <form id="login-form" class="login-form">
+        <label class="field"><span>管理员密码</span>
+          <input id="password" type="password" autocomplete="current-password" placeholder="Gateway 管理员密码" required>
+        </label>
+        <button type="submit" class="btn primary" id="submit-btn">登录</button>
+        <div id="error" class="error-text" role="alert"></div>
+      </form>
+      <p class="hint">管理员密码与推理 API Key 相互独立。登录后统一 Session 对 <code>/admin/*</code>、<code>/kernels/*</code>、<code>/providers/*</code>、<code>/runtimes/*</code> 与管理 API 生效。</p>
+      <p class="hint">首次安装的默认管理员密码见 README；请登录后尽快修改，并注意默认凭据风险。连续登录失败会触发渐进式限速。</p>
+      <p class="hint"><button class="btn small ghost" type="button" id="theme-btn">切换主题</button> 当前支持浅色、深色与暖色主题。</p>
     </div>
   </div>
   <script>
@@ -41,6 +40,13 @@
     const input = document.getElementById('password');
     const btn = document.getElementById('submit-btn');
     const err = document.getElementById('error');
+    const themes = ['light', 'dark', 'classic'];
+    document.getElementById('theme-btn').addEventListener('click', () => {
+      const cur = themes.includes(document.documentElement.dataset.theme) ? document.documentElement.dataset.theme : 'light';
+      const next = themes[(themes.indexOf(cur) + 1) % themes.length];
+      document.documentElement.dataset.theme = next;
+      try { localStorage.setItem('aigw-theme', next); } catch (e) {}
+    });
     fetch('/api/gateway/session', { credentials: 'same-origin', cache: 'no-store' })
       .then((r) => r.json())
       .then((s) => { if (s.authenticated) location.replace(returnTo); })
@@ -57,6 +63,7 @@
           body: JSON.stringify({ password: input.value }),
         });
         const data = await res.json().catch(() => ({}));
+        if (res.status === 429) throw new Error('登录尝试过于频繁，请稍后再试');
         if (!res.ok) throw new Error(data?.error?.message || '登录失败');
         input.value = '';
         location.replace(returnTo);
