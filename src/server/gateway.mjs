@@ -1,0 +1,230 @@
+// Gateway application object: owns the single HTTP listener, workers, registry,
+// authentication and runtime status.
+import http from 'node:http';
+import path from 'node:path';
+import { SecretStore } from '../security/secret-store.mjs';
+import { createApiAuth } from '../security/api-auth.mjs';
+import { AdminAuth } from '../security/admin-auth.mjs';
+import { RingLog } from '../security/redaction.mjs';
+import { WorkerManager } from '../workers/worker-manager.mjs';
+import { ModelRegistry } from '../routing/model-registry.mjs';
+import { handleRequest } from './router.mjs';
+
+export const GATEWAY_VERSION = '0.1.0';
+
+export class Gateway {
+  constructor(config, { root = config.root || process.cwd() } = {}) {
+    this.config = config;
+    this.root = path.resolve(root);
+    this.version = GATEWAY_VERSION;
+    this.events = new RingLog(config.limits?.maxLogLines || 200);
+    this.secretStore = new SecretStore({
+      root: this.root,
+      localSecretsFile: config.security.localSecretsFile || 'data/secrets.json',
+    });
+    this.apiKey = this.secretStore.resolve(config.security.apiKeyRef, { required: true });
+    this.adminPassword = this.secretStore.resolve(config.security.adminAuthRef, { required: true });
+    this.apiAuth = createApiAuth(this.apiKey);
+    this.adminAuth = new AdminAuth({ password: this.adminPassword });
+    this._modelSyncPromises = new Map();
+    this._lastRefreshAttempt = 0;
+    this._traeOAuthTokens = new Map();
+    this.registry = new ModelRegistry({
+      root: this.root,
+      cacheFile: config.storage?.modelCacheFile || 'data/models.json',
+      logger: (line) => this.events.push(`[models] ${line}`),
+    });
+    this.workers = new WorkerManager(config, {
+      root: this.root,
+      secretStore: this.secretStore,
+      limits: config.limits,
+      onEvent: (ev) => this._onWorkerEvent(ev),
+      gatewayUrl: () => this.url,
+    });
+    this.httpServer = null;
+    this.host = null;
+    this.port = null;
+    this.startedAt = null;
+    this._started = false;
+    this.onShutdown = null;
+  }
+
+  get url() {
+    if (!this.host || this.port === null) return null;
+    const host = this.host.includes(':') ? `[${this.host}]` : this.host;
+    return `http://${host}:${this.port}`;
+  }
+
+  get apiBase() {
+    return this.url ? `${this.url}/v1` : null;
+  }
+
+  _onWorkerEvent(ev) {
+    if (ev.type === 'worker.state') {
+      const st = ev.status;
+      if (st.process === 'running' && st.ipc === 'ready') {
+        const w = this.workers.workers.get(ev.workerId);
+        if (w) this.syncWorkerModels(w).catch(() => {});
+      } else if (st.process === 'failed' || st.process === 'stopped') {
+        const provider = this.registry.providerSummary(ev.workerId);
+        if (provider) {
+          this.registry.markProviderUnavailable(ev.workerId, st.lastError || `worker ${st.process}`);
+        }
+      }
+    }
+    if (ev.type === 'worker.event') {
+      this.events.push(`[${ev.workerId}] event ${ev.event}`);
+    }
+  }
+
+  syncWorkerModels(worker) {
+    const existing = this._modelSyncPromises.get(worker.id);
+    if (existing) return existing;
+    const p = this.registry.syncWorker(worker)
+      .catch((err) => ({ providerId: worker.id, error: err.message }))
+      .finally(() => this._modelSyncPromises.delete(worker.id));
+    this._modelSyncPromises.set(worker.id, p);
+    return p;
+  }
+
+  async refreshModels() {
+    this._lastRefreshAttempt = Date.now();
+    const running = this.workers.list().filter((w) => w.status().process === 'running');
+    const results = await Promise.all(running.map((w) => this.syncWorkerModels(w)));
+    for (const w of this.workers.list()) {
+      if (w.status().process !== 'running') {
+        const provider = this.registry.providerSummary(w.id);
+        if (provider) this.registry.markProviderUnavailable(w.id, w.status().lastError || `worker ${w.status().process}`);
+      }
+    }
+    return results;
+  }
+
+  async ensureModelsFresh() {
+    const ttl = this.config.limits.modelCacheTtlMs || 60000;
+    const running = this.workers.list().filter((w) => w.status().process === 'running');
+    if (!running.length) return;
+    const stale = running.some((w) => {
+      const p = this.registry.providerSummary(w.id);
+      if (!p || !p.lastSync) return true;
+      return Date.now() - Date.parse(p.lastSync) > ttl;
+    });
+    if (!stale) return;
+    if (Date.now() - this._lastRefreshAttempt < 500 && this.registry.summary().total === 0) return;
+    await this.refreshModels();
+  }
+
+  // Trae OAuth state -> panel token map (used by /oauth/trae/authorize).
+  rememberTraeOAuth(state, panelToken) {
+    if (!state || !panelToken) return;
+    this._traeOAuthTokens.set(state, { state, panelToken, expiresAt: Date.now() + 15 * 60 * 1000 });
+    for (const [k, v] of this._traeOAuthTokens) {
+      if (v.expiresAt <= Date.now()) this._traeOAuthTokens.delete(k);
+    }
+  }
+
+  consumeTraeOAuthToken(search) {
+    const params = new URLSearchParams(search || '');
+    const state = params.get('state') || params.get('login_trace_id') || params.get('loginTraceID');
+    if (!state) return null;
+    const entry = this._traeOAuthTokens.get(state);
+    if (!entry) return null;
+    if (entry.expiresAt <= Date.now()) {
+      this._traeOAuthTokens.delete(state);
+      return null;
+    }
+    return entry;
+  }
+
+  getStatus() {
+    const workers = this.workers.statuses();
+    const models = this.registry.summary();
+    const online = workers.filter((w) => w.process === 'running' && w.ipc === 'ready').length;
+    return {
+      gateway: {
+        service: 'ai-gateway-hub',
+        version: this.version,
+        pid: process.pid,
+        host: this.host,
+        port: this.port,
+        url: this.url,
+        apiBase: this.apiBase,
+        startedAt: this.startedAt,
+        uptimeMs: this.startedAt ? Date.now() - Date.parse(this.startedAt) : 0,
+        workersOnline: online,
+        workersTotal: workers.length,
+        modelsCount: models.total,
+        modelsStale: models.stale,
+        modelsEnabled: models.enabled,
+      },
+      workers,
+      models,
+      events: this.workers.events.tail(80),
+      recentEvents: this.events.tail(80),
+    };
+  }
+
+  async start() {
+    if (this._started) throw new Error('gateway already started');
+    this.httpServer = http.createServer((req, res) => {
+      handleRequest(this, req, res).catch((err) => {
+        this.events.push(`[gateway] request handler error: ${err?.message || err}`);
+        if (!res.headersSent) {
+          res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: { message: 'internal gateway error', code: 'internal_error' } }));
+        } else if (!res.writableEnded) {
+          res.destroy();
+        }
+      });
+    });
+    this.httpServer.requestTimeout = 0;
+    this.httpServer.headersTimeout = 60000;
+    this.httpServer.keepAliveTimeout = 5000;
+    this.httpServer.on('clientError', (err, socket) => {
+      if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+    });
+    await new Promise((resolve, reject) => {
+      const onError = (err) => {
+        this.httpServer.off('listening', onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        this.httpServer.off('error', onError);
+        resolve();
+      };
+      this.httpServer.once('error', onError);
+      this.httpServer.once('listening', onListening);
+      this.httpServer.listen(this.config.gateway.port, this.config.gateway.host);
+    });
+    const addr = this.httpServer.address();
+    this.host = typeof addr === 'object' && addr ? addr.address : this.config.gateway.host;
+    this.port = typeof addr === 'object' && addr ? addr.port : this.config.gateway.port;
+    this.startedAt = new Date().toISOString();
+    this._started = true;
+    this.events.push(`[gateway] listening on ${this.url}`);
+    if (this.config.gateway.autoStartWorkers !== false) {
+      await this.workers.startAll();
+      await this.refreshModels();
+    }
+  }
+
+  requestShutdown(reason = 'requested') {
+    this.events.push(`[gateway] shutdown requested (${reason})`);
+    if (typeof this.onShutdown === 'function') this.onShutdown(reason);
+  }
+
+  async stop() {
+    if (!this._started && !this.httpServer) return;
+    this._started = false;
+    await this.workers.shutdown();
+    if (this.httpServer) {
+      await new Promise((resolve) => {
+        try { this.httpServer.close(() => resolve()); } catch { resolve(); }
+        // Do not wait forever on keep-alive sockets.
+        setTimeout(resolve, 1500).unref?.();
+      });
+      this.httpServer = null;
+    }
+    this.events.push('[gateway] stopped');
+  }
+}

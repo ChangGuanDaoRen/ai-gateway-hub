@@ -1,0 +1,151 @@
+{
+  "gateway": {
+    "host": "127.0.0.1",
+    "port": 8788
+  },
+  "security": {
+    "apiKeyRef": "env:GATEWAY_API_KEY",
+    "adminAuthRef": "local:adminPassword",
+    "localSecretsFile": "data/secrets.json"
+  },
+  "limits": {
+    "maxRequestBodyBytes": 67108864,
+    "maxConcurrentRequestsPerWorker": 64,
+    "maxResponseBufferBytesPerRequest": 8388608,
+    "maxFrameBytes": 134217728,
+    "maxLogLines": 200
+  },
+  "workers": [
+    {
+      "id": "workbuddy",
+      "displayName": "WorkBuddy",
+      "enabled": true,
+      "command": "python",
+      "args": [
+        "-X",
+        "utf8",
+        "-u",
+        "workers/workbuddy/worker.py",
+        "--app-dir",
+        "third_party/upstream/workbuddy-hub/wb-proxy",
+        "--data-dir",
+        "data/workbuddy"
+      ],
+      "cwd": ".",
+      "transport": "stdio",
+      "adminPrefix": "/admin/workbuddy/",
+      "apiProtocols": [
+        "chat.completions",
+        "responses",
+        "messages"
+      ],
+      "secretRefs": [
+        {
+          "env": "API_KEY",
+          "ref": "local:workerKeys.workbuddy"
+        }
+      ],
+      "dataDir": "data/workbuddy",
+      "env": {
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8"
+      }
+    },
+    {
+      "id": "qoder",
+      "displayName": "Qoder",
+      "enabled": true,
+      "command": "python",
+      "args": [
+        "-X",
+        "utf8",
+        "-u",
+        "workers/qoder/worker.py",
+        "--app-dir",
+        "third_party/upstream/qoder2api-hub",
+        "--data-dir",
+        "data/qoder"
+      ],
+      "cwd": ".",
+      "transport": "stdio",
+      "adminPrefix": "/admin/qoder/",
+      "apiProtocols": [
+        "chat.completions",
+        "responses",
+        "messages"
+      ],
+      "secretRefs": [
+        {
+          "env": "API_KEY",
+          "ref": "local:workerKeys.qoder"
+        }
+      ],
+      "dataDir": "data/qoder",
+      "env": {
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8"
+      }
+    },
+    {
+      "id": "trae",
+      "displayName": "Trae",
+      "enabled": true,
+      "command": "python",
+      "args": [
+        "-X",
+        "utf8",
+        "-u",
+        "workers/trae/worker.py",
+        "--app-dir",
+        "third_party/upstream/trae2api-hub",
+        "--data-dir",
+        "data/trae"
+      ],
+      "cwd": ".",
+      "transport": "stdio",
+      "adminPrefix": "/admin/trae/",
+      "apiProtocols": [
+        "chat.completions",
+        "responses",
+        "messages"
+      ],
+      "secretRefs": [
+        {
+          "env": "API_KEY",
+          "ref": "local:workerKeys.trae"
+        }
+      ],
+      "dataDir": "data/trae",
+      "env": {
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8",
+        "QODER_DISABLE": "1",
+        "AIGW_TRAE_OAUTH_REDIRECT": "${GATEWAY_URL}/oauth/trae/authorize"
+      }
+    },
+    {
+      "id": "codearts",
+      "displayName": "CodeArts",
+      "enabled": true,
+      "command": "data/codearts/bin/codearts2api.exe",
+      "args": [
+        "-config",
+        "data/codearts/config.json",
+        "--stdio-worker"
+      ],
+      "cwd": ".",
+      "transport": "stdio",
+      "adminPrefix": "/admin/codearts/",
+      "apiProtocols": [
+        "chat.completions"
+      ],
+      "secretRefs": [
+        {
+          "env": "CA2A_API_KEY",
+          "ref": "local:workerKeys.codearts"
+        }
+      ],
+      "dataDir": "data/codearts"
+    }
+  ]
+}

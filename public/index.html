@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI Gateway Hub</title>
+  <link rel="stylesheet" href="/css/app.css">
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark">AG</span>
+        <div>
+          <h1>AI Gateway Hub</h1>
+          <p class="muted">本机单端口统一网关 · 127.0.0.1:8788</p>
+        </div>
+      </div>
+      <div class="top-actions">
+        <span id="admin-state" class="badge">未登录管理</span>
+        <button id="btn-login-open" class="btn">管理员登录</button>
+        <button id="btn-logout" class="btn hidden">退出管理</button>
+      </div>
+    </header>
+
+    <section id="login-panel" class="panel login-panel hidden">
+      <h2>管理员登录</h2>
+      <p class="muted">统一首页的启停、日志、模型目录管理需要独立的 Gateway 管理员密码；与推理 API Key 和各内核面板密码分开。</p>
+      <form id="login-form" class="login-form">
+        <input id="login-password" type="password" autocomplete="current-password" placeholder="Gateway 管理员密码" required>
+        <button type="submit" class="btn primary">登录</button>
+        <span id="login-error" class="error-text"></span>
+      </form>
+    </section>
+
+    <main id="main-content" class="hidden">
+      <section class="status-strip" id="status-strip">
+        <div class="stat-card">
+          <div class="stat-label">Gateway</div>
+          <div class="stat-value" id="stat-gateway">读取中</div>
+          <div class="stat-sub" id="stat-gateway-sub">—</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">统一 API</div>
+          <div class="stat-value mono" id="stat-api">—</div>
+          <div class="stat-sub" id="stat-api-sub">Gateway Key 认证</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Worker 在线</div>
+          <div class="stat-value" id="stat-workers">—</div>
+          <div class="stat-sub" id="stat-workers-sub">—</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">模型目录</div>
+          <div class="stat-value" id="stat-models">—</div>
+          <div class="stat-sub" id="stat-models-sub">—</div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <div>
+            <h2>来源内核</h2>
+            <p class="muted">管理按钮直接进入各项目原管理面板；启停/重启由 Gateway 管理 Worker 进程。</p>
+          </div>
+          <button id="btn-refresh-all" class="btn">刷新状态</button>
+        </div>
+        <div id="worker-cards" class="card-grid"></div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <div>
+            <h2>模型目录</h2>
+            <p class="muted">统一模型 ID 为 <code>provider/raw-model-id</code>；能力未知显示 unknown，不按名称猜测。</p>
+          </div>
+          <div class="inline-actions">
+            <input id="model-search" type="search" placeholder="搜索模型 / 来源">
+            <select id="model-provider"><option value="">全部来源</option></select>
+            <button id="btn-refresh-models" class="btn">同步模型</button>
+          </div>
+        </div>
+        <div id="model-summary" class="muted small"></div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>统一模型 ID</th>
+                <th>来源</th>
+                <th>原始模型 ID</th>
+                <th>协议</th>
+                <th>能力</th>
+                <th>状态 / 最近同步</th>
+                <th>元数据来源</th>
+                <th>启用</th>
+              </tr>
+            </thead>
+            <tbody id="model-rows"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <div>
+            <h2>最近事件</h2>
+            <p class="muted">仅显示脱敏后的网关/Worker 状态与错误摘要。</p>
+          </div>
+        </div>
+        <div id="event-list" class="event-list"></div>
+      </section>
+    </main>
+
+    <div id="toast" class="toast hidden"></div>
+  </div>
+
+  <div id="log-drawer" class="drawer hidden" role="dialog" aria-modal="true">
+    <div class="drawer-head">
+      <div>
+        <h3 id="log-title">Worker 日志</h3>
+        <p class="muted small" id="log-sub"></p>
+      </div>
+      <div class="inline-actions">
+        <button id="btn-log-refresh" class="btn">刷新</button>
+        <button id="btn-log-close" class="btn">关闭</button>
+      </div>
+    </div>
+    <pre id="log-content" class="log-content"></pre>
+  </div>
+
+  <script src="/js/app.js"></script>
+</body>
+</html>

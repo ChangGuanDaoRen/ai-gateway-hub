@@ -1,0 +1,35 @@
+# local runtime data and secrets
+data/
+logs/
+config/gateway.json
+config/models.json
+*.local.json
+.env
+.env.*
+
+# build outputs
+node_modules/
+third_party/upstream/codearts2api/bin/
+third_party/upstream/**/*.exe
+third_party/upstream/**/*.dll
+third_party/upstream/**/__pycache__/
+third_party/upstream/**/*.pyc
+third_party/upstream/**/accounts/
+third_party/upstream/**/usage/
+third_party/upstream/**/logs/
+third_party/upstream/**/auths/
+third_party/upstream/**/data/
+third_party/upstream/workbuddy-hub/wb-proxy/python/
+third_party/upstream/workbuddy-hub/wb-proxy/bin/
+
+# temp / editor
+temp/
+*.log
+*.pid
+.DS_Store
+Thumbs.db
+
+# python caches anywhere
+__pycache__/
+**/__pycache__/
+*.pyc
