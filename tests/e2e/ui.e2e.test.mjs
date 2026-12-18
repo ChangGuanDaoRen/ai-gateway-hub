@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
+import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { normalizeConfig } from '../../src/server/config.mjs';
@@ -11,6 +12,7 @@ import { Gateway } from '../../src/server/gateway.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..', '..');
 const PY_FIXTURE = path.join(ROOT, 'tests', 'ipc', 'fixtures', 'python_worker.py');
+const RUNTIME_FIXTURE = path.join(ROOT, 'tests', 'fixtures', 'local_runtime_fixture.mjs');
 const TEMP = path.join(ROOT, 'temp', `e2e-${process.pid}-${Date.now()}`);
 const GATEWAY_KEY = 'gw-e2e-test-key-do-not-print';
 const ADMIN_PASSWORD = 'admin';
@@ -255,6 +257,25 @@ async function adminFetchNode(pathname, { method = 'GET', body = null, auth } = 
   return fetch(`${base}${pathname}`, { method, headers, body: body ? JSON.stringify(body) : undefined });
 }
 
+async function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => { const p = srv.address().port; srv.close(() => resolve(p)); });
+  });
+}
+async function pressKey(key, { code = key, modifiers = 0, vk = 0 } = {}) {
+  await sendPage('Input.dispatchKeyEvent', {
+    type: 'keyDown', key, code, modifiers,
+    windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk,
+  });
+  await sendPage('Input.dispatchKeyEvent', {
+    type: 'keyUp', key, code, modifiers,
+    windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk,
+  });
+  await sleep(90);
+}
+
 before(async () => {
   fs.mkdirSync(TEMP, { recursive: true });
   mockServer = http.createServer((req, res) => {
@@ -316,10 +337,11 @@ before(async () => {
 after(async () => {
   try { await cdp?.send('Browser.close'); } catch {}
   try { cdp?.close(); } catch {}
-  try { chrome?.kill(); } catch {}
+  try { await Promise.race([new Promise((resolve) => { if (!chrome || chrome.exitCode !== null) resolve(); else chrome.once('exit', resolve); }), sleep(1500)]); } catch {}
+  try { if (chrome && chrome.exitCode === null) chrome.kill(); } catch {}
   try { await gateway?.stop(); } catch {}
   try { await new Promise((resolve) => mockServer?.close(() => resolve())); } catch {}
-  try { fs.rmSync(TEMP, { recursive: true, force: true }); } catch {}
+  try { fs.rmSync(TEMP, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 }); } catch {}
 });
 
 test('browser e2e: full management panel workflow, themes, polling/stale, navigation, responsive/a11y', { timeout: 120000 }, async () => {
@@ -424,7 +446,7 @@ test('browser e2e: full management panel workflow, themes, polling/stale, naviga
   await navigateView('/runtimes');
   await clickVisible('#btn-add-runtime');
   await waitFor('!document.querySelector("#provider-editor").classList.contains("hidden")', { label: 'runtime editor' });
-  await setVisibleValue('#provider-preset', 'llamacpp');
+  await setVisibleValue('#provider-preset', 'lmstudio');
   await setVisibleValue('#provider-id', 'ui-runtime');
   await setVisibleValue('#provider-display-name', 'UI Runtime');
   await setVisibleValue('#provider-dynamic-fields [data-preset-field="baseUrl"]', `${mockBase}/rt`);
@@ -502,7 +524,11 @@ test('browser e2e: full management panel workflow, themes, polling/stale, naviga
   await sleep(5600);
   assert.equal(await evaluate('document.querySelector("#provider-display-name").value'), 'Typed During Poll', 'polling must not reset editor input');
   await evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
-  await waitFor('document.querySelector("#provider-editor")?.classList.contains("hidden")', { label: 'editor closed by Escape' });
+  await waitFor('document.querySelector("#confirm-modal") && !document.querySelector("#confirm-modal").classList.contains("hidden")', { label: 'unsaved changes confirm modal' });
+  assert.equal(await evaluate('document.activeElement?.id'), 'confirm-cancel', 'confirm default focus must be cancel');
+  await clickVisible('#confirm-ok');
+  await waitFor('document.querySelector("#provider-editor")?.classList.contains("hidden")', { label: 'editor closed after discarding changes' });
+  await waitFor('document.querySelector("#confirm-modal")?.classList.contains("hidden")', { label: 'confirm closed' });
 
   step('stale data preserved when status polling fails');
   await navigateView('/');
@@ -515,22 +541,46 @@ test('browser e2e: full management panel workflow, themes, polling/stale, naviga
   await clickVisible('[data-retry-status]');
   await waitFor('document.querySelector("#stale-bar")?.classList.contains("hidden")', { timeout: 8000, label: 'stale bar cleared after retry' });
 
-  step('provider delete and runtime delete require confirmation');
+  step('provider delete and runtime delete use unified confirmation modal');
   await navigateView('/providers');
-  dialogs.length = 0;
+  // Cancel first: target must remain and focus must return to the trigger.
   await clickVisible('button[data-provider-action="delete"][data-id="ui-provider"]');
+  await waitFor('!document.querySelector("#confirm-modal").classList.contains("hidden")', { label: 'provider delete confirm modal' });
+  const confirmText = await evaluate('document.querySelector("#confirm-modal").innerText');
+  assert.match(confirmText, /ui-provider/);
+  assert.match(confirmText, /UI Provider Edited/);
+  assert.match(confirmText, /模型目录映射|密钥/);
+  assert.equal(await evaluate('document.activeElement?.id'), 'confirm-cancel');
+  assert.ok(await evaluate('document.querySelector("#confirm-ok").classList.contains("danger-solid")'));
+  await clickVisible('#confirm-cancel');
+  await waitFor('document.querySelector("#confirm-modal").classList.contains("hidden")', { label: 'confirm cancelled' });
+  assert.ok(await evaluate('document.querySelector(".source-card[data-provider-card=\\"ui-provider\\"]") !== null'));
+  assert.equal(await evaluate('document.activeElement?.getAttribute("data-id")'), 'ui-provider');
+  // Confirm real delete.
+  await clickVisible('button[data-provider-action="delete"][data-id="ui-provider"]');
+  await waitFor('!document.querySelector("#confirm-modal").classList.contains("hidden")');
+  await clickVisible('#confirm-ok');
   await waitFor('!document.querySelector(".source-card[data-provider-card=\\"ui-provider\\"]")', { timeout: 8000, label: 'provider removed' });
-  assert.ok(dialogs.some((d) => d.type === 'confirm' && d.message.includes('确定删除')), 'provider delete must ask confirmation');
+  await waitFor('document.querySelector("#confirm-modal").classList.contains("hidden")');
+
   await navigateView('/runtimes');
-  dialogs.length = 0;
+  // Cancel then confirm runtime deletion; external mock process must survive.
   await clickVisible('button[data-runtime-action="delete"][data-id="ui-runtime"]');
+  await waitFor('!document.querySelector("#confirm-modal").classList.contains("hidden")');
+  const rtConfirm = await evaluate('document.querySelector("#confirm-modal").innerText');
+  assert.match(rtConfirm, /ui-runtime/);
+  assert.match(rtConfirm, /不会停止任何外部|外部/);
+  await clickVisible('#confirm-cancel');
+  await waitFor('document.querySelector("#confirm-modal").classList.contains("hidden")');
+  await clickVisible('button[data-runtime-action="delete"][data-id="ui-runtime"]');
+  await waitFor('!document.querySelector("#confirm-modal").classList.contains("hidden")');
+  await clickVisible('#confirm-ok');
   await waitFor('!document.querySelector(".source-card[data-runtime-card=\\"ui-runtime\\"]")', { timeout: 8000, label: 'runtime removed' });
-  assert.ok(dialogs.some((d) => d.type === 'confirm' && d.message.includes('确定删除')), 'runtime delete must ask confirmation');
   const stillAlive = await fetch(`${mockBase}/rt/echo`);
   assert.equal(stillAlive.status, 200, 'external runtime must survive instance deletion');
 
   step('responsive widths and accessibility basics');
-  for (const width of [1024, 768, 390]) {
+  for (const width of [1920, 1440, 1024, 768, 390]) {
     await sendPage('Emulation.setDeviceMetricsOverride', { width, height: width === 390 ? 844 : 900, deviceScaleFactor: 1, mobile: false });
     await sleep(250);
     const overflow = await evaluate('({ sw: document.documentElement.scrollWidth, iw: window.innerWidth })');
@@ -569,4 +619,438 @@ test('browser e2e: full management panel workflow, themes, polling/stale, naviga
   assert.equal(await evaluate('document.querySelector("#login-form") !== null'), true);
 
   assert.deepEqual(pageErrors, [], `uncaught page errors: ${pageErrors.join(' | ')}`);
+});
+
+
+test('browser e2e round5: modal focus/inert, search race, detail edit retention, refresh truth, operation failures, hosted runtime config guard, mobile drawer', { timeout: 180000 }, async () => {
+  pageErrors.length = 0;
+  await ensureLoggedIn();
+  await sendPage('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  const auth = await adminLoginNode();
+  const createProvider = (body) => adminFetchNode('/api/gateway/providers', { method: 'POST', body, auth });
+  const createRuntime = (body) => adminFetchNode('/api/gateway/providers', { method: 'POST', body, auth });
+  const deleteProvider = (id) => adminFetchNode(`/api/gateway/providers/${id}`, { method: 'DELETE', auth });
+  const getRuntime = async (id) => (await (await adminFetchNode(`/api/gateway/runtimes/${id}`, { auth })).json()).runtime;
+
+  let res = await createProvider({
+    id: 'ui-r5', preset: 'custom-openai', baseUrl: `${mockBase}/v1`, displayName: 'UI R5 Provider',
+    auth: { type: 'none' }, modelDiscovery: { mode: 'api', path: '/models' },
+    manualModels: [{ id: 'manual-one' }],
+  });
+  assert.equal(res.status, 201, await res.text());
+  res = await adminFetchNode('/api/gateway/providers/ui-r5/refresh-models', { method: 'POST', body: {}, auth });
+  assert.equal(res.status, 200, await res.text());
+  res = await createRuntime({
+    id: 'ui-r5-rt', preset: 'lmstudio', baseUrl: `${mockBase}/rt`, displayName: 'UI R5 Runtime',
+    modelDiscovery: { mode: 'api', path: '/v1/models' },
+  });
+  assert.equal(res.status, 201, await res.text());
+  const hostedPort = await freePort();
+  res = await createRuntime({
+    id: 'ui-r5-hosted', preset: 'lmstudio', baseUrl: `http://127.0.0.1:${hostedPort}`,
+    displayName: 'UI Hosted Runtime',
+    hosting: {
+      enabled: true, command: process.execPath, args: [RUNTIME_FIXTURE, String(hostedPort)],
+      cwd: '.', env: {}, envRefs: {}, readyTimeoutMs: 5000, stopTimeoutMs: 1000,
+    },
+    modelDiscovery: { mode: 'api', path: '/v1/models' },
+  });
+  assert.equal(res.status, 201, await res.text());
+
+  try {
+    // 1) Unified modal controller: initial focus, inert background, Tab/Shift+Tab trap, Esc + focus restore, dirty close confirm.
+    await navigate(`${base}/providers`);
+    await waitFor('document.querySelector(".source-card[data-provider-card=\\"ui-r5\\"]")', { label: 'r5 provider card' });
+    await evaluate('document.querySelector("#btn-add-provider").focus()');
+    assert.equal(await evaluate('document.activeElement.id'), 'btn-add-provider');
+    await clickVisible('#btn-add-provider');
+    await waitFor('!document.querySelector("#provider-editor").classList.contains("hidden")', { label: 'modal open' });
+    assert.equal(await evaluate('document.activeElement.id'), 'provider-preset', 'initial focus in editor');
+    assert.equal(await evaluate('document.querySelector("#app-shell").inert === true || document.querySelector("#app-shell").hasAttribute("inert")'), true, 'background shell must be inert');
+    assert.equal(await evaluate('document.querySelector("#provider-editor").getAttribute("aria-modal")'), 'true');
+    // Programmatic focus cannot escape into inert background.
+    await evaluate('document.querySelector("#btn-refresh-title").focus()');
+    assert.equal(await evaluate('document.querySelector("#provider-editor").contains(document.activeElement)'), true, 'focus must not escape to background');
+    // Tab / Shift+Tab wrap inside modal.
+    const modalFocusables = await evaluate(`(() => {
+      const root = document.querySelector('#provider-editor');
+      return [...root.querySelectorAll('button, input, select, textarea, a[href]')].filter((el) => !el.disabled && el.tabIndex !== -1 && el.getClientRects().length > 0).map((el) => el.id || el.getAttribute('data-preset-field') || el.value || el.textContent.trim());
+    })()`);
+    assert.ok(modalFocusables.length > 3);
+    await evaluate(`(() => {
+      const root = document.querySelector('#provider-editor');
+      const list = [...root.querySelectorAll('button, input, select, textarea, a[href]')].filter((el) => !el.disabled && el.tabIndex !== -1 && el.getClientRects().length > 0);
+      list[list.length - 1].focus();
+    })()`);
+    await pressKey('Tab', { vk: 9 });
+    assert.equal(await evaluate('document.activeElement && document.querySelector("#provider-editor").contains(document.activeElement)'), true);
+    assert.equal(await evaluate(`(document.activeElement.id || document.activeElement.getAttribute('data-preset-field') || document.activeElement.value || document.activeElement.textContent.trim()) === ${JSON.stringify(modalFocusables[0])}`), true, 'Tab from last wraps to first focusable');
+    await evaluate(`(() => {
+      const root = document.querySelector('#provider-editor');
+      const list = [...root.querySelectorAll('button, input, select, textarea, a[href]')].filter((el) => !el.disabled && el.tabIndex !== -1 && el.getClientRects().length > 0);
+      list[0].focus();
+    })()`);
+    await pressKey('Tab', { vk: 9, modifiers: 8 });
+    assert.equal(await evaluate(`(document.activeElement.id || document.activeElement.getAttribute('data-preset-field') || document.activeElement.value || document.activeElement.textContent.trim()) === ${JSON.stringify(modalFocusables[modalFocusables.length - 1])}`), true, 'Shift+Tab from first wraps to last focusable');
+    // Escape closes clean modal and restores trigger focus.
+    await pressKey('Escape', { vk: 27 });
+    await waitFor('document.querySelector("#provider-editor").classList.contains("hidden")', { label: 'clean modal closed' });
+    assert.equal(await evaluate('document.activeElement.id'), 'btn-add-provider', 'focus restored to trigger');
+    assert.equal(await evaluate('document.querySelector("#app-shell").inert === false && !document.querySelector("#app-shell").hasAttribute("inert")'), true);
+    // Dirty editor close prompts confirmation; cancel returns focus to field; confirm discards and restores trigger.
+    await evaluate('document.querySelector("#btn-add-provider").focus()');
+    await clickVisible('#btn-add-provider');
+    await waitFor('!document.querySelector("#provider-editor").classList.contains("hidden")');
+    await setVisibleValue('#provider-display-name', 'Draft Dirty Name');
+    await evaluate('document.querySelector("#provider-display-name").focus()');
+    await pressKey('Escape', { vk: 27 });
+    await waitFor('!document.querySelector("#confirm-modal").classList.contains("hidden")', { label: 'dirty close confirm' });
+    assert.equal(await evaluate('document.activeElement.id'), 'confirm-cancel');
+    assert.equal(await evaluate('document.querySelector("#provider-editor").inert === true || document.querySelector("#provider-editor").hasAttribute("inert")'), true, 'lower modal must be inert');
+    await pressKey('Escape', { vk: 27 });
+    await waitFor('document.querySelector("#confirm-modal").classList.contains("hidden")', { label: 'dirty confirm cancelled' });
+    assert.equal(await evaluate('!document.querySelector("#provider-editor").classList.contains("hidden") && document.activeElement.id === "provider-display-name"'), true, 'cancel returns to editor field');
+    await pressKey('Escape', { vk: 27 });
+    await waitFor('!document.querySelector("#confirm-modal").classList.contains("hidden")');
+    await clickVisible('#confirm-ok');
+    await waitFor('document.querySelector("#provider-editor").classList.contains("hidden")', { label: 'discard closed editor' });
+    assert.equal(await evaluate('document.activeElement.id'), 'btn-add-provider');
+
+    // 2) Runtime detail input persists across two polls (value + cursor + scroll + details state + draft after blur).
+    await navigate(`${base}/runtimes`);
+    await waitFor('document.querySelector(".source-card[data-runtime-card=\\"ui-r5-rt\\"]")', { label: 'r5 runtime card' });
+    await clickVisible('button[data-runtime-action="connect"][data-id="ui-r5-rt"]');
+    await waitFor('document.querySelector(".source-card[data-runtime-card=\\"ui-r5-rt\\"]")?.innerText.includes("已连接")', { timeout: 10000, label: 'r5 runtime connected' });
+    await clickVisible('a[data-detail][href="/runtimes/ui-r5-rt/"]');
+    await waitPath('/runtimes/ui-r5-rt/');
+    await waitFor('document.querySelector("#detail-content .runtime-model-input")', { label: 'runtime detail model input' });
+    await evaluate(`(() => {
+      const d = document.querySelector('[data-detail-collapse="diagnostics"]');
+      if (d) d.open = true;
+    })()`);
+    await evaluate(`(() => {
+      const el = document.querySelector('#detail-content .runtime-model-input');
+      el.focus();
+      el.value = 'keep-model-7';
+      el.setSelectionRange(5, 5);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      window.scrollTo(0, 240);
+    })()`);
+    const scrollBefore = await evaluate('window.scrollY');
+    assert.ok(scrollBefore > 100, `detail page must be scrollable for scroll test: ${scrollBefore}`);
+    await sleep(10600); // two 5s background polls
+    const retained = await evaluate(`(() => {
+      const el = document.querySelector('#detail-content .runtime-model-input');
+      return {
+        value: el?.value, start: el?.selectionStart, end: el?.selectionEnd,
+        active: el === document.activeElement, scrollY: window.scrollY,
+        diagOpen: document.querySelector('[data-detail-collapse="diagnostics"]')?.open,
+      };
+    })()`);
+    assert.equal(retained.value, 'keep-model-7');
+    assert.equal(retained.start, 5, 'cursor position must be preserved across polls');
+    assert.equal(retained.end, 5);
+    assert.equal(retained.active, true, 'input focus must remain across polls');
+    assert.ok(Math.abs(retained.scrollY - scrollBefore) <= 6, `scroll preserved during polls: ${retained.scrollY} vs ${scrollBefore}`);
+    assert.equal(retained.diagOpen, true, 'diagnostics open state preserved');
+    // Blur: draft value survives the post-edit sync render; diagnostics/scroll still preserved.
+    await evaluate('document.querySelector("#detail-content .runtime-model-input").blur()');
+    await sleep(700);
+    const afterBlur = await evaluate(`(() => ({
+      value: document.querySelector('#detail-content .runtime-model-input')?.value,
+      diagOpen: document.querySelector('[data-detail-collapse="diagnostics"]')?.open,
+      scrollY: window.scrollY,
+    }))()`);
+    assert.equal(afterBlur.value, 'keep-model-7', 'draft preserved after blur sync');
+    assert.equal(afterBlur.diagOpen, true);
+    assert.ok(Math.abs(afterBlur.scrollY - scrollBefore) <= 8, `scroll preserved after blur sync: ${afterBlur.scrollY} vs ${scrollBefore}`);
+    // Detail model search/filter/copy + independent log refresh.
+    await evaluate(`(() => {
+      const el = document.querySelector('[data-detail-model-search]');
+      el.focus(); el.value = 'does-not-match'; el.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    assert.equal(await evaluate('document.querySelectorAll("tr[data-detail-model-row]:not(.is-filtered)").length'), 0);
+    await evaluate(`(() => {
+      const el = document.querySelector('[data-detail-model-search]');
+      el.value = 'ui-local'; el.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    assert.equal(await evaluate('document.querySelectorAll("tr[data-detail-model-row]:not(.is-filtered)").length'), 1);
+    await clickVisible('[data-copy-model]');
+    await waitFor('document.querySelector("#toast") && document.querySelector("#toast").innerText.includes("已复制")', { label: 'copy model toast' });
+    const copiedModel = await evaluate('navigator.clipboard.readText().catch(() => "")');
+    if (copiedModel) assert.equal(copiedModel, 'ui-r5-rt/ui-local-model');
+    await evaluate('window.scrollTo(0, 0)');
+    await clickVisible('[data-detail-refresh-logs]');
+    await waitFor('document.querySelector("#toast")?.innerText.includes("日志已刷新")', { label: 'detail logs refreshed' });
+    await clickVisible('[data-detail-back]');
+    await waitPath('/runtimes');
+
+    // 3) Model search race: older query returns later (even ignoring abort) and must be ignored.
+    await navigate(`${base}/models`);
+    await waitAppReady();
+    await waitFor('document.querySelector(".view[data-panel=models]").classList.contains("active")', { label: 'models view active' });
+    await waitFor('document.querySelector("#model-rows")?.innerText.includes("ui-r5/ui-model")', { label: 'r5 models loaded' });
+    await evaluate(`(() => {
+      window.__r5fetch = window.fetch;
+      window.fetch = async (input, init = {}) => {
+        const url = String(input);
+        if (url.includes('/api/gateway/models?')) {
+          const u = new URL(url, location.origin);
+          const q = u.searchParams.get('q') || '';
+          const clean = { ...init };
+          delete clean.signal;
+          if (q === 'ui-model') {
+            const res = await window.__r5fetch(input, clean);
+            await new Promise((r) => setTimeout(r, 900));
+            return res;
+          }
+          if (q === 'ui-local-model') {
+            return window.__r5fetch(input, clean);
+          }
+          if (q === 'fail-old') {
+            await new Promise((r) => setTimeout(r, 800));
+            throw new TypeError('mock old request failure');
+          }
+        }
+        return window.__r5fetch(input, init);
+      };
+    })()`);
+    await setVisibleValue('#model-search', 'ui-model');
+    await sleep(340); // first request started and is delayed
+    await setVisibleValue('#model-search', 'ui-local-model');
+    await waitFor('document.querySelector("#model-rows")?.innerText.includes("ui-r5-rt/ui-local-model") && !document.querySelector("#model-rows").innerText.includes("ui-r5/ui-model")', { timeout: 4000, label: 'latest search result applied' });
+    await sleep(1300); // old response arrives after newer success
+    let raceText = await visibleText('#model-rows');
+    assert.ok(raceText.includes('ui-r5-rt/ui-local-model'));
+    assert.equal(raceText.includes('ui-r5/ui-model'), false, 'late old response must not overwrite latest search result');
+    // Old request failure must not mark latest success as stale.
+    await setVisibleValue('#model-search', 'fail-old');
+    await sleep(340);
+    await setVisibleValue('#model-search', 'ui-local-model');
+    await waitFor('document.querySelector("#model-rows")?.innerText.includes("ui-r5-rt/ui-local-model")', { label: 'new query after failing old' });
+    await sleep(1200);
+    raceText = await visibleText('#model-rows');
+    assert.ok(raceText.includes('ui-r5-rt/ui-local-model'));
+    assert.equal(await evaluate('document.querySelector("#stale-bar").classList.contains("hidden")'), true, 'late old failure must not set stale error');
+    await evaluate('(() => { window.fetch = window.__r5fetch; })()');
+    await setVisibleValue('#model-search', '');
+    await sleep(400);
+
+    // 4) Manual refresh while another refresh is in-flight: real failure, never success toast, data preserved.
+    await navigate(`${base}/providers`);
+    await waitFor('document.querySelector(".source-card[data-provider-card=\\"ui-r5\\"]")', { label: 'r5 provider before refresh test' });
+    await evaluate(`(() => {
+      window.__r5fetch = window.fetch;
+      let failOnce = true;
+      window.fetch = async (input, init = {}) => {
+        const url = String(input);
+        if (url.includes('/api/gateway/status') && failOnce) {
+          failOnce = false;
+          const clean = { ...init }; delete clean.signal;
+          await new Promise((r) => setTimeout(r, 320));
+          await window.__r5fetch(input, clean).catch(() => null);
+          throw new TypeError('mock status refresh failure');
+        }
+        return window.__r5fetch(input, init);
+      };
+    })()`);
+    await clickVisible('#btn-refresh-title');
+    await sleep(40);
+    // btn-refresh-title is disabled during in-flight; the page refresh button joins the same promise.
+    assert.equal(await evaluate('document.querySelector("#btn-refresh-title").disabled'), true);
+    await clickVisible('#btn-refresh-providers');
+    await waitFor('document.querySelector("#toast") && !document.querySelector("#toast").classList.contains("hidden") && document.querySelector("#toast").innerText.includes("刷新失败")', { timeout: 4000, label: 'refresh failure toast' });
+    assert.equal(await evaluate('document.querySelector("#toast").classList.contains("is-error")'), true);
+    assert.equal(await evaluate('document.querySelector("#toast").innerText.includes("状态已刷新")'), false, 'skipped/joined failure must not show success');
+    await waitFor('!document.querySelector("#stale-bar").classList.contains("hidden")', { label: 'stale bar on refresh failure' });
+    assert.ok(await evaluate('document.querySelector(".source-card[data-provider-card=\\"ui-r5\\"]") !== null'), 'old data kept after refresh failure');
+    await evaluate('(() => { window.fetch = window.__r5fetch; })()');
+    await clickVisible('[data-retry-status]');
+    await waitFor('document.querySelector("#stale-bar").classList.contains("hidden")', { timeout: 8000, label: 'stale cleared after manual retry' });
+
+    // 5) Operation HTTP-200 {ok:false}, disable failure, partial_failure delete, cancel-wait + real-state re-read.
+    await evaluate(`(() => {
+      window.__r5fetch = window.fetch;
+      window.fetch = async (input, init = {}) => {
+        const url = String(input);
+        if (url.includes('/api/gateway/providers/ui-r5/test')) {
+          return new Response(JSON.stringify({ ok: false, action: 'test', error: { code: 'provider_auth_error', status: 401, message: 'mock auth failed' } }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (url.includes('/api/gateway/providers/ui-r5/disable')) {
+          return new Response(JSON.stringify({ ok: false, action: 'disable', error: { code: 'RUNTIME_STOP_FAILED', status: 409, message: 'mock stop failure' } }), { status: 409, headers: { 'content-type': 'application/json' } });
+        }
+        return window.__r5fetch(input, init);
+      };
+    })()`);
+    await clickVisible('button[data-provider-action="test"][data-id="ui-r5"]');
+    await waitFor('document.querySelector("#operation-center .op-item[data-status=\\"failed\\"]")?.innerText.includes("mock auth failed")', { label: 'ok:false operation failed' });
+    assert.match(await evaluate('document.querySelector("#toast").innerText'), /失败|mock auth failed/);
+    assert.equal(await evaluate('document.querySelector("#toast").classList.contains("is-error")'), true);
+    assert.equal(await evaluate('document.querySelector("#toast").innerText.includes("测试连接成功")'), false);
+    await clickVisible('button[data-provider-action="disable"][data-id="ui-r5"]');
+    await waitFor('document.querySelector("#operation-center .op-item[data-status=\\"failed\\"]")?.innerText.includes("mock stop failure")', { label: 'disable failure operation' });
+    await waitFor('document.querySelector("#toast")?.innerText.includes("mock stop failure")', { label: 'disable failure toast' });
+    assert.equal(await evaluate('document.querySelector("#toast").classList.contains("is-error")'), true);
+    await waitFor('document.querySelector(".source-card[data-provider-card=\\"ui-r5\\"]")?.innerText.includes("停用")', { label: 'provider still enabled after failed disable' });
+    await evaluate('(() => { window.fetch = window.__r5fetch; })()');
+
+    // Partial failure delete feedback (HTTP 500, mutation not applied).
+    await evaluate(`(() => {
+      window.__r5fetch = window.fetch;
+      window.fetch = async (input, init = {}) => {
+        const url = String(input);
+        if (url.includes('/api/gateway/providers/ui-r5') && String(init.method || 'GET').toUpperCase() === 'DELETE') {
+          return new Response(JSON.stringify({
+            ok: false, action: 'delete',
+            error: { code: 'PROVIDER_TRANSACTION_PARTIAL_FAILURE', status: 500, message: 'partial_failure: mock delete failed; rollback failed: mock' },
+          }), { status: 500, headers: { 'content-type': 'application/json' } });
+        }
+        return window.__r5fetch(input, init);
+      };
+    })()`);
+    await clickVisible('button[data-provider-action="delete"][data-id="ui-r5"]');
+    await waitFor('!document.querySelector("#confirm-modal").classList.contains("hidden")');
+    assert.equal(await evaluate('document.activeElement.id'), 'confirm-cancel', 'default focus is cancel');
+    await clickVisible('#confirm-cancel'); // cancel first: delete must not run
+    await waitFor('document.querySelector("#confirm-modal").classList.contains("hidden")', { label: 'cancel closes confirm' });
+    assert.ok(await evaluate('document.querySelector(".source-card[data-provider-card=\\"ui-r5\\"]") !== null'));
+    await clickVisible('button[data-provider-action="delete"][data-id="ui-r5"]');
+    await waitFor('!document.querySelector("#confirm-modal").classList.contains("hidden")');
+    await clickVisible('#confirm-ok');
+    await waitFor('document.querySelector("#operation-center .op-item[data-status=\\"partial_failure\\"]")?.innerText.includes("partial_failure")', { timeout: 6000, label: 'partial failure operation shown' });
+    const partialToast = await evaluate('document.querySelector("#toast").innerText');
+    assert.match(partialToast, /部分完成|partial_failure/);
+    assert.equal(await evaluate('document.querySelector("#toast").classList.contains("is-error")'), true);
+    assert.ok(await evaluate('document.querySelector(".source-card[data-provider-card=\\"ui-r5\\"]") !== null'), 'failed delete must keep provider');
+    await evaluate('(() => { window.fetch = window.__r5fetch; })()');
+
+    // Cancel waiting: status must be re-read after cancellation, and operation is not shown as server-cancelled/success.
+    mockDelay = 1400;
+    await evaluate(`(() => {
+      window.__statusCalls = 0;
+      window.__r5fetch = window.fetch;
+      window.fetch = (...args) => {
+        if (String(args[0]).includes('/api/gateway/status')) window.__statusCalls += 1;
+        return window.__r5fetch(...args);
+      };
+    })()`);
+    await clickVisible('button[data-provider-action="refresh"][data-id="ui-r5"]');
+    await waitFor('document.querySelector("#operation-center .op-item[data-status=\\"running\\"]") && document.querySelector("#operation-center [data-op-cancel]")', { label: 'refresh operation running cancellable' });
+    const statusCallsBeforeCancel = await evaluate('window.__statusCalls');
+    await clickVisible('#operation-center [data-op-cancel]');
+    await waitFor('document.querySelector("#operation-center .op-item[data-status=\\"cancelled_wait\\"]")', { timeout: 5000, label: 'cancelled wait operation state' });
+    await waitFor(`window.__statusCalls > ${statusCallsBeforeCancel}`, { timeout: 5000, label: 'status re-read after cancelling wait' });
+    const cancelToast = await evaluate('document.querySelector("#toast").innerText');
+    assert.match(cancelToast, /取消客户端等待|服务端/);
+    await sleep(1700); // let server-side refresh finish; state should remain consistent
+    mockDelay = 0;
+    await evaluate('(() => { window.fetch = window.__r5fetch; })()');
+    await clickVisible('#btn-refresh-title');
+    await waitFor('document.querySelector("#toast")?.innerText.includes("状态已刷新")', { label: 'refresh after cancel settles' });
+
+    // 6) Running hosted runtime rejects critical config edit with clear UI error; noncritical edit allowed; stop + delete confirm.
+    await navigate(`${base}/runtimes`);
+    await waitFor('document.querySelector(".source-card[data-runtime-card=\\"ui-r5-hosted\\"]")', { label: 'hosted runtime card' });
+    await clickVisible('button[data-runtime-action="connect"][data-id="ui-r5-hosted"]');
+    await waitFor('document.querySelector(".source-card[data-runtime-card=\\"ui-r5-hosted\\"]")?.innerText.includes("已连接")', { timeout: 12000, label: 'hosted runtime connected' });
+    const freshHosted = await getRuntime('ui-r5-hosted');
+    assert.equal(freshHosted.hosting.owned, true);
+    const hostedPid = freshHosted.hosting.pid;
+    assert.ok(hostedPid > 0);
+    await clickVisible('a[data-detail][href="/runtimes/ui-r5-hosted/"]');
+    await waitPath('/runtimes/ui-r5-hosted/');
+    await waitFor('document.querySelector("#detail-content")?.innerText.includes("本地 Runtime 详情")', { label: 'hosted runtime detail' });
+    await clickVisible('button[data-runtime-action="edit"][data-id="ui-r5-hosted"]');
+    await waitFor('!document.querySelector("#provider-editor").classList.contains("hidden")');
+    const newPort = await freePort();
+    const newBaseUrl = `http://127.0.0.1:${newPort}`;
+    await setVisibleValue('#provider-dynamic-fields [data-preset-field="baseUrl"]', newBaseUrl);
+    await clickVisible('#btn-provider-save');
+    await waitFor('document.querySelector("#provider-form-error")?.innerText.includes("RUNTIME_STOP_REQUIRED")', { timeout: 6000, label: 'RUNTIME_STOP_REQUIRED shown in editor' });
+    assert.equal(await evaluate('!document.querySelector("#provider-editor").classList.contains("hidden")'), true, 'failed save keeps editor open');
+    assert.equal(await evaluate('document.querySelector("#pf-baseUrl").value'), newBaseUrl, 'failed save preserves user input');
+    assert.equal(await evaluate('document.querySelector("#toast").classList.contains("is-error")'), true);
+    assert.equal(await evaluate('document.querySelector("#toast").innerText.includes("模型来源已保存")'), false);
+    // Discard failed edit via dirty-close confirmation.
+    await pressKey('Escape', { vk: 27 });
+    await waitFor('!document.querySelector("#confirm-modal").classList.contains("hidden")');
+    await clickVisible('#confirm-ok');
+    await waitFor('document.querySelector("#provider-editor").classList.contains("hidden")');
+    assert.ok(await evaluate('document.querySelector("#detail-content")?.innerText.includes(' + JSON.stringify(`http://127.0.0.1:${hostedPort}`) + ') !== false'));
+    // Noncritical field can be saved while running.
+    await clickVisible('button[data-runtime-action="edit"][data-id="ui-r5-hosted"]');
+    await waitFor('!document.querySelector("#provider-editor").classList.contains("hidden")');
+    await setVisibleValue('#provider-display-name', 'UI Hosted Renamed');
+    await clickVisible('#btn-provider-save');
+    await waitFor('document.querySelector("#provider-editor")?.classList.contains("hidden")', { label: 'noncritical save succeeds' });
+    await waitFor('document.querySelector("#detail-content")?.innerText.includes("UI Hosted Renamed")', { label: 'detail shows renamed runtime' });
+    // Stop hosted process: confirm default cancel -> still owned; then confirm -> process gone.
+    await clickVisible('button[data-runtime-action="host-stop"][data-id="ui-r5-hosted"]');
+    await waitFor('!document.querySelector("#confirm-modal").classList.contains("hidden")');
+    const stopConfirmText = await evaluate('document.querySelector("#confirm-modal").innerText');
+    assert.match(stopConfirmText, new RegExp(String(hostedPid)));
+    assert.match(stopConfirmText, /仅停止 Gateway|外部/);
+    assert.equal(await evaluate('document.activeElement.id'), 'confirm-cancel');
+    await clickVisible('#confirm-cancel');
+    await waitFor('document.querySelector("#confirm-modal").classList.contains("hidden")');
+    assert.equal((await getRuntime('ui-r5-hosted')).hosting.owned, true, 'cancel must not stop hosted process');
+    await clickVisible('button[data-runtime-action="host-stop"][data-id="ui-r5-hosted"]');
+    await waitFor('!document.querySelector("#confirm-modal").classList.contains("hidden")');
+    await clickVisible('#confirm-ok');
+    await waitFor('document.querySelector("#detail-content")?.innerText.includes("已断开")', { timeout: 8000, label: 'hosted runtime stopped/disconnected' });
+    const stoppedHosted = await getRuntime('ui-r5-hosted');
+    assert.equal(stoppedHosted.hosting.owned, false);
+    // Delete hosted runtime via danger zone confirm.
+    await clickVisible('button[data-runtime-action="delete"][data-id="ui-r5-hosted"]');
+    await waitFor('!document.querySelector("#confirm-modal").classList.contains("hidden")');
+    assert.match(await evaluate('document.querySelector("#confirm-modal").innerText'), /ui-r5-hosted/);
+    await clickVisible('#confirm-ok');
+    await waitPath('/runtimes');
+    await waitFor('!document.querySelector(".source-card[data-runtime-card=\\"ui-r5-hosted\\"]")', { timeout: 8000, label: 'hosted runtime deleted' });
+
+    // Cleanup external fixture runtime + provider via real UI confirm flow.
+    await navigate(`${base}/providers`);
+    await waitFor('document.querySelector(".source-card[data-provider-card=\\"ui-r5\\"]")');
+    await clickVisible('button[data-provider-action="delete"][data-id="ui-r5"]');
+    await waitFor('!document.querySelector("#confirm-modal").classList.contains("hidden")');
+    await clickVisible('#confirm-ok');
+    await waitFor('!document.querySelector(".source-card[data-provider-card=\\"ui-r5\\"]")', { timeout: 8000, label: 'r5 provider deleted' });
+
+    // 7) Mobile drawer keyboard/focus/inert/aria/overlay/nav-close behavior.
+    await sendPage('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
+    await navigate(`${base}/`);
+    await waitAppReady();
+    await evaluate('document.querySelector("#btn-menu").focus()');
+    await clickVisible('#btn-menu');
+    await waitFor('document.querySelector("#app-shell").classList.contains("sidebar-open")', { label: 'mobile drawer open' });
+    assert.equal(await evaluate('document.querySelector("#btn-menu").getAttribute("aria-expanded")'), 'true');
+    assert.equal(await evaluate('document.querySelector("#btn-menu").getAttribute("aria-controls")'), 'sidebar');
+    assert.equal(await evaluate('document.querySelector("#main-content").closest(".main-wrap").inert === true || document.querySelector(".main-wrap").hasAttribute("inert")'), true);
+    await waitFor('document.querySelector("#main-nav").contains(document.activeElement)', { timeout: 3000, label: 'focus enters navigation' });
+    await pressKey('Escape', { vk: 27 });
+    await waitFor('!document.querySelector("#app-shell").classList.contains("sidebar-open")', { label: 'drawer closed by Escape' });
+    assert.equal(await evaluate('document.activeElement.id'), 'btn-menu', 'focus returns to menu button');
+    assert.equal(await evaluate('document.querySelector("#btn-menu").getAttribute("aria-expanded")'), 'false');
+    assert.equal(await evaluate('document.querySelector(".main-wrap").inert === false && !document.querySelector(".main-wrap").hasAttribute("inert")'), true);
+    // Overlay click closes and restores focus; navigation closes drawer automatically.
+    await clickVisible('#btn-menu');
+    await waitFor('document.querySelector("#app-shell").classList.contains("sidebar-open")');
+    await clickVisible('#sidebar-overlay');
+    await waitFor('!document.querySelector("#app-shell").classList.contains("sidebar-open")');
+    assert.equal(await evaluate('document.activeElement.id'), 'btn-menu');
+    await clickVisible('#btn-menu');
+    await waitFor('document.querySelector("#app-shell").classList.contains("sidebar-open")');
+    await clickVisible('#main-nav a[href="/providers"]');
+    await waitPath('/providers');
+    await waitFor('!document.querySelector("#app-shell").classList.contains("sidebar-open")', { label: 'drawer closes after navigation' });
+    assert.equal(await evaluate('document.querySelector("#btn-menu").getAttribute("aria-expanded")'), 'false');
+
+    await sendPage('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+    assert.deepEqual(pageErrors, [], `uncaught page errors: ${pageErrors.join(' | ')}`);
+  } finally {
+    mockDelay = 0;
+    try { await deleteProvider('ui-r5'); } catch {}
+    try { await deleteProvider('ui-r5-rt'); } catch {}
+    try { await deleteProvider('ui-r5-hosted'); } catch {}
+  }
 });

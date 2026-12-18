@@ -82,7 +82,7 @@
     <div class="main-wrap">
       <header class="topbar">
         <div class="topbar-left">
-          <button class="icon-btn menu-btn" id="btn-menu" type="button" title="打开导航" aria-label="打开导航"><svg class="ico" aria-hidden="true"><use href="#i-menu"/></svg></button>
+          <button class="icon-btn menu-btn" id="btn-menu" type="button" title="打开导航" aria-label="打开导航" aria-controls="sidebar" aria-expanded="false"><svg class="ico" aria-hidden="true"><use href="#i-menu"/></svg></button>
           <nav class="crumb" aria-label="面包屑">
             <span>控制台</span><span class="crumb-sep">/</span><strong id="crumb-current">总览</strong>
           </nav>
@@ -228,22 +228,23 @@
       </div>
       <form id="provider-form" class="editor-form">
         <div class="form-grid">
-          <label class="field"><span>预设</span><select id="provider-preset"></select></label>
+          <label class="field"><span>预设 <span class="req-mark">*</span></span><select id="provider-preset"></select></label>
           <label class="field"><span>实例 ID（可选，小写字母/数字/连字符）</span><input id="provider-id" type="text" placeholder="例如 deepseek-main" autocomplete="off"></label>
-          <label class="field"><span>显示名称</span><input id="provider-display-name" type="text" placeholder="例如 DeepSeek 官方" autocomplete="off"></label>
+          <label class="field"><span>显示名称 <span class="req-mark">*</span></span><input id="provider-display-name" type="text" placeholder="例如 DeepSeek 官方" autocomplete="off"></label>
           <label class="field"><span>启用（允许参与模型目录与路由）</span><select id="provider-enabled"><option value="1">启用</option><option value="0">禁用</option></select></label>
           <label class="field"><span>自动启动 / 自动连接（Gateway 启动时）</span><select id="provider-auto-start"><option value="0">否</option><option value="1">是</option></select></label>
-          <label class="field"><span>超时（毫秒）</span><input id="provider-timeout" type="number" min="1000" max="600000" value="120000"></label>
-          <label class="field"><span>流式空闲超时（毫秒）</span><input id="provider-stream-idle-timeout" type="number" min="1000" max="600000" placeholder="默认同超时"></label>
+          <label class="field"><span>超时（毫秒，可选）</span><input id="provider-timeout" type="number" min="1000" max="600000" value="120000"></label>
+          <label class="field"><span>流式空闲超时（毫秒，可选）</span><input id="provider-stream-idle-timeout" type="number" min="1000" max="600000" placeholder="默认同超时"></label>
         </div>
         <div id="provider-preset-description" class="muted small"></div>
         <div id="provider-dynamic-fields" class="form-grid"></div>
         <div class="form-grid">
           <label class="field"><span>认证方式</span><select id="provider-auth-type"><option value="bearer">Authorization: Bearer</option><option value="x-api-key">x-api-key</option><option value="api-key">api-key</option><option value="header">自定义 Header</option><option value="none">无认证</option></select></label>
           <label class="field"><span>认证 Header 名</span><input id="provider-auth-header" type="text" placeholder="Authorization / x-api-key / X-Custom-Key"></label>
-          <label class="field"><span>API Key / 认证密钥（留空表示保持现有配置）</span><input id="provider-api-key" type="password" autocomplete="new-password" placeholder="只发送到本机 Gateway，保存后不回显"></label>
+          <label class="field"><span>API Key / 认证密钥（可选；留空=保持，填写=替换）</span><input id="provider-api-key" type="password" autocomplete="new-password" placeholder="只发送到本机 Gateway，保存后不回显" aria-describedby="provider-key-hint"></label>
           <label class="field checkbox-field" id="provider-clear-key-wrap"><span><input id="provider-clear-key" type="checkbox"> 清除已保存的密钥</span></label>
         </div>
+        <p id="provider-key-hint" class="hint">已保存的密钥不会回显：API Key 留空表示保持现有密钥；填写表示替换；勾选“清除已保存的密钥”表示删除现有密钥（勾选时填写框禁用）。</p>
         <div class="field"><span>协议能力</span><div id="provider-protocols" class="check-row"></div><div class="hint">可选协议只有在确认 Provider / Runtime 实际支持后才勾选；不支持时 Gateway 返回 <code>protocol_not_supported</code>。</div></div>
         <div class="form-grid">
           <label class="field"><span>模型发现方式</span><select id="provider-discovery-mode"><option value="api">API 拉取</option><option value="manual">手动维护</option><option value="static">静态目录</option></select></label>
@@ -288,6 +289,18 @@
       <h3 id="prompt-title">输入</h3>
       <label class="field"><span id="prompt-label">内容</span><input id="prompt-input" type="text" autocomplete="off"></label>
       <div class="inline-actions"><button class="btn primary" id="prompt-ok" type="button">确定</button><button class="btn" id="prompt-cancel" type="button">取消</button></div>
+    </div>
+  </div>
+
+  <div class="modal hidden" id="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+    <div class="modal-box confirm-box">
+      <h3 id="confirm-title">请确认操作</h3>
+      <div id="confirm-message" class="confirm-message"></div>
+      <div id="confirm-error" class="error-text" role="alert" aria-live="assertive"></div>
+      <div class="inline-actions confirm-actions">
+        <button class="btn" id="confirm-cancel" type="button">取消</button>
+        <button class="btn danger-solid" id="confirm-ok" type="button">确认</button>
+      </div>
     </div>
   </div>
 
