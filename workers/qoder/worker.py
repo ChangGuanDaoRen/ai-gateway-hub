@@ -59,7 +59,7 @@ def main():
 
     class IpcServer(FakeServer):
         def __init__(self, server_address, RequestHandlerClass):
-            super().__init__(RequestHandlerClass, address=("127.0.0.1", 8788), managed_panel=False)
+            super().__init__(RequestHandlerClass, address=("127.0.0.1", 18787), managed_panel=False)
             self._args = args
 
         def serve_forever(self, *a, **k):

@@ -3,7 +3,7 @@
 - 审计日期：2026-12-18
 - 审计对象：`third_party/upstream/` 下四个隔离副本（来源与 commit 见 `third_party/UPSTREAM.md`）
 - 方法：静态阅读实际源码 + 本地运行时检查；凡未实际运行验证的结论标记「待 POC 验证」。
-- 统一约束：常态只监听 `127.0.0.1:8788`；Worker 使用 stdio 二进制帧 IPC；不保留各项目原 HTTP Listener；不重写账号池/模型适配核心；管理面板经 `/admin/{id}/` 同源访问。
+- 统一约束：常态只监听 `127.0.0.1:18787`；Worker 使用 stdio 二进制帧 IPC；不保留各项目原 HTTP Listener；不重写账号池/模型适配核心；管理面板经 `/admin/{id}/` 同源访问。
 
 ## 0. 环境与本地来源
 
@@ -17,7 +17,7 @@
 | Rust | `rustc 1.100.0`（四个上游均不需要 Rust） |
 | Git | `2.56.1.windows.1` |
 | 上游源码副本 | `third_party/upstream/{workbuddy-hub,qoder2api-hub,trae2api-hub,codearts2api}`（项目内自包含副本；运行时不依赖外部目录） |
-| 当前 8788 占用 | 2026-12-18 08:15 实测已有进程监听 `127.0.0.1:8788`（旧 WorkBuddy 服务）；开发期用测试端口验证，最终默认配置仍为 8788 |
+| 端口基线 | 第三轮将 Gateway 默认端口改为 18787；旧外部 WorkBuddy 服务使用其独立端口，未启动/停止；自动化测试使用临时端口 |
 
 ## 1. WorkBuddy2API-Hub（`niyouqianma/workbuddy2api-hub` v2.7.8）
 
@@ -41,8 +41,8 @@
 - 流式/特殊请求：支持 SSE（`wb_classic_sse.py` 等）；`wb_http_core.HttpTransport` 有请求体上限 `MAX_PAYLOAD_BYTES`（默认 16 MB，可由 `WB_MAX_PAYLOAD_BYTES` 覆盖）；`protocol_version = "HTTP/1.1"`；`disable_nagle_algorithm = True`；使用 `self.rfile`/`self.wfile`。
 - OAuth：
   - WorkBuddy 自身账号登录/刷新由 `wb_accounts.py` 的 `AccountPool.start_login` 等处理（实际协议待 POC 验证；当前账号池在 `data/workbuddy` 中可复用）。
-  - CodeArts 出口：`wb_codearts.oauth_start(config, port=8788)` 生成 `redirect_uri=http://127.0.0.1:<port>/oauth/callback`；`wb_http_dispatch.py` 的 `GET /oauth/callback` 调用 `wb_management_providers.get_codearts_oauth_callback`；`_public_address()` 从 `self.server.server_address` 取端口。Gateway 需要让 `server_address` 为 `('127.0.0.1', 8788)`，并在根路径 `/oauth/callback` 路由到 WorkBuddy Worker。
-  - Raccoon 出口：`wb_raccoon.oauth_start(cfg, port=8788)` 生成 `redirect=http://127.0.0.1:<port>/auth/callback`；Gateway 根路径 `/auth/callback` 路由到 WorkBuddy Worker。
+  - CodeArts 出口：`wb_codearts.oauth_start(config, port=18787)` 生成 `redirect_uri=http://127.0.0.1:<port>/oauth/callback`；`wb_http_dispatch.py` 的 `GET /oauth/callback` 调用 `wb_management_providers.get_codearts_oauth_callback`；`_public_address()` 从 `self.server.server_address` 取端口。Gateway 需要让 `server_address` 为 `('127.0.0.1', 18787)`，并在根路径 `/oauth/callback` 路由到 WorkBuddy Worker。
+  - Raccoon 出口：`wb_raccoon.oauth_start(cfg, port=18787)` 生成 `redirect=http://127.0.0.1:<port>/auth/callback`；Gateway 根路径 `/auth/callback` 路由到 WorkBuddy Worker。
 - 数据目录：
   - 默认由 `wb_layout.py` 解析：`DATA = APP`（源码/便携目录）；支持 `--accounts-dir`、`--usage-dir`；catalog/media/subbridge 支持环境变量 `WB_PROXY_CATALOG_DIR`、`WB_MEDIA_DIR`、`WB_SUBBRIDGE_DATA_DIR`。
   - 本项目数据目录 `data/workbuddy/` 为隔离副本（Git 忽略；运行时不读取外部反代部署目录）。
@@ -54,7 +54,7 @@
 
 - 新增 `workers/workbuddy/worker.py`（不修改上游 `.py` 业务文件，除非 POC 发现必须 patch）：
   1. 把协议 stdout 与日志 stdout 分离（`os.dup` 保存协议 fd，`fd 1 -> stderr`）。
-  2. 导入 `wb_proxy`，设置 `sys.argv` 参数（`--host 127.0.0.1 --port 8788 --api-key <injected> --accounts-dir ... --usage-dir ...`），设置 `WB_PROXY_CATALOG_DIR`、`WB_MEDIA_DIR`、`WB_SUBBRIDGE_DATA_DIR` 指向 `data/workbuddy/*`。
+  2. 导入 `wb_proxy`，设置 `sys.argv` 参数（`--host 127.0.0.1 --port 18787 --api-key <injected> --accounts-dir ... --usage-dir ...`），设置 `WB_PROXY_CATALOG_DIR`、`WB_MEDIA_DIR`、`WB_SUBBRIDGE_DATA_DIR` 指向 `data/workbuddy/*`。
   3. Monkeypatch `wb_proxy._probe_running_instance`（返回 False）、`wb_proxy._report_first_run`（返回 False）、`wb_proxy._serve_forever`（替换为 stdio IPC 事件循环）；调用 `wb_proxy.main()` 完成原有 `_bootstrap_runtime()`（加载账号池、设置、调度器等），然后由 IPC harness 通过 `Handler` 处理请求。
   4. 请求复用原 `Handler`：每个请求创建独立 socketpair，将 HTTP/1.1 原始请求（已去前缀）写入一端，读取另一端响应；不创建任何 TCP listener。
   5. 后台线程：`_bootstrap_runtime` 在非 managed 模式下启动 `SCHEDULER`、catalog 刷新、pricing、credits 等原有线程；POC 需验证这些线程不产生 TCP 监听且不因测试数据触发上游刷新（测试用隔离空数据；生产数据用 `data/workbuddy` 副本）。
@@ -84,7 +84,7 @@
   - 本项目 `data/qoder/accounts` 为隔离副本（含 `settings.json` 面板密码 hash 与调度器目录；无账号凭据，空池）。
 - 改造方式：新增 `workers/qoder/worker.py`：
   1. 保存协议 stdout、重定向 fd1 到 stderr；
-  2. 导入 `qoder_proxy`，Monkeypatch `qoder_proxy._ExclusiveHTTPServer` 为非绑定 FakeServer（`server_address=('127.0.0.1', 8788)`、`serve_forever()` 进入 stdio IPC 循环、`server_close()` 清理）；Monkeypatch 端口探活相关函数/用 `--port` 不冲突端口避免实际探测（或设置 `--port 0`）；调用 `qoder_proxy.main()` 完成原有初始化（POOL、调度器、设置、日志）；
+  2. 导入 `qoder_proxy`，Monkeypatch `qoder_proxy._ExclusiveHTTPServer` 为非绑定 FakeServer（`server_address=('127.0.0.1', 18787)`、`serve_forever()` 进入 stdio IPC 循环、`server_close()` 清理）；Monkeypatch 端口探活相关函数/用 `--port` 不冲突端口避免实际探测（或设置 `--port 0`）；调用 `qoder_proxy.main()` 完成原有初始化（POOL、调度器、设置、日志）；
   3. IPC 请求通过原 `Handler` + socketpair 复用原路由；不创建 TCP Listener。
 - 待 POC 验证：`qoder_proxy.main()` 中 `_probe_health`/端口冲突检查在 `--port 0` 的行为；`/panel/shutdown` 等控制路由的 `_ACTIVE_SERVER` 处理；SSE/取消；模型列表需账号（当前空池）返回内容；面板登录 token 经 Gateway 前缀后的 cookie/localStorage 行为。
 
@@ -134,7 +134,7 @@
 - 登录认证：面板与 API 都使用 `config.json` 的 `api_key`（或 `CA2A_API_KEY`）作为 Bearer；无 Cookie；OAuth 回调无鉴权但靠 ticket/secret/PKCE。
 - OAuth：
   - `internal/server/oauth.go`：`adminOAuthStart` 用 `h.listenPort()`（从 `cfg.Listen` 解析端口，默认 7866）和 `LoginConfig` 构造授权 URL；`adminOAuthPoll` 轮询 ticket 或等待回调；`oauthCallback` 处理 `GET /oauth/callback`（portal 首次回调 `secret+redirect` 时 307 跳转，之后 `code` 换 token 落盘）。
-  - 要让回调经 Gateway 唯一端口，配置 `listen` 为 `127.0.0.1:8788`（Worker 不真正绑定），Gateway 根路径 `/oauth/callback` 转发给 CodeArts Worker。`cmd/server/config.go` 支持 `oauth_callback_host`，但默认 `BuildAuthorizeURL` 使用 listen 端口；POC 验证 `listen=127.0.0.1:8788` 时授权链接与交换请求的 `redirect_uri` 端口一致（`ExchangeCode` 使用 `sess.Port`）。
+  - 要让回调经 Gateway 唯一端口，配置 `listen` 为 `127.0.0.1:18787`（Worker 不真正绑定），Gateway 根路径 `/oauth/callback` 转发给 CodeArts Worker。`cmd/server/config.go` 支持 `oauth_callback_host`，但默认 `BuildAuthorizeURL` 使用 listen 端口；POC 验证 `listen=127.0.0.1:18787` 时授权链接与交换请求的 `redirect_uri` 端口一致（`ExchangeCode` 使用 `sess.Port`）。
   - 另有 `cmd/login` 独立登录 CLI（`login.exe`）启动临时本地 HTTP 回调服务；Gateway 第一版使用 WebUI 的 OAuth 流程（不启动 `cmd/login`），独立 CLI 不纳入常驻运行。
 - 数据目录：`config.json`、`auths/`、`data/state.json`（及 `.chats.json`/`.history.jsonl`）；`bin/` 为编译产物；项目复制到 `data/codearts/`，`config.json` 本机重新生成（不复制原 secret；使用 Gateway secret store 注入 `CA2A_API_KEY`，`config.json` 可不含 key 或写占位）。
 - 改造方式（最小 Patch）：
@@ -147,14 +147,14 @@
 
 | 项目 | 语言/框架 | 原监听默认 | 复用 Handler 方式 | 认证方式 | 根路径前端适配 | OAuth 本地监听 |
 |---|---|---|---|---|---|---|
-| WorkBuddy | Python stdlib `BaseHTTPRequestHandler`/`ThreadingHTTPServer` | 8788 | Fake server + socketpair 原 Handler；monkeypatch `_serve_forever` | 面板 `X-Panel-Token`；API Bearer | 注入 fetch/window.open shim | CodeArts/Raccoon 回调由 Gateway 根路径 `/oauth/callback`、`/auth/callback` 转发（无 Worker listener） |
+| WorkBuddy | Python stdlib `BaseHTTPRequestHandler`/`ThreadingHTTPServer` | 18787 | Fake server + socketpair 原 Handler；monkeypatch `_serve_forever` | 面板 `X-Panel-Token`；API Bearer | 注入 fetch/window.open shim | CodeArts/Raccoon 回调由 Gateway 根路径 `/oauth/callback`、`/auth/callback` 转发（无 Worker listener） |
 | Qoder | Python stdlib 同上 | 8790 | FakeServer + monkeypatch `_ExclusiveHTTPServer` + 原 Handler | 面板 `X-Panel-Token`；API Bearer | 注入 fetch shim | 设备码轮询，无 listener |
 | Trae | Python stdlib 同上 | 8791 | FakeServer + monkeypatch `ThreadingHTTPServer` + 原 Handler | 面板 `X-Panel-Token`；API Bearer | 注入 fetch shim；`QODER_DISABLE=1` | 原逻辑会启动临时 loopback callback listener；计划改 Gateway `/oauth/trae/authorize` 路由（待实现） |
-| CodeArts | Go `net/http` | 7866 | 直接调用 `Handler.ServeHTTP` + 自定义流式 ResponseWriter | 面板/API 同一 Bearer（config api_key） | panel 自身用 `location.pathname` 作 BASE | `/oauth/callback` 由 Gateway 根路径转发（`listen=127.0.0.1:8788`） |
+| CodeArts | Go `net/http` | 7866 | 直接调用 `Handler.ServeHTTP` + 自定义流式 ResponseWriter | 面板/API 同一 Bearer（config api_key） | panel 自身用 `location.pathname` 作 BASE | `/oauth/callback` 由 Gateway 根路径转发（`listen=127.0.0.1:18787`） |
 
 ## 6. 统一 Gateway 关键约束
 
-- 唯一 TCP Listener：`server.mjs` 仅监听配置的 `gateway.host:gateway.port`（默认 `127.0.0.1:8788`）；Worker 不调用任何 `bind`/`listen`/HTTP Server。
+- 唯一 TCP Listener：`server.mjs` 仅监听配置的 `gateway.host:gateway.port`（默认 `127.0.0.1:18787`）；Worker 不调用任何 `bind`/`listen`/HTTP Server。
 - IPC 协议见 `docs/RPC_PROTOCOL.md`；Node 与 Python/Go 测试 Worker 均需通过 P1 自动化测试后才能接真实内核。
 - 管理路由：Gateway 去掉 `/admin/<id>` 前缀后交给 Worker；响应 HTML 注入前缀 shim；`Set-Cookie` 仅对对应项目重写 `Path` 并去掉 `Domain`（按项目验证）。
 - 统一 API：`/v1/models` 聚合；`/v1/chat/completions`、`/v1/responses`、`/v1/messages` 按命名空间路由；不支持协议明确返回错误；Gateway Key 与 Worker Key 分离；流式直通不缓存。
@@ -167,12 +167,12 @@
 - [ ] Trae：FakeServer 启动、面板登录、`dashboard-v3.*` 静态资源、SSE/取消、OAuth 临时监听改造。
 - [ ] CodeArts：`--stdio-worker` 改造、流式 ResponseWriter/Flush、取消、OAuth 回调、`/v1/models`。
 - [ ] 唯一端口自动化测试（进程级检查无额外 LISTEN）。
-- [ ] 真实上游推理 SSE（需要可用账号；当前 Qoder/Trae/CodeArts 账号池为空，WorkBuddy 使用隔离副本且不触碰原 8788 数据；若无法在不触发上游 token 刷新的前提下实测，将在测试报告如实标为未验证）。
+- [ ] 真实上游推理 SSE（需要可用账号；当前 Qoder/Trae/CodeArts 账号池为空，WorkBuddy 使用隔离副本且不触碰原 18787 数据；若无法在不触发上游 token 刷新的前提下实测，将在测试报告如实标为未验证）。
 
 ## 8. P3/P4/P5 验证结果（2026-12-18 追加）
 
 - **Worker 启动与唯一端口**：WorkBuddy/Qoder/Trae 通过 `workers/*/worker.py` 在运行时替换 HTTP Server 类/启动函数后调用上游 `main()`，复用原 `Handler`；CodeArts 通过 patch 的 `--stdio-worker` 直接调用 `Handler.ServeHTTP`。集成测试枚举 Gateway 进程树全部后代 PID 的 `Get-NetTCPConnection -State Listen`，只有 Gateway 自己的临时测试端口，Worker 无监听。
-- **WorkBuddy**：空隔离数据目录启动成功（约 1.1 秒 ready），`/health` 200、`/v1/models` 200（22 KB 内置目录）、`/` 200（1.89 MB）；经 `/admin/workbuddy/` 注入前缀 shim，`panel/login`（隔离空数据默认 `admin`）→ token，`panel/status` authenticated=true。未用含真实账号的 `data/workbuddy` 快照启动测试（避免触碰旧 8788 与上游 token）。
+- **WorkBuddy**：空隔离数据目录启动成功（约 1.1 秒 ready），`/health` 200、`/v1/models` 200（22 KB 内置目录）、`/` 200（1.89 MB）；经 `/admin/workbuddy/` 注入前缀 shim，`panel/login`（隔离空数据默认 `admin`）→ token，`panel/status` authenticated=true。未用含真实账号的 `data/workbuddy` 快照启动测试（避免触碰旧外部 WorkBuddy 服务与上游 token）。
 - **Qoder**：启动成功（约 3.9 秒 ready），`/health` 200、`/ping` pong、`/v1/models` 200（20 KB）、`/` 200（542 KB）；经 `/admin/qoder/` 注入 shim，隔离测试密码登录成功，`panel/status` authenticated=true；大面板流取消后 `ping` 仍 200。
 - **Trae**：启动成功（约 1.2 秒 ready），`/health` 200、`/ping` pong、`/v1/models` 200（空账号池 0 模型、`qoder_count=0` 验证 `QODER_DISABLE=1` 生效）、`/` 200（557 KB）、`/dashboard-v3.css` 与 `/dashboard-v3.js` 200；经 `/admin/trae/` 注入 shim，默认 `admin` 登录成功。Patch `trae_proxy.py` 两处（见 `patches/trae2api-hub.patch`）：登录 start 传显式 Gateway `redirect_uri`，callback 校验接受该路径；实测 OAuth start 后进程树仍只有 Gateway 一个监听，无临时 loopback listener；Gateway 记录 state→panel token。
 - **CodeArts**：`cmd/server/main.go` 增加 `--stdio-worker` 并新增 `internal/server/stdio.go`（见 `patches/codearts2api.patch`）；Go 1.27.4 编译成功。`/healthz` 200、带本地 Key `/v1/models` 200、`/` 200；经 `/admin/codearts/` 返回原 panel.html（其自身用 `location.pathname` 计算 BASE，无需 shim），`/admin/api/overview` 与 `/v1/models` 带 Key 200；停止/启动后模型路由恢复且单监听不变。`/v1/messages` 对 CodeArts 模型返回 400 `protocol_not_supported`；chat 到达 Worker 因无账号返回 503。
@@ -213,3 +213,34 @@
 - 新增：`src/security/admin-middleware.mjs`、`src/security/internal-auth.mjs`、`src/security/provider-secrets.mjs`、`src/server/provider-router.mjs`、`src/providers/**`、`public/login.html`、`scripts/migrate-secrets.mjs`、`docs/{SSO_ACCEPTANCE,PROVIDER_MATRIX,RUNTIME_MATRIX,INCOMPLETE}.md`。
 - 修改：`src/security/admin-auth.mjs`、`secret-store.mjs`、`src/server/{router,admin-router,admin-rewrite,api-router,config,gateway}.mjs`、`src/workers/base-worker.mjs`、`src/workers/codearts/adapter.mjs`、`src/routing/{model-registry,model-router}.mjs`、`workers/_lib/http_worker.py`、`workers/{workbuddy,qoder,trae}/worker.py`、`third_party/upstream/codearts2api/internal/server/handler.go`、`public/{index.html,js/app.js,css/app.css}`、`scripts/{init-local,stop-gateway}.mjs`、`config/gateway.example.json`、`package.json`、测试文件。
 - 未改动真实账号/密钥值；`data/secrets.json` 保持原样；`data/codearts/bin/codearts2api.exe` 为按新 patch 重建的构建产物（忽略在 Git 外）。
+
+
+## 第三轮：审计与架构优化记录（2026-12-18）
+
+### 修改前审计结论（基线 58 tests / 58 pass）
+
+- 可复用：单端口 Gateway + 统一 SSO/CSRF/内部 HMAC；BaseWorker stdio IPC 与进程身份校验；ProviderManager / 加密密钥库 / 云与本地适配器；ModelRegistry 显式映射与 stale 标记；原生前端页面与 CSRF 封装；现有 58 项测试。
+- 不满足第三轮要求：
+  1. `gateway.autoStartWorkers` 默认 true，`Gateway.start()` 无条件启动全部 enabled Worker 并全量刷新 Provider；缺少独立 `autoStart` 与 `desiredState/runtimeState/healthy/modelsAvailable`。
+  2. 官方 API Provider 缺少逻辑启停/启用停用 API 与路由门控；配置存在被当作运行状态。
+  3. Local Runtime 仅支持连接已有服务，无可选进程托管、PID/日志/退出原因/身份安全停止/端口冲突处理。
+  4. `/v1/models` 仍返回 stale 模型；模型目录缺少可用状态筛选、显示别名与来源状态联动。
+  5. 无 `/kernels/{id}/`、`/providers/{instance-id}/`、`/runtimes/{id}/` 详情路由；主导航与总览运行数量不符合第三轮要求。
+  6. 默认端口为旧端口（已统一迁至 18787），启动缺少明确端口冲突诊断；配置/脚本/前端/文档/测试未统一。
+  7. Worker autoStart 无持久化；删除/禁用实例与目录清理、日志字段统一不足。
+
+### 实施内容
+
+- **P0 生命周期**：`config.mjs` 默认 `port=18787`、`autoStartWorkers=false`、Worker `autoStart` fallback；`WorkerManager` 新增 `data/worker-state.json` 原子持久化、`startAuto/setAutoStart/summary`；`BaseWorker` 新增 `autoStart/desiredState/runtimeState/healthy/modelsAvailable`、有限退避 `restartPolicy`；`Gateway.start()` 改为 `_startAutoSources()`（只启动 autoStart 来源、allSettled 隔离、不全局探测）；`ProviderManager` 新增 `enabled/autoStart/desiredState/runtimeState/healthy/modelsAvailable`、`start/stop/setEnabled/setAutoStart/startAuto/markInactiveUnavailable`、单实例刷新门控、活动来源 refreshAll/ensureFresh、`data/providers.json` 原子持久化。
+- **P1 统一管理 API**：`src/server/router.mjs` 新增 Worker 详情/auto-start/refresh-models、模型 alias/status/available 过滤；`provider-router.mjs` 新增 Provider start/stop/enable/disable/auto-start/logs、Runtime host/start|stop/logs、disconnect `stopHosted`、错误码映射；`admin-middleware.mjs` 保护 `/kernels/*`、`/runtimes/*` 与详情导航。
+- **P2 管理界面**：`public/index.html` / `public/js/app.js` / CSS 改造：8 项主导航（总览/内核管理/官方 API/本地模型/模型目录/API 接入/日志与诊断/系统设置）、三类独立卡片与详情路由、autoStart/独立启停/托管进程/模型可用状态筛选/别名/最近错误；保留原面板与旧 `/providers/{preset}` 快速新增入口。
+- **P3 模型目录**：`ModelRegistry` 原子替换/原子写缓存、`available/alias`、禁用/停止/断开/失败标记 stale/不可用；`model-router` 补齐 `provider_stopped`/`provider_disabled`/`model_stale` 门控；`/v1/models` 只返回活动且可用模型；`api-router` 来源活动校验与日志字段。
+- **P4 Runtime 进程托管**：新增 `src/providers/local/runtime-process.mjs`（loopback port precheck、spawn 无 shell、envRefs 密钥引用、PID+身份捕获、日志/退出码/原因、身份校验停止、外部进程拒绝、shutdown 自有进程）；`provider-config.mjs` 增加 `autoStart` 与 `hosting` 校验（敏感 env 明文拒绝、cloud hosting 拒绝）；`ProviderManager` 接入。
+- **P5 端口迁移**：`config/gateway.example.json`、本机 `config/gateway.json`（仅端口/autostart，未改密钥引用）、`scripts/init-local.mjs`、`public/`、`server.mjs`、`workers` 虚拟地址、CodeArts stdio Host、测试 fixture、README/docs 统一为 18787；`Gateway.start()` 预检查+listen 错误转换 `PORT_IN_USE`，不换端口/不杀占用进程；`--port 0` 保留。
+- **P6 测试/文档**：新增 `tests/api/lifecycle.test.mjs`（7 项）与 `tests/fixtures/local_runtime_fixture.mjs`；更新 security/gateway/integration 测试；更新 README 与 docs 全部相关文档；`npm test` 结果为 **65 tests / 65 pass / 0 fail / 0 skipped**（串行，最近约 44–56 秒（随机器负载波动））。
+
+### 第三轮新增/修改文件
+
+- 新增：`src/providers/local/runtime-process.mjs`、`tests/api/lifecycle.test.mjs`、`tests/fixtures/local_runtime_fixture.mjs`。
+- 修改：`src/server/{config,gateway,router,provider-router,api-router}.mjs`、`server.mjs`、`src/workers/{base-worker,worker-manager}.mjs`、`src/providers/{provider-config,provider-manager}.mjs`、`src/routing/{model-registry,model-router}.mjs`、`src/security/admin-middleware.mjs`、`public/{index.html,js/app.js,css/app.css}`、`config/gateway.example.json`、`scripts/init-local.mjs`、`workers/_lib/http_worker.py`、`workers/{workbuddy,qoder,trae}/worker.py`、`third_party/upstream/codearts2api/internal/server/stdio.go`、`patches/codearts2api.patch`、`package.json`、相关测试与文档。
+- 未修改旧外部 WorkBuddy 服务；未推送 GitHub、未创建 Release、未本地提交（该节记录时点）。后续按用户要求导入真实 WorkBuddy 数据到本地 `data/workbuddy`（Git 忽略）并完成窗口启停验证，随后脱敏提交推送。

@@ -61,7 +61,7 @@ def main():
 
     class IpcServer(FakeServer):
         def __init__(self, handler_cls):
-            super().__init__(handler_cls, address=("127.0.0.1", 8788), managed_panel=False)
+            super().__init__(handler_cls, address=("127.0.0.1", 18787), managed_panel=False)
 
         def serve_forever(self, *a, **k):
             log = lambda line: print("[workbuddy-worker] %s" % line, file=sys.stderr, flush=True)
@@ -84,7 +84,7 @@ def main():
     wb_proxy._report_first_run = lambda parsed_args: False
     wb_proxy._serve_forever = fake_serve_forever
     sys.argv = [
-        "wb_proxy.py", "--host", "127.0.0.1", "--port", "8788",
+        "wb_proxy.py", "--host", "127.0.0.1", "--port", "18787",
         "--accounts-dir", accounts_dir, "--usage-dir", usage_dir,
     ]
     wb_proxy.main()

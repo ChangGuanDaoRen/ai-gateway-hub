@@ -138,6 +138,86 @@ function pickAllowedInput(input) {
   }
 }
 
+
+function normalizeHosting(input, baseHosting, { id, kind, presetId }) {
+  const src = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+  const base = baseHosting && typeof baseHosting === 'object' ? baseHosting : {};
+  for (const key of FORBIDDEN_SECRET_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(src, key)) {
+      throw new ProviderConfigError('PLAINTEXT_SECRET_FORBIDDEN',
+        `hosting config must not contain plaintext field "${key}"; use hosting.envRefs`);
+    }
+  }
+  const enabled = src.enabled !== undefined ? Boolean(src.enabled) : Boolean(base.enabled);
+  const command = String(src.command ?? base.command ?? '').trim();
+  const argsRaw = src.args !== undefined ? src.args : base.args;
+  if (argsRaw !== undefined && !Array.isArray(argsRaw)) {
+    throw new ProviderConfigError('PROVIDER_CONFIG_INVALID', 'hosting.args must be an array');
+  }
+  const args = Array.isArray(argsRaw) ? argsRaw.map((a) => String(a)) : [];
+  const cwd = String(src.cwd ?? base.cwd ?? '.').trim() || '.';
+  if (/[\r\n]/.test(cwd)) throw new ProviderConfigError('PROVIDER_CONFIG_INVALID', 'hosting.cwd must be a single line');
+
+  const envRaw = src.env !== undefined ? src.env : (base.env || {});
+  if (envRaw !== null && (typeof envRaw !== 'object' || Array.isArray(envRaw))) {
+    throw new ProviderConfigError('PROVIDER_CONFIG_INVALID', 'hosting.env must be an object');
+  }
+  const env = {};
+  for (const [name, value] of Object.entries(envRaw || {})) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+      throw new ProviderConfigError('PROVIDER_CONFIG_INVALID', `invalid hosting.env name: ${name}`);
+    }
+    if (/(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|COOKIE|CREDENTIAL)/i.test(name)) {
+      throw new ProviderConfigError('PLAINTEXT_SECRET_FORBIDDEN',
+        `hosting.env must not contain plaintext secret-like variable "${name}"; use hosting.envRefs`);
+    }
+    if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') {
+      throw new ProviderConfigError('PROVIDER_CONFIG_INVALID', `hosting.env.${name} must be a scalar string`);
+    }
+    env[name] = String(value);
+  }
+  const refsRaw = src.envRefs !== undefined ? src.envRefs : (base.envRefs || {});
+  if (refsRaw !== null && (typeof refsRaw !== 'object' || Array.isArray(refsRaw))) {
+    throw new ProviderConfigError('PROVIDER_CONFIG_INVALID', 'hosting.envRefs must be an object');
+  }
+  const envRefs = {};
+  for (const [name, ref] of Object.entries(refsRaw || {})) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+      throw new ProviderConfigError('PROVIDER_CONFIG_INVALID', `invalid hosting.envRefs name: ${name}`);
+    }
+    if (typeof ref !== 'string' || !/^(vault|dpapi|local|env|file):/.test(ref)) {
+      throw new ProviderConfigError('PROVIDER_CONFIG_INVALID',
+        `hosting.envRefs.${name} must use vault:/dpapi:/local:/env:/file: scheme`);
+    }
+    envRefs[name] = ref;
+  }
+  const readyTimeoutMs = Number(src.readyTimeoutMs ?? base.readyTimeoutMs ?? 30000);
+  if (!Number.isFinite(readyTimeoutMs) || readyTimeoutMs < 1000 || readyTimeoutMs > 600000) {
+    throw new ProviderConfigError('PROVIDER_CONFIG_INVALID', 'hosting.readyTimeoutMs must be between 1000 and 600000');
+  }
+  const stopTimeoutMs = Number(src.stopTimeoutMs ?? base.stopTimeoutMs ?? 5000);
+  if (!Number.isFinite(stopTimeoutMs) || stopTimeoutMs < 500 || stopTimeoutMs > 60000) {
+    throw new ProviderConfigError('PROVIDER_CONFIG_INVALID', 'hosting.stopTimeoutMs must be between 500 and 60000');
+  }
+  if (enabled && !command) {
+    throw new ProviderConfigError('PROVIDER_CONFIG_INVALID', `provider ${id}: hosting.command is required when hosting is enabled`);
+  }
+  if (kind !== 'local-runtime' && (enabled || command || args.length || Object.keys(envRefs).length)) {
+    throw new ProviderConfigError('PROVIDER_CONFIG_INVALID',
+      `provider ${id} (${presetId || kind}): process hosting is only supported for local-runtime`);
+  }
+  return {
+    enabled,
+    command,
+    args,
+    cwd,
+    env,
+    envRefs,
+    readyTimeoutMs: Math.trunc(readyTimeoutMs),
+    stopTimeoutMs: Math.trunc(stopTimeoutMs),
+  };
+}
+
 export function normalizeProviderConfig(input, { existing = null, preset: presetOverride = null, reservedIds = [] } = {}) {
   pickAllowedInput(input);
   const base = existing || {};
@@ -157,6 +237,9 @@ export function normalizeProviderConfig(input, { existing = null, preset: preset
   }
   const displayName = String(input.displayName ?? base.displayName ?? preset.displayName).trim() || preset.displayName;
   const enabled = input.enabled !== undefined ? Boolean(input.enabled) : (base.enabled !== undefined ? Boolean(base.enabled) : true);
+  const autoStart = input.autoStart !== undefined ? Boolean(input.autoStart) : (base.autoStart !== undefined ? Boolean(base.autoStart) : false);
+  const hostingInput = input.hosting !== undefined ? input.hosting : base.hosting;
+  const hosting = normalizeHosting(hostingInput, base.hosting, { id, kind, presetId: preset.id });
 
   // Preset-specific fields / base URL resolution.
   const region = input.region ?? base.region ?? (preset.id === 'dashscope' ? 'cn' : undefined);
@@ -253,6 +336,7 @@ export function normalizeProviderConfig(input, { existing = null, preset: preset
     vendor: preset.vendor,
     displayName,
     enabled,
+    autoStart,
     baseUrl,
     auth: { type: authType, headerName, secretRef: secretRef || null },
     extraHeaders,
@@ -271,6 +355,7 @@ export function normalizeProviderConfig(input, { existing = null, preset: preset
     config.apiVersion = String(apiVersion);
     config.deployment = String(deployment || '');
   }
+  if (kind === 'local-runtime') config.hosting = hosting;
   return config;
 }
 

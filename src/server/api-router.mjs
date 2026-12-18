@@ -7,6 +7,21 @@ import { PROTOCOL_PATHS } from '../routing/protocol-capabilities.mjs';
 import { RoutingError, routeModel } from '../routing/model-router.mjs';
 import { redactString } from '../security/redaction.mjs';
 
+function sourceIsActive(app, rec) {
+  if (rec.providerType === 'kernel-worker' || !rec.providerType) {
+    try {
+      const st = app.workers.get(rec.providerId).status();
+      return st.enabled && st.process === 'running' && st.ipc === 'ready';
+    } catch { return false; }
+  }
+  const entry = app.providers.entries.get(rec.providerId);
+  if (!entry || !entry.config.enabled) return false;
+  if (entry.config.kind === 'local-runtime') {
+    return entry.runtimeState === 'connected' && entry.runtimeConnected === true;
+  }
+  return entry.runtimeState === 'running';
+}
+
 function authFailure(res, reason) {
   sendOpenAiError(res, 401, 'missing or invalid Gateway API key', {
     type: 'authentication_error',
@@ -26,23 +41,27 @@ export async function handleApiRoute(app, req, res, { pathname, search }) {
       return;
     }
     try { await app.ensureModelsFresh(); } catch {}
-    const models = app.registry.list({ enabledOnly: true }).map((rec) => ({
-      id: rec.publicModelId,
-      object: 'model',
-      created: 0,
-      owned_by: rec.providerId,
-      provider: rec.providerId,
-      raw_model: rec.rawModelId,
-      protocols: rec.protocols,
-      capabilities: rec.capabilities,
-      enabled: rec.enabled,
-      status: rec.stale ? 'stale' : rec.status,
-      stale: Boolean(rec.stale),
-      last_seen: rec.lastSeen,
-      metadata_source: rec.metadataSource,
-      provider_type: rec.providerType || 'kernel-worker',
-      vendor: rec.vendor || null,
-    }));
+    const models = app.registry.list({ enabledOnly: true, availableOnly: true })
+      .filter((rec) => sourceIsActive(app, rec))
+      .map((rec) => ({
+        id: rec.publicModelId,
+        object: 'model',
+        created: 0,
+        owned_by: rec.providerId,
+        provider: rec.providerId,
+        raw_model: rec.rawModelId,
+        alias: rec.alias || null,
+        protocols: rec.protocols,
+        capabilities: rec.capabilities,
+        enabled: rec.enabled,
+        status: rec.status,
+        available: true,
+        stale: false,
+        last_seen: rec.lastSeen,
+        metadata_source: rec.metadataSource,
+        provider_type: rec.providerType || 'kernel-worker',
+        vendor: rec.vendor || null,
+      }));
     sendJson(res, 200, { object: 'list', data: models, gateway: { updated_at: app.registry.updatedAt } });
     return;
   }
@@ -124,17 +143,17 @@ export async function handleApiRoute(app, req, res, { pathname, search }) {
       if (!res.write(chunk)) await waitDrain(res);
     }
     if (!res.writableEnded) res.end();
-    logLine(app, `[api] ${req.method} ${pathname} provider=${record.providerId} type=${record.providerType || 'kernel-worker'} model=${record.publicModelId} status=${result.statusCode} ms=${Date.now() - startedAt}`);
+    logLine(app, `${new Date().toISOString()} [api] action=${req.method} ${pathname} provider=${record.providerId} type=${record.providerType || 'kernel-worker'} model=${record.publicModelId} status=${result.statusCode} ms=${Date.now() - startedAt}`);
   } catch (err) {
     if (ac.signal.aborted || err?.code === 'client_cancelled') {
       try { result?.cancel?.('client aborted'); } catch {}
       if (!res.writableEnded) res.destroy();
-      logLine(app, `[api] ${req.method} ${pathname} provider=${record.providerId} cancelled ms=${Date.now() - startedAt}`);
+      logLine(app, `${new Date().toISOString()} [api] action=${req.method} ${pathname} provider=${record.providerId} status=cancelled ms=${Date.now() - startedAt}`);
       return;
     }
     const code = err?.code || 'UPSTREAM_ERROR';
     const message = redactString(err?.message || String(err));
-    logLine(app, `[api] ${req.method} ${pathname} provider=${record.providerId} error=${code} ${message}`);
+    logLine(app, `${new Date().toISOString()} [api] action=${req.method} ${pathname} provider=${record.providerId} status=error code=${code} ${message}`);
     if (!res.headersSent) {
       const status = Number.isInteger(err?.status) && err.status >= 400 && err.status <= 599
         ? err.status

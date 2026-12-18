@@ -18,7 +18,7 @@ function parseArgs(argv) {
     else if (a === '--port' && argv[i + 1]) out.port = Number(argv[++i]);
     else if (a.startsWith('--port=')) out.port = Number(a.slice('--port='.length));
     else if (a === '--help' || a === '-h') {
-      console.log('Usage: node server.mjs [--config config/gateway.json] [--port 8788]');
+      console.log('Usage: node server.mjs [--config config/gateway.json] [--port 18787]');
       process.exit(0);
     } else {
       throw new Error(`unknown argument: ${a}`);
@@ -61,16 +61,27 @@ async function main() {
   gateway.onShutdown = (reason) => { shutdown(reason); };
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGHUP', () => shutdown('SIGHUP'));
+  process.on('SIGBREAK', () => shutdown('SIGBREAK'));
+  process.on('exit', () => { try { gateway.forceStopSync(); } catch {} });
   try {
     await gateway.start();
   } catch (err) {
     try { fs.unlinkSync(pidFile); } catch {}
-    console.error(`[gateway] start failed: ${err.message}`);
+    if (err.code === 'PORT_IN_USE' || err.code === 'EADDRINUSE') {
+      console.error(`[gateway] port conflict on ${config.gateway.host}:${config.gateway.port}: ${err.message}`);
+    } else {
+      console.error(`[gateway] start failed: ${err.message}`);
+    }
     process.exit(1);
   }
+  try {
+    fs.writeFileSync(pidFile, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), port: gateway.port }), 'utf8');
+  } catch {}
   console.error(`[gateway] listening: ${gateway.url}`);
   console.error(`[gateway] dashboard: ${gateway.url}/`);
   console.error(`[gateway] API base : ${gateway.apiBase}`);
+  console.error('[gateway] window lifecycle: keep this console window open; close it to stop the service.');
   const status = gateway.getStatus();
   for (const w of status.workers) {
     console.error(`[gateway] worker ${w.id}: process=${w.process} ipc=${w.ipc} api=${w.api} version=${w.version}${w.lastError ? ` error=${w.lastError}` : ''}`);

@@ -29,6 +29,17 @@ export class BaseWorker {
     this.gatewayUrl = gatewayUrl;
     this.adapter = getAdapter(config);
     this.enabled = config.enabled !== false;
+    this.autoStart = config.autoStart === true;
+    this._desiredState = this.autoStart ? 'running' : 'stopped';
+    this._restartAttempts = 0;
+    this._restartTimer = null;
+    this._restartPolicy = {
+      enabled: Boolean(config.restartPolicy?.enabled),
+      maxRestarts: Number.isInteger(config.restartPolicy?.maxRestarts) && config.restartPolicy.maxRestarts > 0
+        ? config.restartPolicy.maxRestarts : 3,
+      delayMs: Number.isFinite(Number(config.restartPolicy?.delayMs)) && Number(config.restartPolicy.delayMs) >= 100
+        ? Number(config.restartPolicy.delayMs) : 500,
+    };
     this.gatewayManaged = config.gatewayManaged !== false && config.mode !== 'native';
     // Per-process internal auth key. It is generated at runtime and injected
     // only into this worker's environment; never persisted or logged.
@@ -105,7 +116,7 @@ export class BaseWorker {
   }
 
   _log(line) {
-    const text = redactString(String(line));
+    const text = redactString(`${new Date().toISOString()} ${String(line)}`);
     this.logs.push(text);
     this.onEvent({ type: 'worker.log', workerId: this.id, line: text });
   }
@@ -121,12 +132,35 @@ export class BaseWorker {
     this.onEvent({ type: 'worker.state', workerId: this.id, status: this.status() });
   }
 
+  _runtimeState() {
+    if (!this.enabled) return 'disabled';
+    if (this._process === 'running') {
+      return this._ipc === 'ready' && this._api === 'ok' ? 'running' : 'degraded';
+    }
+    return this._process;
+  }
+
+  _healthy() {
+    return Boolean(this.enabled && this._process === 'running' && this._ipc === 'ready' && this._api === 'ok');
+  }
+
+  _modelsAvailable() {
+    if (!this.enabled || this._process !== 'running') return 0;
+    if (this._routes?.state !== 'ok') return 0;
+    return Number(this._routes?.modelCount || 0);
+  }
+
   status() {
     return {
       id: this.id,
       displayName: this.displayName,
       adapter: this.adapter.id,
       enabled: this.enabled,
+      autoStart: this.autoStart,
+      desiredState: this.enabled ? this._desiredState : 'stopped',
+      runtimeState: this._runtimeState(),
+      healthy: this._healthy(),
+      modelsAvailable: this._modelsAvailable(),
       gatewayManaged: this.gatewayManaged,
       adminPrefix: this.adminPrefix,
       adminUrl: this.adminPrefix,
@@ -154,13 +188,17 @@ export class BaseWorker {
     return this.logs.tail(n);
   }
 
-  async start() {
+  async start({ isRestart = false } = {}) {
     if (this._process === 'running' || this._process === 'starting') return this.status();
     if (!this.enabled) {
+      this._desiredState = 'stopped';
       this._setState({ process: 'stopped', ipc: 'disconnected', api: 'unknown', lastError: 'worker disabled in config' });
       return this.status();
     }
+    if (!isRestart) this._restartAttempts = 0;
+    if (this._restartTimer) { clearTimeout(this._restartTimer); this._restartTimer = null; }
     this._stopping = false;
+    this._desiredState = 'running';
     this._lastError = null;
     this._health = null;
     this._setState({ process: 'starting', ipc: 'connecting', api: 'unknown', lastError: null });
@@ -220,6 +258,7 @@ export class BaseWorker {
         this._log(`identity capture failed: ${err.message}`);
       }
       await this.checkHealth();
+      this._restartAttempts = 0;
       this._log(`started pid=${client.pid} version=${this._version}`);
       return this.status();
     } catch (err) {
@@ -243,6 +282,25 @@ export class BaseWorker {
     this._identity = null;
     this._setState({ process: 'failed', ipc: 'disconnected', api: 'error', lastError: msg });
     this._log(msg);
+    this._scheduleAutoRestart(msg);
+  }
+
+  _scheduleAutoRestart(reason) {
+    if (!this._restartPolicy.enabled || !this.enabled || this._desiredState !== 'running') return;
+    if (this._restartAttempts >= this._restartPolicy.maxRestarts) {
+      this._log(`auto-restart limit reached (${this._restartPolicy.maxRestarts})`);
+      return;
+    }
+    this._restartAttempts += 1;
+    const attempt = this._restartAttempts;
+    const delay = Math.min(this._restartPolicy.delayMs * attempt, 10000);
+    this._log(`scheduling auto-restart attempt ${attempt}/${this._restartPolicy.maxRestarts} in ${delay}ms (${reason})`);
+    this._restartTimer = setTimeout(() => {
+      this._restartTimer = null;
+      if (!this.enabled || this._desiredState !== 'running') return;
+      this.start({ isRestart: true }).catch((err) => this._log(`auto-restart failed: ${err.message}`));
+    }, delay);
+    this._restartTimer.unref?.();
   }
 
   createInternalAuthHeader({ method, path, query = '' }) {
@@ -341,7 +399,16 @@ export class BaseWorker {
   }
 
   async stop() {
-    if (this._process === 'stopped') return this.status();
+    if (this._restartTimer) { clearTimeout(this._restartTimer); this._restartTimer = null; }
+    this._desiredState = 'stopped';
+    if (this._process === 'stopped' || this._process === 'failed') {
+      if (this._process === 'failed') {
+        this._pid = null;
+        this._identity = null;
+        this._setState({ process: 'stopped', ipc: 'disconnected', api: 'unknown', routes: { ...this._routes, state: 'unknown' } });
+      }
+      return this.status();
+    }
     if (this._process === 'stopping') return this.status();
     const wasRunning = this._process === 'running';
     this._stopping = true;
@@ -413,5 +480,19 @@ export class BaseWorker {
   async restart() {
     await this.stop();
     return this.start();
+  }
+
+  setAutoStart(value) {
+    this.autoStart = Boolean(value);
+    this.config.autoStart = this.autoStart;
+    return this.status();
+  }
+
+  forceStopSync() {
+    // Last-resort cleanup for process exit / console close. Only touches the
+    // direct child process spawned and owned by this worker instance.
+    try { this._client?.kill?.('SIGTERM'); } catch {}
+    try { this._client?._child?.kill?.('SIGTERM'); } catch {}
+    if (this._restartTimer) { clearTimeout(this._restartTimer); this._restartTimer = null; }
   }
 }

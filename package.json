@@ -1,6 +1,6 @@
 {
   "name": "ai-gateway-hub",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Single-port local AI gateway hub: unified SSO, kernel stdio workers, official cloud providers and local model runtimes",

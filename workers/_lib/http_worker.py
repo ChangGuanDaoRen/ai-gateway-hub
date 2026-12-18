@@ -61,7 +61,7 @@ def verify_internal_auth(req):
 class FakeServer:
     """Minimal server object expected by BaseHTTPRequestHandler subclasses."""
 
-    def __init__(self, handler_cls, address=("127.0.0.1", 8788), managed_panel=False):
+    def __init__(self, handler_cls, address=("127.0.0.1", 18787), managed_panel=False):
         self.RequestHandlerClass = handler_cls
         self.server_address = address
         self.server_name = address[0]
@@ -126,7 +126,7 @@ def _request_headers(req):
     # Force one-request connection semantics so the handler closes after reply.
     out["Connection"] = "close"
     if not any(str(k).lower() == "host" for k in out):
-        out["Host"] = "127.0.0.1:8788"
+        out["Host"] = "127.0.0.1:18787"
     return out
 
 

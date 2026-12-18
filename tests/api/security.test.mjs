@@ -13,27 +13,31 @@ const ROOT = path.resolve(__dirname, '..', '..');
 const TEMP = path.join(ROOT, 'temp', `security-test-${process.pid}-${Date.now()}`);
 
 test('security: config enforces loopback host, unique worker ids/prefixes and stdio transport', () => {
-  assert.throws(() => normalizeConfig({ gateway: { host: '0.0.0.0', port: 8788 } }, ROOT), /loopback/);
+  const defaults = normalizeConfig({}, ROOT);
+  assert.equal(defaults.gateway.port, 18787);
+  assert.equal(defaults.gateway.autoStartWorkers, false);
+  assert.equal(defaults.storage.workerStateFile, 'data/worker-state.json');
+  assert.throws(() => normalizeConfig({ gateway: { host: '0.0.0.0', port: 18787 } }, ROOT), /loopback/);
   assert.throws(() => normalizeConfig({
-    gateway: { host: '127.0.0.1', port: 8788 },
+    gateway: { host: '127.0.0.1', port: 18787 },
     workers: [
       { id: 'a', command: 'python' },
       { id: 'a', command: 'python' },
     ],
   }, ROOT), /duplicate worker id/);
   assert.throws(() => normalizeConfig({
-    gateway: { host: '127.0.0.1', port: 8788 },
+    gateway: { host: '127.0.0.1', port: 18787 },
     workers: [
       { id: 'a', command: 'python', adminPrefix: '/admin/x/' },
       { id: 'b', command: 'python', adminPrefix: '/admin/x/' },
     ],
   }, ROOT), /duplicate adminPrefix/);
   assert.throws(() => normalizeConfig({
-    gateway: { host: '127.0.0.1', port: 8788 },
+    gateway: { host: '127.0.0.1', port: 18787 },
     workers: [{ id: 'a', command: 'python', adminPrefix: '/admin/a' }],
   }, ROOT), /adminPrefix/);
   assert.throws(() => normalizeConfig({
-    gateway: { host: '127.0.0.1', port: 8788 },
+    gateway: { host: '127.0.0.1', port: 18787 },
     workers: [{ id: 'a', command: 'python', transport: 'tcp' }],
   }, ROOT), /stdio/);
   assert.throws(() => normalizeConfig({ gateway: { host: '127.0.0.1', port: 70000 } }, ROOT), /gateway.port/);

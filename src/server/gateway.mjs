@@ -1,6 +1,7 @@
 // Gateway application object: owns the single HTTP listener, workers, registry,
 // authentication and runtime status.
 import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
 import { SecretStore } from '../security/secret-store.mjs';
 import { ProviderSecrets } from '../security/provider-secrets.mjs';
@@ -12,7 +13,25 @@ import { WorkerManager } from '../workers/worker-manager.mjs';
 import { ModelRegistry } from '../routing/model-registry.mjs';
 import { handleRequest } from './router.mjs';
 
-export const GATEWAY_VERSION = '0.2.0';
+export const GATEWAY_VERSION = '0.3.0';
+
+async function assertGatewayPortAvailable(host, port) {
+  if (!Number.isInteger(port) || port <= 0) return;
+  await new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once('error', (err) => {
+      try { probe.close(); } catch {}
+      if (err.code === 'EADDRINUSE') {
+        const e = new Error(`port conflict: cannot listen on ${host}:${port} (EADDRINUSE; address already in use). Gateway will not choose another port or terminate the occupying process.`);
+        e.code = 'PORT_IN_USE';
+        reject(e);
+      } else reject(err);
+    });
+    probe.listen({ host, port, exclusive: true }, () => {
+      probe.close(() => resolve());
+    });
+  });
+}
 
 export class Gateway {
   constructor(config, { root = config.root || process.cwd() } = {}) {
@@ -104,34 +123,44 @@ export class Gateway {
     return p;
   }
 
-  async refreshModels() {
-    this._lastRefreshAttempt = Date.now();
-    const running = this.workers.list().filter((w) => w.status().process === 'running');
-    const workerResults = await Promise.all(running.map((w) => this.syncWorkerModels(w)));
+  markInactiveSourcesUnavailable() {
     for (const w of this.workers.list()) {
-      if (w.status().process !== 'running') {
-        const provider = this.registry.providerSummary(w.id);
-        if (provider) this.registry.markProviderUnavailable(w.id, w.status().lastError || `worker ${w.status().process}`);
+      const st = w.status();
+      if (st.process !== 'running' || st.ipc !== 'ready') {
+        this.registry.markProviderUnavailable(w.id, w.enabled
+          ? `worker ${st.runtimeState || st.process}`
+          : 'worker disabled');
       }
     }
+    this.providers.markInactiveUnavailable();
+  }
+
+  async refreshModels() {
+    this._lastRefreshAttempt = Date.now();
+    const running = this.workers.list().filter((w) => w.status().process === 'running' && w.status().ipc === 'ready');
+    const workerResults = await Promise.all(running.map((w) => this.syncWorkerModels(w)));
+    const skippedWorkers = this.workers.list()
+      .filter((w) => !running.some((r) => r.id === w.id))
+      .map((w) => ({ id: w.id, type: 'kernel-worker', skipped: true, reason: `worker ${w.status().runtimeState || w.status().process}` }));
+    this.markInactiveSourcesUnavailable();
     const providerResults = await this.providers.refreshAll();
-    return { workers: workerResults, providers: providerResults };
+    this.providers.markInactiveUnavailable();
+    return { workers: workerResults, providers: providerResults, skippedWorkers };
   }
 
   async ensureModelsFresh() {
     const ttl = this.config.limits.modelCacheTtlMs || 60000;
     try { await this.providers.ensureFresh(ttl); } catch {}
-    const running = this.workers.list().filter((w) => w.status().process === 'running');
-    if (!running.length) return;
+    const running = this.workers.list().filter((w) => w.status().process === 'running' && w.status().ipc === 'ready');
+    if (!running.length) return { workers: [] };
     const stale = running.some((w) => {
       const p = this.registry.providerSummary(w.id);
       if (!p || !p.lastSync) return true;
       return Date.now() - Date.parse(p.lastSync) > ttl;
     });
-    if (!stale) return;
-    if (Date.now() - this._lastRefreshAttempt < 500 && this.registry.summary().total === 0) return;
-    const running2 = this.workers.list().filter((w) => w.status().process === 'running');
-    const workerResults = await Promise.all(running2.map((w) => this.syncWorkerModels(w)));
+    if (!stale) return { workers: [] };
+    if (Date.now() - this._lastRefreshAttempt < 500 && this.registry.summary().total === 0) return { workers: [] };
+    const workerResults = await Promise.all(running.map((w) => this.syncWorkerModels(w)));
     return { workers: workerResults };
   }
 
@@ -160,7 +189,15 @@ export class Gateway {
   getStatus() {
     const workers = this.workers.statuses();
     const models = this.registry.summary();
+    const providerSummary = this.providers.getStatusSummary();
+    const providerList = this.providers.list();
+    const runtimes = this.providers.listRuntimes();
     const online = workers.filter((w) => w.process === 'running' && w.ipc === 'ready').length;
+    const healthyWorkers = workers.filter((w) => w.healthy).length;
+    const recentEvents = [...this.workers.events.tail(120), ...this.events.tail(120)];
+    const recentErrors = recentEvents
+      .filter((l) => /error|failed|unavailable|timeout|conflict|disabled|refused|失败|错误/i.test(l))
+      .slice(-30);
     return {
       gateway: {
         service: 'ai-gateway-hub',
@@ -173,18 +210,27 @@ export class Gateway {
         startedAt: this.startedAt,
         uptimeMs: this.startedAt ? Date.now() - Date.parse(this.startedAt) : 0,
         workersOnline: online,
+        workersRunning: online,
+        workersHealthy: healthyWorkers,
         workersTotal: workers.length,
+        cloudProvidersTotal: providerSummary.cloud,
+        cloudProvidersActive: providerSummary.cloudActive,
+        cloudProvidersHealthy: providerSummary.cloudHealthy,
+        runtimesTotal: runtimes.length,
+        runtimesConnected: providerSummary.localConnected,
         modelsCount: models.total,
+        modelsAvailable: models.available,
+        modelsUnavailable: models.unavailable,
         modelsStale: models.stale,
         modelsEnabled: models.enabled,
-        providersCount: this.providers.entries.size,
-        runtimesCount: this.providers.listRuntimes().length,
+        providersCount: providerList.length,
+        runtimesCount: runtimes.length,
       },
       workers,
       models,
-      providers: this.providers.list(),
-      runtimes: this.providers.listRuntimes(),
-      providerSummary: this.providers.getStatusSummary(),
+      providers: providerList,
+      runtimes,
+      providerSummary,
       security: {
         adminSession: 'HttpOnly cookie Path=/ SameSite=Strict',
         csrf: 'X-AIGW-CSRF',
@@ -194,12 +240,14 @@ export class Gateway {
           : 'AES-256-GCM（AIGW_SECRET_MASTER_KEY）',
       },
       events: this.workers.events.tail(80),
-      recentEvents: this.events.tail(80),
+      recentEvents,
+      recentErrors,
     };
   }
 
   async start() {
     if (this._started) throw new Error('gateway already started');
+    await assertGatewayPortAvailable(this.config.gateway.host, this.config.gateway.port);
     this.httpServer = http.createServer((req, res) => {
       handleRequest(this, req, res).catch((err) => {
         this.events.push(`[gateway] request handler error: ${err?.message || err}`);
@@ -217,34 +265,61 @@ export class Gateway {
     this.httpServer.on('clientError', (err, socket) => {
       if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
     });
-    await new Promise((resolve, reject) => {
-      const onError = (err) => {
-        this.httpServer.off('listening', onListening);
-        reject(err);
-      };
-      const onListening = () => {
-        this.httpServer.off('error', onError);
-        resolve();
-      };
-      this.httpServer.once('error', onError);
-      this.httpServer.once('listening', onListening);
-      this.httpServer.listen(this.config.gateway.port, this.config.gateway.host);
-    });
+    try {
+      await new Promise((resolve, reject) => {
+        const onError = (err) => {
+          this.httpServer.off('listening', onListening);
+          if (err.code === 'EADDRINUSE') {
+            const e = new Error(`port conflict: cannot listen on ${this.config.gateway.host}:${this.config.gateway.port} (EADDRINUSE; address already in use). Gateway will not choose another port or terminate the occupying process.`);
+            e.code = 'PORT_IN_USE';
+            reject(e);
+          } else reject(err);
+        };
+        const onListening = () => {
+          this.httpServer.off('error', onError);
+          resolve();
+        };
+        this.httpServer.once('error', onError);
+        this.httpServer.once('listening', onListening);
+        this.httpServer.listen(this.config.gateway.port, this.config.gateway.host);
+      });
+    } catch (err) {
+      try { this.httpServer?.close(); } catch {}
+      this.httpServer = null;
+      throw err;
+    }
     const addr = this.httpServer.address();
     this.host = typeof addr === 'object' && addr ? addr.address : this.config.gateway.host;
     this.port = typeof addr === 'object' && addr ? addr.port : this.config.gateway.port;
     this.startedAt = new Date().toISOString();
     this._started = true;
     this.events.push(`[gateway] listening on ${this.url}`);
-    if (this.config.gateway.autoStartWorkers !== false) {
-      await this.workers.startAll();
-      await this.refreshModels();
+    await this._startAutoSources();
+  }
+
+  async _startAutoSources() {
+    const startedAt = Date.now();
+    const workerStatuses = await this.workers.startAuto();
+    const runningWorkers = this.workers.list().filter((w) => w.status().process === 'running' && w.status().ipc === 'ready');
+    await Promise.allSettled(runningWorkers.map((w) => this.syncWorkerModels(w)));
+    let providerResults = [];
+    try { providerResults = await this.providers.startAuto(); } catch (err) {
+      this.events.push(`[gateway] auto-start providers error: ${err.message}`);
     }
+    this.markInactiveSourcesUnavailable();
+    const startedWorkers = workerStatuses.filter((w) => w.autoStart && w.process === 'running').map((w) => w.id);
+    const startedProviders = providerResults.filter((r) => r.ok).map((r) => r.id);
+    this.events.push(`[gateway] auto-start complete workers=[${startedWorkers.join(',')}] providers=[${startedProviders.join(',')}] ms=${Date.now() - startedAt}`);
   }
 
   requestShutdown(reason = 'requested') {
     this.events.push(`[gateway] shutdown requested (${reason})`);
     if (typeof this.onShutdown === 'function') this.onShutdown(reason);
+  }
+
+  forceStopSync() {
+    try { this.workers?.forceStopSync?.(); } catch {}
+    try { this.providers?.forceStopSync?.(); } catch {}
   }
 
   async stop() {

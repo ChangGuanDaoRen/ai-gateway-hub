@@ -1,8 +1,9 @@
 // Unified administrator authentication middleware for the whole Gateway origin.
 //
 // Scope:
-//   /api/gateway/* (except login/session), /admin/*, /providers/*,
-//   /api/providers/*, /api/models/manage/*, /api/runtime/*
+//   /api/gateway/* (except login/session), /admin/*, /kernels/*,
+//   /providers/*, /runtimes/*, /api/providers/*, /api/models/manage/*,
+//   /api/runtime/*
 //
 // Responsibilities:
 //   - verify the global HttpOnly admin session cookie
@@ -20,6 +21,8 @@ export function isAdminProtectedPath(pathname) {
   if (pathname === '/api/gateway/logout') return true;
   if (pathname.startsWith('/api/gateway/')) return true;
   if (pathname === '/admin' || pathname.startsWith('/admin/')) return true;
+  if (pathname === '/kernels' || pathname.startsWith('/kernels/')) return true;
+  if (pathname === '/runtimes' || pathname.startsWith('/runtimes/')) return true;
   if (pathname === '/providers' || pathname.startsWith('/providers/')) return true;
   if (pathname === '/api/providers' || pathname.startsWith('/api/providers/')) return true;
   if (pathname === '/api/models/manage' || pathname.startsWith('/api/models/manage/')) return true;
@@ -71,8 +74,8 @@ function wantsNavigation(req, pathname) {
   if (mode === 'cors' || mode === 'same-origin') return false;
   // Top-level access to a panel/provider entry in tests and simple clients
   // without an explicit Accept header is still treated as browser navigation.
-  if (/^\/admin\/[a-z0-9-]+\/?$/.test(pathname)) return true;
-  if (/^\/providers(?:\/[a-z0-9-]+\/?)?$/.test(pathname)) return true;
+  if (/^\/(?:admin|kernels|runtimes)\/[a-z0-9-]+\/?$/.test(pathname)) return true;
+  if (/^\/(?:providers|runtimes|kernels)(?:\/[a-z0-9-]+\/?)?$/.test(pathname)) return true;
   return false;
 }
 

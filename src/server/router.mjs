@@ -178,10 +178,21 @@ async function handleAdminApi(app, req, res, { pathname, search, adminSession })
     return;
   }
   if (pathname === '/api/gateway/workers' && req.method === 'GET') {
-    sendJson(res, 200, { workers: app.workers.statuses() });
+    sendJson(res, 200, { workers: app.workers.statuses(), summary: app.workers.summary() });
     return;
   }
-  const wm = /^\/api\/gateway\/workers\/([a-z0-9-]+)\/(start|stop|restart|logs)$/.exec(pathname);
+  const workerDetail = /^\/api\/gateway\/workers\/([a-z0-9-]+)$/.exec(pathname);
+  if (workerDetail && req.method === 'GET') {
+    try {
+      const worker = app.workers.get(workerDetail[1]);
+      const models = app.registry.list({ providerId: worker.id });
+      sendJson(res, 200, { worker: worker.status(), logs: worker.logsTail(100), models, providerSummary: app.registry.providerSummary(worker.id) });
+    } catch (err) {
+      sendJson(res, 404, { error: { message: redactString(err.message), code: err.code || 'not_found' } });
+    }
+    return;
+  }
+  const wm = /^\/api\/gateway\/workers\/([a-z0-9-]+)\/(start|stop|restart|logs|auto-start|refresh-models)$/.exec(pathname);
   if (wm) {
     const [, id, action] = wm;
     if (action === 'logs') {
@@ -203,6 +214,27 @@ async function handleAdminApi(app, req, res, { pathname, search, adminSession })
       return;
     }
     try {
+      if (action === 'auto-start') {
+        const body = await readJsonBody(req, res, 64 * 1024);
+        if (!body) return;
+        if (typeof body.autoStart !== 'boolean') {
+          sendJson(res, 400, { error: { message: 'autoStart boolean is required', code: 'bad_request' } });
+          return;
+        }
+        const worker = app.workers.setAutoStart(id, body.autoStart);
+        sendJson(res, 200, { ok: true, action, worker });
+        return;
+      }
+      if (action === 'refresh-models') {
+        const worker = app.workers.get(id);
+        if (worker.status().process !== 'running' || worker.status().ipc !== 'ready') {
+          sendJson(res, 503, { error: { message: `worker ${id} is not running`, code: 'worker_unavailable' } });
+          return;
+        }
+        const result = await app.syncWorkerModels(worker);
+        sendJson(res, 200, { ok: true, action, result, worker: worker.status(), models: app.registry.list({ providerId: id }) });
+        return;
+      }
       let workerStatus;
       if (action === 'start') workerStatus = await app.workers.start(id);
       else if (action === 'stop') workerStatus = await app.workers.stop(id);
@@ -212,6 +244,8 @@ async function handleAdminApi(app, req, res, { pathname, search, adminSession })
         if (w.status().process === 'running') {
           try { await app.syncWorkerModels(w); } catch {}
         }
+      } else {
+        app.registry.markProviderUnavailable(id, 'worker stopped');
       }
       sendJson(res, 200, { ok: true, action, worker: app.workers.get(id).status() });
     } catch (err) {
@@ -229,7 +263,9 @@ async function handleAdminApi(app, req, res, { pathname, search, adminSession })
     const protocol = q.get('protocol') || null;
     const capability = q.get('capability') || null;
     const capabilityValue = q.get('value');
-    let models = app.registry.list({ providerId, enabledOnly, providerType, vendor, protocol });
+    const modelStatus = q.get('status') || null;
+    const availableOnly = q.get('available') === '1';
+    let models = app.registry.list({ providerId, enabledOnly, providerType, vendor, protocol, status: modelStatus, availableOnly });
     if (capability) {
       models = models.filter((m) => {
         const v = m.capabilities?.[capability];
@@ -249,6 +285,7 @@ async function handleAdminApi(app, req, res, { pathname, search, adminSession })
       models,
       summary: app.registry.summary(),
       providers: app.providers.list(),
+      workers: app.workers.statuses(),
     });
     return;
   }
@@ -270,6 +307,21 @@ async function handleAdminApi(app, req, res, { pathname, search, adminSession })
       return;
     }
     sendJson(res, 200, { ok: true, model: rec });
+    return;
+  }
+  if (pathname === '/api/gateway/models/alias' && req.method === 'POST') {
+    const body = await readJsonBody(req, res, 64 * 1024);
+    if (!body) return;
+    try {
+      const rec = app.registry.setAlias(body.publicModelId, body.alias);
+      if (!rec) {
+        sendJson(res, 404, { error: { message: 'model not found', code: 'model_not_found' } });
+        return;
+      }
+      sendJson(res, 200, { ok: true, model: rec });
+    } catch (err) {
+      sendJson(res, 400, { error: { message: redactString(err.message), code: err.code || 'invalid_model_alias' } });
+    }
     return;
   }
   sendJson(res, 404, { error: { message: 'unknown admin API endpoint', code: 'not_found' } });
@@ -358,7 +410,9 @@ export async function handleRequest(app, req, res) {
       await handleAdminApi(app, req, res, { pathname, search, adminSession });
       return;
     }
-    if (pathname === '/providers' || pathname.startsWith('/providers/')) {
+    if (pathname === '/providers' || pathname.startsWith('/providers/')
+        || pathname === '/runtimes' || pathname.startsWith('/runtimes/')
+        || pathname === '/kernels' || pathname.startsWith('/kernels/')) {
       if (req.method !== 'GET' && req.method !== 'HEAD') {
         sendJson(res, 405, { error: { message: 'method not allowed', code: 'method_not_allowed' } });
         return;

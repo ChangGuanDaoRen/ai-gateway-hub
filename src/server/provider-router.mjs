@@ -28,11 +28,13 @@ function errorResponse(app, res, err, fallbackStatus = 500) {
   const message = redactString(err?.message || String(err));
   let status = fallbackStatus;
   if (code === 'PROVIDER_NOT_FOUND' || code === 'PROVIDER_MODEL_NOT_FOUND' || code === 'NOT_A_LOCAL_RUNTIME') status = 404;
-  else if (code === 'PROVIDER_ALREADY_EXISTS' || code === 'PROVIDER_ID_CONFLICT' || code === 'PROVIDER_MODEL_EXISTS') status = 409;
+  else if (['PROVIDER_ALREADY_EXISTS', 'PROVIDER_ID_CONFLICT', 'PROVIDER_MODEL_EXISTS',
+    'RUNTIME_PROCESS_NOT_OWNED', 'RUNTIME_PORT_IN_USE', 'RUNTIME_STOP_FAILED', 'RUNTIME_PROCESS_BUSY'].includes(code)) status = 409;
   else if (['PROVIDER_CONFIG_INVALID', 'PLAINTEXT_SECRET_FORBIDDEN', 'PROVIDER_PROTOCOL_UNSUPPORTED',
     'PROVIDER_PRESET_UNKNOWN', 'PROVIDER_KEY_MISSING', 'PROVIDER_CONFIG_CONFLICT', 'LOCAL_RUNTIME_LOOPBACK_ONLY',
-    'RUNTIME_ACTION_UNSUPPORTED'].includes(code)) status = 400;
-  else if (code === 'PROVIDER_DISABLED') status = 409;
+    'RUNTIME_ACTION_UNSUPPORTED', 'RUNTIME_HOSTING_DISABLED', 'INVALID_MODEL_ALIAS'].includes(code)) status = 400;
+  else if (['PROVIDER_DISABLED', 'PROVIDER_STOPPED'].includes(code)) status = 409;
+  else if (code === 'RUNTIME_START_TIMEOUT') status = 504;
   else if (Number.isInteger(err?.status) && err.status >= 400 && err.status <= 599) status = err.status;
   logLine(app, `[providers] ${code}: ${message}`);
   sendJson(res, status, { error: { message, code } });
@@ -99,8 +101,47 @@ export async function handleProviderRoute(app, req, res, { pathname, search }) {
         return true;
       }
       if (rest === '' && req.method === 'DELETE') {
-        const result = app.providers.remove(id);
+        const result = await app.providers.remove(id);
         sendJson(res, 200, result);
+        return true;
+      }
+      if (rest === 'start' && req.method === 'POST') {
+        const result = await app.providers.start(id);
+        sendJson(res, 200, result);
+        return true;
+      }
+      if (rest === 'stop' && req.method === 'POST') {
+        const result = await app.providers.stop(id);
+        sendJson(res, 200, result);
+        return true;
+      }
+      if (rest === 'enable' && req.method === 'POST') {
+        const provider = await app.providers.setEnabled(id, true);
+        sendJson(res, 200, { ok: true, provider });
+        return true;
+      }
+      if (rest === 'disable' && req.method === 'POST') {
+        const provider = await app.providers.setEnabled(id, false);
+        sendJson(res, 200, { ok: true, provider });
+        return true;
+      }
+      if (rest === 'auto-start' && req.method === 'POST') {
+        const body = await readJson(req, res);
+        if (!body) return true;
+        if (typeof body.autoStart !== 'boolean') {
+          sendJson(res, 400, { error: { message: 'autoStart boolean is required', code: 'bad_request' } });
+          return true;
+        }
+        const provider = await app.providers.setAutoStart(id, body.autoStart);
+        sendJson(res, 200, { ok: true, provider });
+        return true;
+      }
+      if (rest === 'logs' && req.method === 'GET') {
+        const q = new URLSearchParams(search || '');
+        const n = Math.max(1, Math.min(500, Number(q.get('lines') || 200)));
+        const events = (app.events?.tail ? app.events.tail(500) : [])
+          .filter((l) => l.includes(`id=${id}`) || l.includes(`[provider:${id}]`));
+        sendJson(res, 200, { providerId: id, lines: events.slice(-n), provider: app.providers.summary(app.providers.getEntry(id)) });
         return true;
       }
       if (rest === 'test' && req.method === 'POST') {
@@ -174,8 +215,26 @@ export async function handleProviderRoute(app, req, res, { pathname, search }) {
         return true;
       }
       if (rest === 'disconnect' && req.method === 'POST') {
-        const result = app.providers.disconnectRuntime(id);
+        const body = await readJson(req, res);
+        if (!body) return true;
+        const result = await app.providers.disconnectRuntime(id, { stopHosted: body.stopHosted === true });
         sendJson(res, 200, result);
+        return true;
+      }
+      if (rest === 'host/start' && req.method === 'POST') {
+        const result = await app.providers.startHosted(id);
+        sendJson(res, 200, result);
+        return true;
+      }
+      if (rest === 'host/stop' && req.method === 'POST') {
+        const result = await app.providers.stopHosted(id);
+        sendJson(res, 200, result);
+        return true;
+      }
+      if (rest === 'logs' && req.method === 'GET') {
+        const q = new URLSearchParams(search || '');
+        const n = Math.max(1, Math.min(500, Number(q.get('lines') || 200)));
+        sendJson(res, 200, app.providers.runtimeLogs(id, n));
         return true;
       }
       if (rest === 'refresh-models' && req.method === 'POST') {
@@ -216,6 +275,8 @@ export async function handleProviderRoute(app, req, res, { pathname, search }) {
         vendor: q.get('vendor') || null,
         protocol: q.get('protocol') || null,
         enabledOnly: q.get('enabled') === '1',
+        availableOnly: q.get('available') === '1',
+        status: q.get('status') || null,
       });
       sendJson(res, 200, { models, summary: app.registry.summary() });
       return true;
@@ -234,6 +295,21 @@ export async function handleProviderRoute(app, req, res, { pathname, search }) {
         return true;
       }
       sendJson(res, 200, { ok: true, model: rec });
+      return true;
+    }
+    if (action === 'alias' && req.method === 'POST') {
+      const body = await readJson(req, res);
+      if (!body) return true;
+      try {
+        const rec = app.registry.setAlias(body.publicModelId, body.alias);
+        if (!rec) {
+          sendJson(res, 404, { error: { message: 'model not found', code: 'model_not_found' } });
+          return true;
+        }
+        sendJson(res, 200, { ok: true, model: rec });
+      } catch (err) {
+        sendJson(res, 400, { error: { message: redactString(err.message), code: err.code || 'invalid_model_alias' } });
+      }
       return true;
     }
     sendJson(res, 404, { error: { message: 'unknown model manage endpoint', code: 'not_found' } });

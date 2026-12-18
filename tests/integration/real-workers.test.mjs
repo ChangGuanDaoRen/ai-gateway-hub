@@ -115,7 +115,7 @@ before(async () => {
   const caConfig = path.join(caData, 'config.json');
   fs.writeFileSync(caConfig, JSON.stringify({
     api_key: '',
-    listen: '127.0.0.1:8788',
+    listen: '127.0.0.1:18787',
     auth_dir: path.join(caData, 'auths'),
     state_file: path.join(caData, 'data', 'state.json'),
     default_model: 'snap-chat',
@@ -223,7 +223,7 @@ test('real workers: all four start via stdio IPC with no extra TCP listeners', a
   assert.equal(listeners.length, 1, `unexpected listeners: ${JSON.stringify(listeners)}`);
   assert.equal(listeners[0].port, gateway.port);
   assert.equal(listeners[0].pid, process.pid);
-  const forbidden = new Set([7866, 8788, 8789, 8790, 8791, 8792, 8802, 8803, 8804, 8805]);
+  const forbidden = new Set([7866, 8789, 8790, 8791, 8792, 8802, 8803, 8804, 8805]);
   assert.equal(listeners.some((l) => forbidden.has(l.port) && l.pid !== process.pid), false);
 });
 

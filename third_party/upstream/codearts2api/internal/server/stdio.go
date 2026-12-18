@@ -407,7 +407,7 @@ func ServeStdio(ctx context.Context, h *Handler, in io.Reader, out io.Writer) er
 			req := &http.Request{
 				Method: hdr.Method, URL: u, Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
 				Header: stdioRequestHeaders(hdr.Headers), Body: body,
-				Host: "127.0.0.1:8788", RemoteAddr: "127.0.0.1:0",
+				Host: "127.0.0.1:18787", RemoteAddr: "127.0.0.1:0",
 				RequestURI: u.RequestURI(),
 			}
 			req = req.WithContext(reqCtx)

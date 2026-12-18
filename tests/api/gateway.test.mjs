@@ -327,7 +327,9 @@ test('gateway: stop marks models stale, blocks inference, restart recovers; logs
   assert.equal(blocked.status, 503);
   assert.equal((await blocked.json()).error.code, 'worker_unavailable');
   const list = await (await apiFetch('/v1/models')).json();
-  assert.ok(list.data.every((m) => m.stale === true && m.status === 'stale'));
+  assert.equal(list.data.length, 0, 'stopped worker models must not be advertised as available');
+  const adminList = await (await adminFetch('/api/gateway/models')).json();
+  assert.ok(adminList.models.length > 0 && adminList.models.every((m) => m.stale === true && m.available === false));
 
   const start = await adminFetch('/api/gateway/workers/test/start', { method: 'POST', body: {} });
   assert.equal(start.status, 200);

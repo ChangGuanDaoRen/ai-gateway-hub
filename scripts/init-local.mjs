@@ -45,6 +45,7 @@ if (!fs.existsSync(configFile)) {
     modelCacheFile: 'data/models.json',
     providersFile: 'data/providers.json',
     providerSecretsFile: 'data/provider-secrets.json',
+    workerStateFile: 'data/worker-state.json',
   };
   for (const w of cfg.workers || []) {
     if (w.id === 'trae') {
@@ -61,7 +62,7 @@ if (!fs.existsSync(caConfigFile)) {
   fs.mkdirSync(path.dirname(caConfigFile), { recursive: true });
   fs.writeFileSync(caConfigFile, JSON.stringify({
     api_key: '',
-    listen: '127.0.0.1:8788',
+    listen: '127.0.0.1:18787',
     auth_dir: 'data/codearts/auths',
     state_file: 'data/codearts/data/state.json',
     default_model: 'snap-chat',

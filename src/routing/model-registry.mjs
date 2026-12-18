@@ -42,8 +42,10 @@ export class ModelRegistry {
           protocols: normalizeProtocols(rec.protocols || []),
           capabilities: normalizeCapabilities(rec.capabilities),
           metadataSource: rec.metadataSource || 'upstream',
+          alias: rec.alias || null,
           status: 'stale',
           stale: true,
+          available: false,
         });
       }
       for (const p of Array.isArray(parsed.providers) ? parsed.providers : []) {
@@ -104,8 +106,10 @@ export class ModelRegistry {
           protocols: normalizeProtocols(raw.protocols || adapterProtocols),
           capabilities: normalizeCapabilities(raw.capabilities),
           enabled: prev ? prev.enabled !== false : true,
+          alias: prev?.alias || raw.alias || null,
           status: 'available',
           stale: false,
+          available: true,
           lastSeen: now,
           metadataSource: raw.metadataSource || metadataSource,
           ownedBy: raw.ownedBy || ownedBy || providerId,
@@ -128,8 +132,10 @@ export class ModelRegistry {
           protocols: normalizeProtocols(raw.protocols || adapterProtocols),
           capabilities: normalizeCapabilities(raw.capabilities),
           enabled: prev ? prev.enabled !== false : true,
+          alias: prev?.alias || raw.alias || null,
           status: 'available',
           stale: false,
+          available: true,
           lastSeen: now,
           metadataSource: raw.metadataSource || metadataSource,
           ownedBy: typeof raw.owned_by === 'string' ? raw.owned_by : (ownedBy || providerId),
@@ -137,11 +143,15 @@ export class ModelRegistry {
       }
       next.set(rec.publicModelId, rec);
     }
-    for (const [key, rec] of [...this.models.entries()]) {
-      if (rec.providerId === providerId) this.models.delete(key);
+    // Build the next full map and commit atomically so a sync never leaves a
+    // partially-replaced provider list visible.
+    const nextModels = new Map(this.models);
+    for (const [key, rec] of [...nextModels.entries()]) {
+      if (rec.providerId === providerId) nextModels.delete(key);
     }
-    for (const [key, rec] of next) this.models.set(key, rec);
-    this.providers.set(providerId, {
+    for (const [key, rec] of next) nextModels.set(key, rec);
+    const nextProviders = new Map(this.providers);
+    nextProviders.set(providerId, {
       providerId,
       providerType,
       vendor,
@@ -151,6 +161,8 @@ export class ModelRegistry {
       lastSync: now,
       lastError: null,
     });
+    this.models = nextModels;
+    this.providers = nextProviders;
     this.updatedAt = now;
     if (provider && typeof provider.setModelCount === 'function') {
       provider.setModelCount(next.size, null);
@@ -202,6 +214,8 @@ export class ModelRegistry {
       if (rec.providerId !== providerId) continue;
       rec.status = 'stale';
       rec.stale = true;
+      rec.available = false;
+      rec.unavailableReason = String(error || 'unavailable');
       count += 1;
     }
     const prev = this.providers.get(providerId) || { providerId };
@@ -234,7 +248,7 @@ export class ModelRegistry {
     return Promise.all(workers.map((w) => this.syncWorker(w)));
   }
 
-  list({ providerId = null, enabledOnly = false, includeStale = true, providerType = null, vendor = null, protocol = null } = {}) {
+  list({ providerId = null, enabledOnly = false, includeStale = true, providerType = null, vendor = null, protocol = null, availableOnly = false, status = null } = {}) {
     const out = [];
     for (const rec of this.models.values()) {
       if (providerId && rec.providerId !== providerId) continue;
@@ -243,7 +257,20 @@ export class ModelRegistry {
       if (protocol && !(rec.protocols || []).includes(protocol)) continue;
       if (enabledOnly && rec.enabled === false) continue;
       if (!includeStale && rec.stale) continue;
-      out.push({ ...rec, capabilities: { ...(rec.capabilities || {}) }, protocols: [...(rec.protocols || [])] });
+      const available = Boolean(rec.status === 'available' && !rec.stale && rec.available !== false);
+      if (availableOnly && !available) continue;
+      if (status === 'available' && !available) continue;
+      if (status === 'unavailable' && available) continue;
+      if (status === 'stale' && !rec.stale) continue;
+      if (status === 'disabled' && rec.enabled !== false) continue;
+      out.push({
+        ...rec,
+        available,
+        routable: Boolean(available && rec.enabled !== false),
+        alias: rec.alias || null,
+        capabilities: { ...(rec.capabilities || {}) },
+        protocols: [...(rec.protocols || [])],
+      });
     }
     out.sort((a, b) => a.publicModelId.localeCompare(b.publicModelId));
     return out;
@@ -251,11 +278,16 @@ export class ModelRegistry {
 
   get(publicModelId) {
     const rec = this.models.get(publicModelId);
-    return rec ? {
+    if (!rec) return null;
+    const available = Boolean(rec.status === 'available' && !rec.stale && rec.available !== false);
+    return {
       ...rec,
+      available,
+      routable: Boolean(available && rec.enabled !== false),
+      alias: rec.alias || null,
       protocols: [...(rec.protocols || [])],
       capabilities: { ...(rec.capabilities || {}) },
-    } : null;
+    };
   }
 
   setEnabled(publicModelId, enabled) {
@@ -264,7 +296,22 @@ export class ModelRegistry {
     rec.enabled = Boolean(enabled);
     this.updatedAt = new Date().toISOString();
     this._persist();
-    return { ...rec };
+    return this.get(publicModelId);
+  }
+
+  setAlias(publicModelId, alias) {
+    const rec = this.models.get(publicModelId);
+    if (!rec) return null;
+    const clean = alias === null || alias === undefined ? '' : String(alias).trim();
+    if (clean.length > 120 || /[\r\n]/.test(clean)) {
+      const err = new Error('model alias must be a single line (max 120 chars)');
+      err.code = 'INVALID_MODEL_ALIAS';
+      throw err;
+    }
+    rec.alias = clean || null;
+    this.updatedAt = new Date().toISOString();
+    this._persist();
+    return this.get(publicModelId);
   }
 
   providerSummary(providerId) {
@@ -278,9 +325,12 @@ export class ModelRegistry {
       const t = m.providerType || 'unknown';
       byType[t] = (byType[t] || 0) + 1;
     }
+    const available = models.filter((m) => m.enabled !== false && m.status === 'available' && !m.stale && m.available !== false).length;
     return {
       total: models.length,
       enabled: models.filter((m) => m.enabled !== false).length,
+      available,
+      unavailable: models.length - available,
       stale: models.filter((m) => m.stale).length,
       byType,
       providers: Object.fromEntries([...this.providers.entries()]),

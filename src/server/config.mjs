@@ -28,7 +28,7 @@ export function normalizeConfig(input, root = process.cwd()) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw new Error('gateway config must be a JSON object');
   }
-  const gateway = { host: '127.0.0.1', port: 8788, autoStartWorkers: true, ...(input.gateway || {}) };
+  const gateway = { host: '127.0.0.1', port: 18787, autoStartWorkers: false, ...(input.gateway || {}) };
   gateway.port = Number(gateway.port);
   if (!Number.isInteger(gateway.port) || gateway.port < 0 || gateway.port > 65535) {
     throw new Error(`invalid gateway.port: ${input.gateway?.port}`);
@@ -73,6 +73,9 @@ export function normalizeConfig(input, root = process.cwd()) {
       ...w,
       displayName: w.displayName || w.id,
       enabled: w.enabled !== false,
+      // Per-worker autoStart wins; legacy gateway.autoStartWorkers=true is
+      // kept as a fallback for existing configurations/tests.
+      autoStart: w.autoStart !== undefined ? Boolean(w.autoStart) : gateway.autoStartWorkers === true,
       transport: w.transport || 'stdio',
       cwd: w.cwd || '.',
       args: Array.isArray(w.args) ? w.args : [],
@@ -95,6 +98,7 @@ export function normalizeConfig(input, root = process.cwd()) {
       modelCacheFile: 'data/models.json',
       providersFile: 'data/providers.json',
       providerSecretsFile: 'data/provider-secrets.json',
+      workerStateFile: 'data/worker-state.json',
       ...(input.storage && typeof input.storage === 'object' ? input.storage : {}),
     },
     workers: normalizedWorkers,

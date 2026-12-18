@@ -1,39 +1,42 @@
 # 未完成事项清单
 
-日期：2026-12-18
-说明：以下为截至本轮结束仍未实现、未实测或仅有 Mock 验证的事项；不把 Mock/局部验证写成真实完成。
+日期：2026-12-18（第三轮结束后）
+说明：以下为截至本轮结束仍未实现、未实测或仅有 Mock/fixture 验证的事项；不把 Mock/局部验证写成真实完成。
 
 ## 1. 真实账号与真实上游验证
 
-- **四个内核真实账号推理/SSE/取消未验证**：隔离测试中 WorkBuddy 使用空数据目录，Qoder/Trae/CodeArts 账号池为空；未触碰 `data/workbuddy` 真实账号快照，也未启动旧 8788 服务。真实内核 chat 成功、真实上游 SSE、真实上游取消仍需有可用账号后实测。
-- **原面板真实账号业务操作未逐项验证**：账号增删、签到/额度领取、配置保存、OAuth 完整回调完成等未用真实账号逐项验证；已验证页面加载、SSO 状态、健康、ping、CodeArts overview/models、Trae OAuth start/cancel。
-- **WorkBuddy/Qoder/Trae 面板视觉交互未用真实浏览器逐页点击验证**：已注入 shim/隐藏重复登录 UI 并验证后端授权；未做真实浏览器全按钮验收。
-- **WorkBuddy Go 原生内核未作为 Worker 接入**：当前仍使用 Python 经典内核（上游推荐稳定内核）；Go 源码/说明保留。
+- **四个内核真实账号推理/SSE/取消未验证**：隔离测试中 WorkBuddy 使用空数据目录，Qoder/Trae/CodeArts 账号池为空；未触碰真实 `data/workbuddy` 等账号数据，也未启动旧外部 WorkBuddy 服务。真实内核 chat 成功、真实上游 SSE/取消仍需可用账号实测。
+- **原面板真实账号业务操作未逐项验证**：账号增删、签到/额度领取、配置保存、OAuth 完整回调完成等未用真实账号验证；已验证页面加载、SSO、健康、ping、CodeArts overview/models、Trae OAuth start/cancel。
+- **真实浏览器逐按钮 E2E 未做**：管理界面新增分类导航、三类详情页、autoStart/启停/托管/别名等已实现并通过 HTTP/API/静态结构测试；未引入浏览器自动化框架做完整点击验收。
+- **WorkBuddy Go 原生内核未作为 Worker 接入**：当前仍使用 Python 经典内核；Go 源码/说明保留。
 
-## 2. 官方云厂商 Provider
+## 2. 官方云 API Provider
 
-- **未用真实官方 API Key 验证**：OpenAI、Anthropic、Gemini、DeepSeek、DashScope、Zhipu、Moonshot、MiniMax、Azure OpenAI 均只通过 Mock HTTP Server 测试；未发起真实计费推理。
-- **Gemini 原生协议未实现**：仅实现 Gemini OpenAI-compatible 入口（`chat.completions`）；未实现原生 `generateContent` 协议转换。
-- **Anthropic 转换边界**：Chat Completions → Messages 支持文本、system、基础 tools/tool_choice、SSE 文本/tool 增量；不支持图片（`image_url` 明确报错），不支持 `responses`。
-- **Zhipu / Moonshot / MiniMax 无单独 Mock 用例**：与通用 OpenAI-compatible 适配器共用实现，预设/配置加载已覆盖；未单独 mock 每个厂商端点，未用真实 Key 验证模型列表接口差异。
-- **DashScope 计费方案无法服务端校验**：实现地域/Base URL 冲突拒绝、Workspace Header、billingPlan 字段与 UI 提示；无法从 API 侧确认 Key 与计费方案属于同一方案，需用户自行确认。
-- **Azure 真实 `/openai/models` 未验证**：默认 manual 发现；测试连接探测 `/openai/models?api-version=...`，真实 Azure 资源可能返回不同响应，需真实环境验证。
+- **未用真实官方 API Key 验证**：OpenAI、Anthropic、Gemini、DeepSeek、DashScope、Zhipu、Moonshot、MiniMax、Azure OpenAI 均只通过 Mock HTTP Server 测试；未发起真实推理或计费调用。
+- **Gemini 原生协议未实现**：仅 OpenAI-compatible `chat.completions` 入口；未实现原生 `generateContent` 转换。
+- **Anthropic 转换边界**：Chat Completions → Messages 支持文本、system、基础 tools/tool_choice、SSE 文本/tool 增量；`image_url` 返回 `protocol_translation_error`；不支持 `responses`。
+- **Zhipu / Moonshot / MiniMax 无单独 Mock 用例**：共用 OpenAI-compatible 适配器；预设/配置加载已覆盖，但未单独 mock 厂商端点、未用真实 Key 验证模型列表差异。
+- **DashScope 计费方案无法服务端校验**：已实现地域/Base URL 冲突、Workspace Header、billingPlan 字段；无法确认 Key 与计费方案归属。
+- **Azure 真实 `/openai/models` 未验证**：模型发现默认 manual；测试连接探测 `/openai/models?api-version=...`，真实资源响应未验证。
+- **SSE 已开始后不重试**：按设计不盲目切换 Provider 重试；未实现跨 Provider 自动故障转移。
 
-## 3. 本地模型 Runtime
+## 3. 本地模型 Runtime 与进程托管
 
-- **未安装/未真实连接任何本地 Runtime**：本机无 `ollama` / `llama-server`；Ollama、LM Studio、vLLM、llama.cpp 全部仅 Mock Runtime 测试；未做真实本地模型推理/SSE/取消。
-- **LM Studio `/api/v0/models/load|unload` 未在真实版本验证**：按 v0 REST API 约定实现，实际路径/行为需按当前 LM Studio 官方文档与本机版本核对。
-- **Ollama 下载/加载/卸载未实现**：只实现连接、`/api/tags`、`/api/show`、Chat/SSE/取消；UI 不显示不支持的操作。
-- **`/v1/embeddings` 未实现**：统一路由仍只有 `chat.completions`、`responses`、`messages`；llama.cpp/vLLM/Ollama 的 Embeddings 未接入；调用 `/v1/embeddings` 返回 404。
-- **可选协议需显式启用**：vLLM Responses、llama.cpp Responses/Messages、LM Studio Messages 均需管理员在配置中勾选；未启用时明确返回 `protocol_not_supported`；实际版本支持情况未验证。
-- **embedded-runtime 零 TCP Listener 未实现**：启用本地 Runtime 时外部进程自身在 loopback 监听其端口；本版不隐瞒该边界，也未用假实现冒充。
+- **未安装/未真实连接任何本地 Runtime**：本机无 `ollama` / `llama-server`；Ollama、LM Studio、vLLM、llama.cpp 仅 Mock Runtime 测试；未做真实本地模型推理/SSE/取消。
+- **真实 Runtime 进程托管未验证**：托管生命周期（启动/日志/PID/身份校验/停止/端口冲突/外部进程拒绝停止/envRefs）仅用 Node fixture 进程验证；未用真实 Ollama/vLLM/llama.cpp/LM Studio 可执行文件验证启动参数、就绪检测、退出原因。
+- **LM Studio `/api/v0/models/load|unload` 未在真实版本验证**：按 v0 REST API 约定实现。
+- **Ollama 下载/加载/卸载未实现**：只实现连接、`/api/tags`、`/api/show`、Chat/SSE/取消；UI 不显示不支持操作。
+- **`/v1/embeddings` 未实现**：统一路由仍只有 `chat.completions`、`responses`、`messages`；调用 `/v1/embeddings` 返回 404。
+- **可选协议需显式启用**：vLLM Responses、llama.cpp Responses/Messages、LM Studio Messages 需管理员勾选；未启用返回 `protocol_not_supported`；真实版本支持未验证。
+- **embedded-runtime 零 TCP Listener 未实现**：Runtime 自身 loopback Listener 是外部依赖或 Gateway 托管进程；不宣称全系统单一 Listener。
+- **Worker 自动重启策略为可选配置**：`restartPolicy` 支持有限次数/退避，但默认关闭；未用真实崩溃循环做长时验证。
 
 ## 4. 其他
 
-- **根 `/oauth/callback` 冲突**：WorkBuddy 的 CodeArts/Raccoon 出口与独立 CodeArts 都需要根回调；默认给运行中的 WorkBuddy，独立 CodeArts 用 `/oauth/codearts/callback` 或面板粘贴回调 URL；并发 OAuth 仍需人工区分。
-- **管理 UI 未做完整浏览器端 E2E 测试**：前端原生 JS 功能已实现并做静态/API 测试；未引入浏览器自动化 E2E 测试框架。
-- **Provider/Runtime 模型管理并发/锁**：ProviderManager 单进程内存状态 + 原子写文件；未做多进程并发管理写锁（本机单 Gateway 进程运行）。
-- **密钥迁移未对真实 `data/secrets.json` 执行 `--apply`**：只实现并在临时目录测试迁移/备份/加密；真实旧密钥文件保持不变；如需切换由用户执行 `node scripts/migrate-secrets.mjs` 先 dry-run 再 `--apply`。
-- **本机 8788 仍被旧 WorkBuddy 占用**：本轮未停止旧进程；正式启动默认 8788 前需先停旧服务；自动化测试使用临时端口。
-- **未创建 Release**：本轮改动已按用户要求提交并推送到 GitHub；未创建 Release、未推送本地备份分支。
+- **根 `/oauth/callback` 冲突**：WorkBuddy 的 CodeArts/Raccoon 出口与独立 CodeArts 共用根回调；默认给运行中的 WorkBuddy，独立 CodeArts 可用 `/oauth/codearts/callback`；并发 OAuth 仍需人工区分。
+- **Provider/Runtime 模型管理并发锁**：单 Gateway 进程内状态 + 原子写文件；未做多进程同时管理写锁。
+- **真实 `data/secrets.json` 未执行迁移**：仅在临时目录测试 dry-run/apply/备份/加密；真实旧密钥文件未动；如需切换由用户执行 `node scripts/migrate-secrets.mjs`。
+- **本机旧 WorkBuddy 服务未停止**：未启动/停止旧外部服务；Gateway 新默认端口 18787，避免与旧服务端口冲突；不要同时运行旧 WorkBuddy 与 Gateway 内 WorkBuddy Worker（共享账号池风险）。
+- **真实 `data/codearts/config.json` 未改动**：其中既有 `listen` 字段属于本地真实配置，未自动改写；若使用 CodeArts OAuth 回调，请将其中虚拟 listen 端口与 Gateway 当前端口对齐（示例/初始化脚本新默认 18787）。
+- **已脱敏提交并推送 GitHub；未创建 Release**：第三轮与窗口启停改造已按用户要求提交推送；真实账号/用量数据目录与备份保持在本地 `data/`（Git 忽略），未进入仓库；未在真实账号上发起推理请求。
 - **既有 CI 不稳定历史项**：my-agent/agent-toolkit 的既有 CI 抖动与本项目无关，仍保留。

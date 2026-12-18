@@ -1,44 +1,49 @@
 # Local Runtime 支持矩阵
 
-日期：2026-12-18
-范围：`src/providers/local/*`、`src/providers/provider-registry.mjs`。
-测试口径：**Mock Runtime 自动化测试通过** ≠ 真实 Ollama / LM Studio / vLLM / llama.cpp 已连接或推理。本机实测未安装 `ollama` / `llama-server`，默认端口 11434 / 1234 / 8000 / 8080 均空闲；本轮未安装任何 Runtime，也未用真实本地模型推理。
+日期：2026-12-18（第三轮：统一生命周期、可选进程托管、可用模型目录）
+范围：`src/providers/local/*`、`src/providers/local/runtime-process.mjs`、`src/providers/provider-registry.mjs`。
+测试口径：**Mock Runtime / Mock 托管进程自动化测试通过** ≠ 真实 Ollama / LM Studio / vLLM / llama.cpp 已连接或推理。本机未安装 `ollama` / `llama-server`，默认端口 11434 / 1234 / 8000 / 8080 空闲；本轮未安装任何 Runtime，未做真实本地模型推理。
 
 ## 1. 总表
 
-| Runtime | 预设 ID | 默认地址（可修改，仅回环） | 认证 | 已实现协议 | 模型发现 | 健康/连接测试 | 模型管理能力 | Mock 测试 | 真实 Runtime |
-|---|---|---|---|---|---|---|---|---|---|
-| Ollama | `ollama` | `http://127.0.0.1:11434` | 默认无；可配置 | `chat.completions` | `GET /api/tags` | `GET /api/tags` | 列表/详情（`POST /api/show`）；不提供下载/加载/卸载 | ✅ 连接、模型列表、模型信息、Chat、SSE、取消、离线/恢复；load 返回 `RUNTIME_ACTION_UNSUPPORTED` | ❌ 未安装/未真实连接 |
-| LM Studio | `lmstudio` | `http://127.0.0.1:1234` | 默认无；可配置 | `chat.completions`；可选 `messages`（需版本支持，显式启用） | `GET /v1/models` | `GET /v1/models` | 列表（`/api/v0/models`）、详情（`GET /api/v0/models/{id}`）、加载（`POST /api/v0/models/load`）、卸载（`POST /api/v0/models/unload`）；不提供下载 | ✅ 连接、模型列表（含 `/` 原始 ID）、模型状态、详情/加载/卸载、可选 `/v1/messages` | ❌ 未安装/未真实连接；`/api/v0` 管理端点按 LM Studio v0 REST 约定实现，未在本机真实版本验证 |
-| vLLM | `vllm` | `http://127.0.0.1:8000` | 默认无；支持可选 Bearer Key（存入加密库） | `chat.completions`；可选 `responses`（需版本支持，显式启用） | `GET /v1/models` | `GET /health` | 仅列表；无加载/卸载/下载 | ✅ 连接（Bearer 校验）、模型列表、Chat、可选 Responses、协议不支持拒绝 | ❌ 本机未安装；Windows 需 WSL2/Docker，本版不假定原生可用 |
-| llama.cpp | `llamacpp` | `http://127.0.0.1:8080` | 默认无；可配置 | `chat.completions`；可选 `responses`、`messages`（需实际支持，显式启用） | `GET /v1/models` | `GET /health` | 仅列表；无加载/卸载/下载 | ✅ 连接、模型列表、Chat、可选 Responses/Messages、SSE/取消 | ❌ 本机未安装/未真实连接 |
+| Runtime | 预设 ID | 默认地址（可修改，仅回环） | 认证 | 已实现协议 | 模型发现 | 健康/连接测试 | 模型管理能力 | 进程托管 | Mock 测试 | 真实 Runtime |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Ollama | `ollama` | `http://127.0.0.1:11434` | 默认无；可配置 | `chat.completions` | `GET /api/tags` | `GET /api/tags` | 列表/详情（`POST /api/show`）；不提供下载/加载/卸载 | 可选：配置可执行文件/参数/目录/envRefs 后由 Gateway 启动并监控 | ✅ 连接、发现、信息、Chat、SSE/取消、离线/恢复；load 返回 `RUNTIME_ACTION_UNSUPPORTED`；托管进程启停 fixture | ❌ 未安装/未真实连接 |
+| LM Studio | `lmstudio` | `http://127.0.0.1:1234` | 默认无；可配置 | `chat.completions`；可选 `messages`（显式启用） | `GET /v1/models` | `GET /v1/models` | `/api/v0/models` 状态、详情、load/unload；不提供下载 | 可选（同上） | ✅ 发现（含 `/` 原始 ID）、状态、详情/加载/卸载、可选 messages | ❌ 未安装/未真实连接；`/api/v0` 管理端点未在真实版本验证 |
+| vLLM | `vllm` | `http://127.0.0.1:8000` | 默认无；支持可选 Bearer Key（加密库） | `chat.completions`；可选 `responses`（显式启用） | `GET /v1/models` | `GET /health` | 仅列表；无加载/卸载/下载 | 可选；托管 fixture 使用本预设通过 | ✅ 连接（Bearer）、发现、Chat、可选 Responses、协议拒绝；托管进程启动/停止/端口冲突 | ❌ 本机未安装；Windows 需 WSL2/Docker |
+| llama.cpp | `llamacpp` | `http://127.0.0.1:8080` | 默认无；可配置 | `chat.completions`；可选 `responses`/`messages`（显式启用） | `GET /v1/models` | `GET /health` | 仅列表；无加载/卸载/下载 | 可选（同上） | ✅ 连接、发现、Chat/Responses/Messages、SSE/取消、外部 Runtime 不托管时 host/stop 拒绝 | ❌ 未安装/未真实连接 |
 
-## 2. 通用能力与安全边界
+## 2. 生命周期与进程托管
 
-- **回环限制**：`normalizeProviderConfig` 对 `local-runtime` 强制 `baseUrl` 主机为 `127.0.0.1` / `localhost` / `::1`，拒绝局域网/公网地址；测试验证 `http://192.168.1.20:11434` 返回 `400 LOCAL_RUNTIME_LOOPBACK_ONLY`。
-- **连接/断开**：`POST /api/gateway/runtimes/{id}/connect` 测试连接并同步模型；`disconnect` 只标记断开/模型 stale，不终止外部 Runtime 进程；连接失败记录 `lastError` 与 `runtimeConnected=false`；Runtime 恢复后可重新连接。
-- **协议能力**：默认只启用基础 `chat.completions`；Responses / Messages 等列为 `optionalProtocols`，必须管理员显式勾选启用，未启用时 `/v1/responses` 或 `/v1/messages` 返回 `400 protocol_not_supported`，不伪造兼容。
-- **模型管理按钮**：UI 只在 `capabilities.modelManagement` 为真时显示模型信息/加载/卸载按钮；Ollama/vLLM/llama.cpp 不显示加载/卸载；任何 Runtime 都不显示下载/显存控制按钮。
-- **SSE/取消**：推理经 `openUpstreamStream` 逐块转发；客户端断开向 Runtime HTTP 请求传播取消；Mock 测试验证流式顺序与取消后上游连接关闭。
-- **Windows 说明**：vLLM 通常通过 WSL2 或 Docker 运行；本版只实现 loopback HTTP 客户端，不假定 Windows 本机原生安装一定可用。
-- **vLLM 安全提示**：vLLM 自身的 API Key 并不能保护其所有管理和推理路径；只应通过 Gateway 内部 loopback 连接使用，不能直接向局域网暴露。Gateway 的 Provider 配置界面只接受 loopback 地址，但不会也无法控制外部 Runtime 的启动参数；部署者需自行确保 Runtime 只绑定 127.0.0.1。
-- **监听边界**：Gateway 对外只监听 `127.0.0.1:8788`；启用本地 Runtime 时，Runtime 外部进程自身会在 loopback 上监听（默认 11434/1234/8000/8080）。因此**不能宣称整个系统只有一个 TCP Listener**；Agent 仍只配置 Gateway `/v1`。本版没有实现 embedded-runtime，也没有用假实现冒充零监听。
+- **状态分离**：`enabled`、`autoStart`（持久化 `autoStart` 自动连接）、`desiredState`（connected/disconnected）、`runtimeState`（disabled/disconnected/connecting/connected/stopping/failed）、`runtimeConnected`、`healthy`、`modelsAvailable`。
+- **默认按需**：Gateway 启动只自动连接 `enabled && autoStart` 的 Runtime；默认 false 不连接、不探测、缓存模型标 stale/不可用；单个连接失败不影响其他 Runtime。
+- **连接**：`connect` → `connecting` → 健康检查（托管模式等待就绪）/测试 → `connected` → 刷新模型；失败 `failed`、`runtimeConnected=false`、返回明确错误码，不杀掉外部 Runtime。
+- **断开**：`disconnect` → `disconnected`、模型 unavailable/stale、路由返回 `runtime_disconnected`；默认不结束外部 Runtime；`disconnect` 带 `stopHosted:true` 时仅当进程为 Gateway 自有并身份验证通过才安全停止。
+- **进程托管（可选）**：配置 `hosting.enabled=true`、`command`、`args`、`cwd`、`env`（仅非敏感字面值）、`envRefs`（密钥库引用）、`readyTimeoutMs`、`stopTimeoutMs`。
+  - 仅 `local-runtime` 且 `baseUrl` loopback；云 Provider 配置 hosting 被拒绝。
+  - 启动前端口预检查；占用返回 `409`/`RUNTIME_PORT_IN_USE`，不结束占用进程；托管进程使用 `spawn` 无 shell、参数数组、环境白名单。
+  - Gateway 监控 PID、日志、退出码/退出原因；停止前校验 PID + 可执行路径 + 创建时间；身份不符拒绝停止；外部进程 `/host/stop` 返回 `409 RUNTIME_PROCESS_NOT_OWNED`。
+  - Gateway shutdown 只停止自己拥有的托管进程。
+  - 托管能力复用同一 Runtime adapter（健康/模型/推理），不伪造特定 Runtime 不支持的加载/卸载/下载能力；是否能用某个真实 Runtime 的可执行文件启动需按实际安装与参数验证。
+- **详情页**：`/runtimes/{id}/` 显示连接/期望/autoStart/健康/模型可用数/托管状态（PID/owned/退出原因）/最近错误/日志/模型/操作按钮；外部 Runtime 不显示可停止其进程的操作（只可断开）。
 
-## 3. 测试覆盖明细
+## 3. 通用能力与安全边界
 
-`tests/api/runtimes.test.mjs`（5 项）实测（Mock Runtime HTTP Server 运行在测试进程内，仅作为外部 Runtime 的替代）：
+- **回环限制**：`local-runtime` 强制 `127.0.0.1` / `localhost` / `::1`，拒绝局域网/公网；测试验证 `http://192.168.1.20:11434` 返回 `400 LOCAL_RUNTIME_LOOPBACK_ONLY`。
+- **推理安全**：推理请求不能动态指定任意上游 URL；Base URL 来自管理员配置；不跟随重定向；密钥只存加密库/引用，不进 URL Query 或命令行参数（托管敏感环境变量用 `envRefs`）。
+- **协议能力**：默认仅 `chat.completions`；可选 Responses/Messages 必须管理员显式勾选启用，未启用返回 `400 protocol_not_supported`，不伪造兼容；`/v1/embeddings` 未实现。
+- **模型管理按钮**：按 `capabilities.modelManagement` 显示；Ollama/vLLM/llama.cpp 不提供加载/卸载；任何 Runtime 不提供下载/显存控制。
+- **SSE/取消**：逐块转发，客户端断开传播取消；Mock 测试验证流式顺序与取消后上游连接关闭。
+- **Windows**：vLLM 通常通过 WSL2/Docker 运行；本版只实现 loopback HTTP 客户端与通用进程托管，不假定 Windows 本机原生安装可用。
+- **监听边界**：Gateway 唯一对外 HTTP Listener 默认 `127.0.0.1:18787`；Worker 为 stdio IPC 无 TCP Listener；启用本地 Runtime 时 Runtime 自身在 loopback 监听，属于内部依赖，不是 Agent 入口。**不能宣称此时全系统只有一个 TCP Listener**；不存在 embedded-runtime 零监听实现。
 
-1. **Ollama**：connect、`/api/tags` 模型发现、`/api/show` 模型信息、Chat、SSE、`load` 不支持返回 400、模型目录记录 `providerType=local-runtime` / `vendor=ollama` / `metadataSource=runtime-api`；
-2. **LM Studio**：connect、`/v1/models` 发现（含 `org/model-v1` 原始 ID 含 `/`）、可选 `messages`、`/api/v0/models` 状态、`/api/v0/models/{id}`、load/unload；
-3. **vLLM**：可选 Bearer 认证、`/health` 探测、默认仅 chat、`/v1/responses` 未启用返回 `protocol_not_supported`、启用后 refresh 并成功 Responses；
-4. **llama.cpp**：connect、Chat/Responses/Messages、手动模型、SSE 取消传播；
-5. **离线/恢复**：`disconnect` 后推理返回 `503 runtime_disconnected`；关闭 Mock Server 后 `connect` 返回 `ok:false`、`runtimeConnected:false`；同端口重启 Mock Server 后 `connect` 成功并恢复推理；`/api/runtime` 别名可用。
+## 4. 测试覆盖
 
-## 4. 未验证 / 未完成
+- `tests/api/runtimes.test.mjs`（5 项）：Ollama/LM Studio/vLLM/llama.cpp Mock Runtime 连接/发现/推理/SSE/取消/模型管理/可选协议/回环限制/离线失败恢复。
+- `tests/api/lifecycle.test.mjs`：Runtime 独立连接/断开/禁用启用/autoStart 重启恢复、模型目录可用性、同 raw ID 多来源、含 `/` ID、别名、禁用模型/不支持协议、托管进程启动/停止/日志/PID 所有权、外部 Runtime host/stop 拒绝、端口冲突、环境变量明文密钥拒绝、托管进程退出清理。
 
-- 未安装或真实连接 Ollama / LM Studio / vLLM / llama.cpp；未做真实本地模型推理、真实 SSE、真实取消。
-- LM Studio `/api/v0/models/load|unload` 路径按 v0 REST API 约定实现，但未在本机真实 LM Studio 版本验证；若版本路径不同需按官方当前文档调整。
-- Ollama 模型下载/卸载/加载未实现（UI 不显示）；仅实现模型列表与 `/api/show` 信息。
-- `/v1/embeddings` 未纳入统一路由，因此 llama.cpp/vLLM/Ollama 的 Embeddings 能力未实现。
-- 未实现本地 Runtime 的显存/并发/加载状态实时监控；只读取 Runtime API 返回的模型状态（LM Studio）。
-- 未实现 embedded-runtime 零 TCP Listener 方案（明确列为独立研究方向）。
+## 5. 未验证 / 未完成
+
+- 未安装或真实连接任何 Local Runtime；未做真实本地模型推理、SSE、取消。
+- 未用真实 Ollama/vLLM/llama.cpp/LM Studio 可执行文件验证托管启动参数与就绪行为；本轮托管用 Node fixture 进程验证 Gateway 生命周期、身份校验与端口冲突守卫。
+- LM Studio `/api/v0` 管理端点未在真实版本验证；Ollama 下载/加载/卸载未实现；`/v1/embeddings` 未实现；可选协议实际版本支持未验证。

@@ -91,7 +91,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     protocol = ProtocolIO()
-    server = FakeServer(Handler, address=("127.0.0.1", 8788))
+    server = FakeServer(Handler, address=("127.0.0.1", 18787))
     handler = make_http_handler(Handler, server, log=lambda line: print(line, file=sys.stderr, flush=True))
     runtime = WorkerRuntime(handler, name="python-http-fixture", version="1.0.0",
                             metadata={"protocols": ["test"]}, protocol=protocol)

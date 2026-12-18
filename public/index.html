@@ -13,7 +13,7 @@
         <span class="brand-mark">AG</span>
         <div>
           <h1>AI Gateway Hub</h1>
-          <p class="muted">本机单端口统一 AI 接入与管理中心 · <span id="brand-url">127.0.0.1:8788</span></p>
+          <p class="muted">本机单端口统一 AI 接入与管理中心 · <span id="brand-url">127.0.0.1:18787</span></p>
         </div>
       </div>
       <div class="top-actions">
@@ -25,7 +25,7 @@
 
     <section id="login-panel" class="panel login-panel hidden">
       <h2>管理员登录</h2>
-      <p class="muted">一个管理密码、一个全局 Session：登录后可管理首页、四个内核原面板、官方厂商 API 与本地 Runtime。</p>
+      <p class="muted">一个管理密码、一个全局 Session：登录后可管理总览、内核原面板、官方 API Provider 与本地模型 Runtime。</p>
       <form id="login-form" class="login-form">
         <input id="login-password" type="password" autocomplete="current-password" placeholder="Gateway 管理员密码" required>
         <button type="submit" class="btn primary">登录</button>
@@ -37,11 +37,8 @@
       <nav class="main-nav" id="main-nav" aria-label="主导航">
         <button class="nav-btn active" data-tab="overview">总览</button>
         <button class="nav-btn" data-tab="kernels">内核管理</button>
-        <div class="nav-group">
-          <span class="nav-group-label">模型来源</span>
-          <button class="nav-btn sub" data-tab="providers">官方厂商 API</button>
-          <button class="nav-btn sub" data-tab="runtimes">本地模型 Runtime</button>
-        </div>
+        <button class="nav-btn" data-tab="providers">官方 API</button>
+        <button class="nav-btn" data-tab="runtimes">本地模型</button>
         <button class="nav-btn" data-tab="models">模型目录</button>
         <button class="nav-btn" data-tab="api">API 接入</button>
         <button class="nav-btn" data-tab="logs">日志与诊断</button>
@@ -60,7 +57,7 @@
           <div class="stat-sub" id="stat-api-sub">Gateway Key 认证</div>
         </div>
         <div class="stat-card">
-          <div class="stat-label">内核 Worker 在线</div>
+          <div class="stat-label">内核 Worker 运行</div>
           <div class="stat-value" id="stat-workers">—</div>
           <div class="stat-sub" id="stat-workers-sub">—</div>
         </div>
@@ -76,7 +73,7 @@
           <div class="section-head">
             <div>
               <h2>总览</h2>
-              <p class="muted">三类来源统一入口：内核 Worker（stdio IPC）、官方厂商 API（Node 直连 HTTPS）、本地 Runtime（loopback 内部 HTTP 依赖）。</p>
+              <p class="muted">三类管理单元由同一个 Gateway 统一管理：内核 Worker（stdio IPC）、官方 API（Node 直连 HTTPS，无额外 OS 进程）、本地 Runtime（外部 loopback HTTP 依赖，可选择进程托管）。</p>
             </div>
             <button id="btn-refresh-all" class="btn">刷新状态</button>
           </div>
@@ -85,7 +82,16 @@
         <div class="section">
           <div class="section-head">
             <div>
-              <h2>最近事件</h2>
+              <h2>最近错误</h2>
+              <p class="muted">仅显示脱敏后的最近错误摘要。</p>
+            </div>
+          </div>
+          <div id="overview-errors" class="event-list"></div>
+        </div>
+        <div class="section">
+          <div class="section-head">
+            <div>
+              <h2>最近活动</h2>
               <p class="muted">仅显示脱敏后的网关、Worker、Provider 与 Runtime 状态摘要。</p>
             </div>
           </div>
@@ -98,7 +104,7 @@
           <div class="section-head">
             <div>
               <h2>内核管理</h2>
-              <p class="muted">管理按钮直接进入原项目页面；Gateway 全局 SSO 已生效，不再需要输入各内核自己的面板密码或 API Key。</p>
+              <p class="muted">每个 Worker 是独立管理单元：可单独启动、停止、重启、查看日志、设置自动启动并进入详情页；原项目页面继续使用 Gateway SSO，不恢复二次登录。</p>
             </div>
           </div>
           <div id="worker-cards" class="card-grid"></div>
@@ -109,11 +115,11 @@
         <div class="section">
           <div class="section-head">
             <div>
-              <h2>官方厂商 API</h2>
-              <p class="muted">官方 API 由 Gateway 主进程直接发起 HTTPS 请求，不新增 Worker。API Key 只保存在后端加密存储，页面只显示“已配置”。</p>
+              <h2>官方 API</h2>
+              <p class="muted">每个厂商实例独立保存配置、生命周期与健康状态；同一厂商可创建多个实例。官方 API 不创建独立 OS 子进程，API Key 只存后端加密库。</p>
             </div>
             <div class="inline-actions">
-              <button id="btn-add-provider" class="btn primary">新增官方厂商</button>
+              <button id="btn-add-provider" class="btn primary">新增官方 API</button>
               <button id="btn-refresh-providers" class="btn">刷新</button>
             </div>
           </div>
@@ -125,8 +131,8 @@
         <div class="section">
           <div class="section-head">
             <div>
-              <h2>本地模型 Runtime</h2>
-              <p class="muted">Ollama / LM Studio / vLLM / llama.cpp 只允许连接回环地址。Runtime 的 HTTP 监听属于外部内部依赖，不等于 Gateway 对外入口；所有 Agent 仍只配置 Gateway 的 /v1。</p>
+              <h2>本地模型</h2>
+              <p class="muted">Ollama / LM Studio / vLLM / llama.cpp 仅允许回环地址。默认连接已有服务；也可配置 Gateway 托管的 Runtime 进程。Runtime 自身 loopback Listener 属于内部依赖，Agent 仍只配置 Gateway /v1。</p>
             </div>
             <div class="inline-actions">
               <button id="btn-add-runtime" class="btn primary">新增本地 Runtime</button>
@@ -142,7 +148,7 @@
           <div class="section-head">
             <div>
               <h2>模型目录</h2>
-              <p class="muted">统一模型 ID 为 <code>provider/raw-model-id</code>；来源类型区分 kernel-worker / cloud-api / local-runtime，不按名称猜测能力。</p>
+              <p class="muted">统一模型公开 ID 为 <code>provider/raw-model-id</code>，显式保存来源实例与原始模型 ID 映射；Agent 只看到当前实际可用且启用的模型，stale/不可用模型不会伪装为实时可用。</p>
             </div>
             <div class="inline-actions">
               <input id="model-search" type="search" placeholder="搜索模型 / 来源 / 厂商">
@@ -150,7 +156,7 @@
               <select id="model-type">
                 <option value="">全部类型</option>
                 <option value="kernel-worker">内核 Worker</option>
-                <option value="cloud-api">官方厂商 API</option>
+                <option value="cloud-api">官方 API</option>
                 <option value="local-runtime">本地 Runtime</option>
               </select>
               <select id="model-protocol">
@@ -158,6 +164,13 @@
                 <option value="chat.completions">chat.completions</option>
                 <option value="responses">responses</option>
                 <option value="messages">messages</option>
+              </select>
+              <select id="model-status">
+                <option value="">全部可用状态</option>
+                <option value="available">当前可用</option>
+                <option value="unavailable">不可用 / stale</option>
+                <option value="stale">仅 stale</option>
+                <option value="disabled">已禁用模型</option>
               </select>
               <select id="model-capability">
                 <option value="">能力（全部）</option>
@@ -177,15 +190,16 @@
             <table class="data-table">
               <thead>
                 <tr>
-                  <th>统一模型 ID</th>
-                  <th>来源</th>
+                  <th>公开模型 ID</th>
+                  <th>显示别名</th>
+                  <th>来源实例</th>
                   <th>类型 / 厂商</th>
                   <th>原始模型 ID</th>
                   <th>协议</th>
                   <th>能力</th>
-                  <th>状态 / 最近同步</th>
+                  <th>可用状态 / 最近同步</th>
                   <th>元数据来源</th>
-                  <th>启用</th>
+                  <th>操作</th>
                 </tr>
               </thead>
               <tbody id="model-rows"></tbody>
@@ -199,14 +213,14 @@
           <div class="section-head">
             <div>
               <h2>API 接入</h2>
-              <p class="muted">所有 Agent 只需要配置一次 Gateway Base URL 与 Gateway API Key；模型 ID 选择来源。</p>
+              <p class="muted">所有 Agent 只需要配置一次 Gateway Base URL 与 Gateway API Key；不需要知道 Provider Key、Runtime 地址或 Worker 内部认证。</p>
             </div>
           </div>
           <div class="api-grid">
             <div class="info-card">
               <h3>Base URL</h3>
-              <pre id="api-base-url">http://127.0.0.1:8788/v1</pre>
-              <p class="muted small">管理面板：<code id="api-root-url">http://127.0.0.1:8788/</code></p>
+              <pre id="api-base-url">http://127.0.0.1:18787/v1</pre>
+              <p class="muted small">管理面板：<code id="api-root-url">http://127.0.0.1:18787/</code></p>
             </div>
             <div class="info-card">
               <h3>认证</h3>
@@ -216,7 +230,7 @@
             <div class="info-card">
               <h3>端点</h3>
               <ul class="plain-list mono">
-                <li>GET /v1/models</li>
+                <li>GET /v1/models（仅当前可用且启用的模型）</li>
                 <li>POST /v1/chat/completions</li>
                 <li>POST /v1/responses</li>
                 <li>POST /v1/messages</li>
@@ -224,14 +238,14 @@
             </div>
             <div class="info-card">
               <h3>调用示例</h3>
-              <pre>curl http://127.0.0.1:8788/v1/chat/completions \
+              <pre>curl http://127.0.0.1:18787/v1/chat/completions \
   -H "Authorization: Bearer &lt;GATEWAY_API_KEY&gt;" \
   -H "Content-Type: application/json" \
   -d '{"model":"provider/raw-model-id","messages":[{"role":"user","content":"hi"}]}'</pre>
             </div>
             <div class="info-card wide">
               <h3>监听边界</h3>
-              <p class="small">Gateway 对外只监听 <code>127.0.0.1:8788</code>。四个内核 Worker 通过 stdio IPC 运行，不监听 TCP 端口。若启用本地模型 Runtime（Ollama / LM Studio / vLLM / llama.cpp），Runtime 进程自身会在 loopback 上监听其默认端口（11434 / 1234 / 8000 / 8080）；这是 Gateway 的外部内部依赖，不是 Agent 入口，也不应暴露到局域网。</p>
+              <p class="small">Gateway 对外只监听配置的 loopback 地址（默认 <code>127.0.0.1:18787</code>）。四个内核 Worker 通过 stdio IPC 运行，不监听 TCP 端口。若启用本地模型 Runtime，Runtime 进程自身会在 loopback 上监听其端口（默认 11434 / 1234 / 8000 / 8080）；这是 Gateway 的内部推理依赖，不是 Agent 入口。托管 Runtime 由 Gateway 启动并验证进程身份后停止，外部已有 Runtime 不会被 Gateway 结束。</p>
             </div>
           </div>
         </div>
@@ -242,12 +256,15 @@
           <div class="section-head">
             <div>
               <h2>日志与诊断</h2>
-              <p class="muted">环形日志只保留脱敏摘要；详细 Worker 日志可在内核卡片中打开。</p>
+              <p class="muted">环形日志只保留脱敏摘要；包含实例 ID、操作、状态、错误码与耗时。详细 Worker / Runtime 日志可在卡片或详情页打开。</p>
             </div>
             <div class="inline-actions">
               <button id="btn-refresh-logs" class="btn">刷新</button>
             </div>
           </div>
+          <h3>最近错误</h3>
+          <div id="recent-errors" class="event-list"></div>
+          <h3>最近事件</h3>
           <div id="event-list" class="event-list"></div>
         </div>
       </section>
@@ -257,18 +274,22 @@
           <div class="section-head">
             <div>
               <h2>系统设置</h2>
-              <p class="muted">本机运行状态与安全边界；敏感值不在页面显示。</p>
+              <p class="muted">本机运行状态、默认生命周期策略与安全边界；敏感值不在页面显示。</p>
             </div>
           </div>
           <div class="info-grid" id="settings-info"></div>
           <div class="section-head" style="margin-top:18px">
             <div>
               <h2>统一注销</h2>
-              <p class="muted">退出当前 Gateway 管理员 Session 后，所有 <code>/admin/*</code>、<code>/providers/*</code> 与管理 API 都需要重新登录。</p>
+              <p class="muted">退出当前 Gateway 管理员 Session 后，所有 <code>/admin/*</code>、<code>/providers/*</code>、<code>/runtimes/*</code>、<code>/kernels/*</code> 与管理 API 都需要重新登录。</p>
             </div>
             <button id="btn-logout-settings" class="btn danger">退出管理登录</button>
           </div>
         </div>
+      </section>
+
+      <section class="tab-panel" data-panel="detail" id="tab-detail">
+        <div class="section" id="detail-content"></div>
       </section>
     </main>
 
@@ -276,7 +297,7 @@
       <div class="section-head">
         <div>
           <h2 id="editor-title">新增模型来源</h2>
-          <p class="muted">选择预设后自动填充 Base URL、认证方式和协议能力；API Key 保存后只显示“已配置”。</p>
+          <p class="muted">每个 Provider / Runtime 实例独立配置；API Key 只发送到本机 Gateway 加密保存，保存后只显示“已配置”。</p>
         </div>
         <button id="btn-editor-close" class="btn small">关闭</button>
       </div>
@@ -295,10 +316,17 @@
             <input id="provider-display-name" type="text" placeholder="例如 DeepSeek 官方" autocomplete="off">
           </label>
           <label class="field">
-            <span>启用</span>
+            <span>启用（允许参与模型目录与路由）</span>
             <select id="provider-enabled">
               <option value="1">启用</option>
               <option value="0">禁用</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>自动启动 / 自动连接（Gateway 启动时）</span>
+            <select id="provider-auto-start">
+              <option value="0">否</option>
+              <option value="1">是</option>
             </select>
           </label>
         </div>
@@ -320,11 +348,11 @@
             <input id="provider-auth-header" type="text" placeholder="Authorization / x-api-key / X-Custom-Key">
           </label>
           <label class="field">
-            <span>API Key（留空表示保持现有配置）</span>
+            <span>API Key / 认证密钥（留空表示保持现有配置）</span>
             <input id="provider-api-key" type="password" autocomplete="new-password" placeholder="只发送到本机 Gateway，保存后不回显">
           </label>
           <label class="field checkbox-field" id="provider-clear-key-wrap">
-            <span><input id="provider-clear-key" type="checkbox"> 清除已保存的 API Key</span>
+            <span><input id="provider-clear-key" type="checkbox"> 清除已保存的密钥</span>
           </label>
         </div>
         <div class="field">
@@ -350,6 +378,20 @@
             <input id="provider-timeout" type="number" min="1000" max="600000" value="120000">
           </label>
         </div>
+        <div id="provider-hosting-fields" class="panel hidden" style="margin-top:12px">
+          <h3>Runtime 进程托管（可选）</h3>
+          <p class="muted small">不启用时只连接已有 Runtime，Gateway 不会结束外部进程。启用后 Gateway 启动并监控自己创建的进程，停止前校验 PID/可执行路径/创建时间；仅允许 loopback。环境变量中的敏感值请用 envRefs 引用密钥库。</p>
+          <div class="form-grid">
+            <label class="field checkbox-field"><span><input id="provider-hosting-enabled" type="checkbox"> 由 Gateway 托管 Runtime 进程</span></label>
+            <label class="field"><span>可执行文件路径</span><input id="provider-hosting-command" type="text" placeholder="例如 ollama 或 C:\path\runtime.exe"></label>
+            <label class="field"><span>工作目录</span><input id="provider-hosting-cwd" type="text" value="."></label>
+          </div>
+          <div class="form-grid">
+            <label class="field"><span>启动参数（每行一个）</span><textarea id="provider-hosting-args" rows="2" placeholder="serve"></textarea></label>
+            <label class="field"><span>非敏感环境变量（每行 NAME=value）</span><textarea id="provider-hosting-env" rows="2" placeholder="OLLAMA_HOST=127.0.0.1:11434"></textarea></label>
+            <label class="field"><span>敏感环境变量引用（每行 NAME=vault:...）</span><textarea id="provider-hosting-env-refs" rows="2" placeholder="API_KEY=vault:providerKeys.runtime"></textarea></label>
+          </div>
+        </div>
         <label class="field">
           <span>手动模型 ID（每行一个，原始 ID 可包含 /）</span>
           <textarea id="provider-manual-models" rows="3" placeholder="例如 deepseek-chat"></textarea>
@@ -368,7 +410,7 @@
   <div id="log-drawer" class="drawer hidden" role="dialog" aria-modal="true">
     <div class="drawer-head">
       <div>
-        <h3 id="log-title">Worker 日志</h3>
+        <h3 id="log-title">实例日志</h3>
         <p class="muted small" id="log-sub"></p>
       </div>
       <div class="inline-actions">

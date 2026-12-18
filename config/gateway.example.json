@@ -1,7 +1,8 @@
 {
   "gateway": {
     "host": "127.0.0.1",
-    "port": 8788
+    "port": 18787,
+    "autoStartWorkers": false
   },
   "security": {
     "apiKeyRef": "env:GATEWAY_API_KEY",
@@ -11,7 +12,8 @@
   "storage": {
     "modelCacheFile": "data/models.json",
     "providersFile": "data/providers.json",
-    "providerSecretsFile": "data/provider-secrets.json"
+    "providerSecretsFile": "data/provider-secrets.json",
+    "workerStateFile": "data/worker-state.json"
   },
   "limits": {
     "maxRequestBodyBytes": 67108864,
@@ -54,7 +56,8 @@
       "env": {
         "PYTHONUTF8": "1",
         "PYTHONIOENCODING": "utf-8"
-      }
+      },
+      "autoStart": false
     },
     {
       "id": "qoder",
@@ -89,7 +92,8 @@
       "env": {
         "PYTHONUTF8": "1",
         "PYTHONIOENCODING": "utf-8"
-      }
+      },
+      "autoStart": false
     },
     {
       "id": "trae",
@@ -126,7 +130,8 @@
         "PYTHONIOENCODING": "utf-8",
         "QODER_DISABLE": "1",
         "AIGW_TRAE_OAUTH_REDIRECT": "${GATEWAY_URL}/oauth/trae/authorize"
-      }
+      },
+      "autoStart": false
     },
     {
       "id": "codearts",
@@ -150,7 +155,8 @@
           "ref": "local:workerKeys.codearts"
         }
       ],
-      "dataDir": "data/codearts"
+      "dataDir": "data/codearts",
+      "autoStart": false
     }
   ]
 }
