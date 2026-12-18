@@ -39,6 +39,22 @@ function createAdapter(config, { secretStore, preset, logger }) {
 
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
+function stableObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return '{}';
+  return JSON.stringify(Object.keys(value).sort().map((k) => [k, value[k]]));
+}
+
+function hostingRuntimeChanged(prevRaw, nextRaw) {
+  const prev = prevRaw || {};
+  const next = nextRaw || {};
+  return (Boolean(prev.enabled) !== Boolean(next.enabled))
+    || (String(prev.command || '').trim() !== String(next.command || '').trim())
+    || (JSON.stringify(Array.isArray(prev.args) ? prev.args : []) !== JSON.stringify(Array.isArray(next.args) ? next.args : []))
+    || (String(prev.cwd || '.').trim() !== String(next.cwd || '.').trim())
+    || (stableObject(prev.env) !== stableObject(next.env))
+    || (stableObject(prev.envRefs) !== stableObject(next.envRefs));
+}
+
 export class ProviderManager {
   constructor({ root, config = {}, secretStore, providerSecrets, registry, workers = null, logger = () => {}, reservedIds = [] } = {}) {
     this.root = root || process.cwd();
@@ -53,6 +69,7 @@ export class ProviderManager {
     this._kernelProviders = new Map();
     this._refreshPromises = new Map();
     this._testPromises = new Map();
+    this._lifecycleBusy = new Map();
     this._lastRefreshAttempt = 0;
     this._fs = fs;
     this._retryPolicy = normalizeRetryPolicy(config.providerRetry || {});
@@ -180,6 +197,43 @@ export class ProviderManager {
     err.originalCode = original?.code || 'unknown';
     err.rollbackErrors = rollbackErrors.map((e) => redactString(e?.message || String(e)));
     return err;
+  }
+
+  _runtimePartialFailure(original, rollbackErrors = [], providerId = null) {
+    const detail = rollbackErrors.map((e) => redactString(e?.code || '') + ': ' + redactString(e?.message || String(e))).join(' | ');
+    const err = new ProviderError('RUNTIME_TRANSACTION_PARTIAL_FAILURE',
+      `partial_failure: ${redactString(original?.message || String(original))}; compensation failed: ${detail || 'unknown'}`,
+      { status: 500, providerId });
+    err.partialFailure = true;
+    err.originalCode = original?.code || 'unknown';
+    err.rollbackErrors = rollbackErrors.map((e) => redactString(e?.message || String(e)));
+    return err;
+  }
+
+  _assertNotBusy(id, action = 'operation') {
+    const busy = this._lifecycleBusy.get(id);
+    if (busy) {
+      throw new ProviderError('PROVIDER_OPERATION_CONFLICT',
+        `provider ${id} is busy with ${busy}; cannot start ${action}`, {
+          status: 409, providerId: id,
+        });
+    }
+  }
+
+  async _restoreHostedAfterFailedMutation(entry, previousRuntimeState, previousConnected) {
+    // The process was stopped before persistence. Restart and verify readiness
+    // to keep configuration and actual process state aligned when possible.
+    await entry.hosted.start();
+    if (previousConnected) {
+      await this._waitForRuntimeReady(entry);
+      entry.runtimeState = 'connected';
+      entry.runtimeConnected = true;
+    } else {
+      entry.runtimeState = previousRuntimeState;
+      entry.runtimeConnected = Boolean(previousConnected);
+    }
+    entry.lastError = null;
+    entry.lastErrorAt = null;
   }
 
   _secretOp(name, op) {
@@ -593,11 +647,34 @@ export class ProviderManager {
   update(id, input) {
     this._assertConfigWritable();
     const entry = this.getEntry(id);
+    this._assertNotBusy(id, 'update');
     const { apiKey, clearApiKey, cleaned } = this._extractApiKey(input);
     const config = normalizeProviderConfig({ ...cleaned, id }, {
       existing: entry.config,
       reservedIds: this.reservedIds,
     });
+    if (entry.hosted?.isOwned()) {
+      const changes = [];
+      if (config.baseUrl !== entry.config.baseUrl) changes.push('baseUrl');
+      if (config.enabled !== entry.config.enabled) changes.push('enabled');
+      if (hostingRuntimeChanged(entry.config.hosting, config.hosting)) {
+        const prevH = entry.config.hosting || {};
+        const nextH = config.hosting || {};
+        if (Boolean(prevH.enabled) !== Boolean(nextH.enabled)) changes.push('hosting.enabled');
+        if (String(prevH.command || '').trim() !== String(nextH.command || '').trim()) changes.push('hosting.command');
+        if (JSON.stringify(prevH.args || []) !== JSON.stringify(nextH.args || [])) changes.push('hosting.args');
+        if (String(prevH.cwd || '.').trim() !== String(nextH.cwd || '.').trim()) changes.push('hosting.cwd');
+        if (stableObject(prevH.env) !== stableObject(nextH.env)) changes.push('hosting.env');
+        if (stableObject(prevH.envRefs) !== stableObject(nextH.envRefs)) changes.push('hosting.envRefs');
+        if (!changes.some((c) => c.startsWith('hosting.'))) changes.push('hosting');
+      }
+      if (changes.length) {
+        throw new ProviderError('RUNTIME_STOP_REQUIRED',
+          `runtime ${id} has a Gateway-owned process; stop the hosted process before changing ${changes.join(', ')}`, {
+            status: 409, providerId: id,
+          });
+      }
+    }
     const secretName = this._secretNameFor(id);
     const secretOps = [];
     if (apiKey) {
@@ -652,33 +729,64 @@ export class ProviderManager {
   async remove(id) {
     this._assertConfigWritable();
     const entry = this.getEntry(id);
-    if (entry.hosted?.isOwned()) {
-      const stopped = await entry.hosted.stop();
-      if (!stopped?.ok) {
-        throw new ProviderError('RUNTIME_STOP_FAILED',
-          `cannot remove runtime ${id}: Gateway-owned process could not be stopped (${stopped?.reason || 'unknown'})`,
-          { status: 409, providerId: id });
+    this._assertNotBusy(id, 'delete');
+    this._lifecycleBusy.set(id, 'delete');
+    const previousRuntimeState = entry.runtimeState;
+    const previousConnected = entry.runtimeConnected;
+    try {
+      let stoppedHosted = false;
+      if (entry.hosted?.isOwned()) {
+        const stopped = await entry.hosted.stop();
+        if (!stopped?.ok) {
+          const provider = this.summary(entry);
+          const err = new ProviderError('RUNTIME_STOP_FAILED',
+            `cannot remove runtime ${id}: Gateway-owned process could not be stopped (${stopped?.reason || 'unknown'})`,
+            { status: 409, providerId: id });
+          err.provider = provider;
+          throw err;
+        }
+        stoppedHosted = true;
       }
+      const secretName = this._secretNameFor(id);
+      const secretRef = entry.config.auth?.secretRef;
+      const secretOps = secretRef === `vault:${secretName}` ? [{ type: 'delete', name: secretName }] : [];
+      const nextProviders = [...this.entries.values()].filter((e) => e.config.id !== id).map((e) => e.config);
+      const configSnapshot = this._snapshotConfig();
+      const secretSnapshot = secretOps.length ? this.providerSecrets.snapshotRaw() : null;
+      try {
+        this._persistMutation({
+          configSnapshot,
+          secretSnapshot,
+          secretOps,
+          nextProviders,
+          onCommit: () => {
+            this.entries.delete(id);
+            this._kernelProviders.delete(id);
+            if (this.registry?.removeProvider) this.registry.removeProvider(id);
+          },
+        });
+      } catch (err) {
+        if (stoppedHosted) {
+          try {
+            await this._restoreHostedAfterFailedMutation(entry, previousRuntimeState, previousConnected);
+          } catch (restoreErr) {
+            const failureAt = new Date().toISOString();
+            entry.runtimeState = 'failed';
+            entry.runtimeConnected = false;
+            entry.lastError = `partial_failure: ${redactString(restoreErr?.message || String(restoreErr))}`;
+            entry.lastErrorAt = failureAt;
+            entry.health = { ok: false, checkedAt: failureAt, error: entry.lastError, latencyMs: null };
+            if (this.registry?.markProviderUnavailable) this.registry.markProviderUnavailable(id, entry.lastError);
+            throw this._runtimePartialFailure(err, [restoreErr], id);
+          }
+        }
+        throw err;
+      }
+      this._log(`provider removed: ${id}`);
+      return { ok: true, id, action: 'delete', status: 'removed' };
+    } finally {
+      this._lifecycleBusy.delete(id);
     }
-    const secretName = this._secretNameFor(id);
-    const secretRef = entry.config.auth?.secretRef;
-    const secretOps = secretRef === `vault:${secretName}` ? [{ type: 'delete', name: secretName }] : [];
-    const nextProviders = [...this.entries.values()].filter((e) => e.config.id !== id).map((e) => e.config);
-    const configSnapshot = this._snapshotConfig();
-    const secretSnapshot = secretOps.length ? this.providerSecrets.snapshotRaw() : null;
-    this._persistMutation({
-      configSnapshot,
-      secretSnapshot,
-      secretOps,
-      nextProviders,
-      onCommit: () => {
-        this.entries.delete(id);
-        this._kernelProviders.delete(id);
-        if (this.registry?.removeProvider) this.registry.removeProvider(id);
-      },
-    });
-    this._log(`provider removed: ${id}`);
-    return { ok: true, id, action: 'delete', status: 'removed' };
   }
 
   _generateId(presetId) {
@@ -694,6 +802,7 @@ export class ProviderManager {
   async setAutoStart(id, autoStart) {
     this._assertConfigWritable();
     const entry = this.getEntry(id);
+    this._assertNotBusy(id, 'auto-start');
     const next = this._requireBoolean(autoStart, 'autoStart');
     if (entry.config.autoStart === next) return this.summary(entry);
     const config = { ...entry.config, autoStart: next };
@@ -713,15 +822,14 @@ export class ProviderManager {
     const entry = this.getEntry(id);
     const next = this._requireBoolean(enabled, 'enabled');
     if (entry.config.enabled === next) return this.summary(entry);
-    const config = { ...entry.config, enabled: next };
-    const nextProviders = [...this.entries.values()].map((e) => (e.config.id === id ? config : e.config));
-    const configSnapshot = this._snapshotConfig();
-    const previousRuntimeState = entry.runtimeState;
-    const previousConnected = entry.runtimeConnected;
-    this._persistMutation({
-      configSnapshot,
-      nextProviders,
-      onCommit: () => {
+    this._assertNotBusy(id, next ? 'enable' : 'disable');
+    this._lifecycleBusy.set(id, next ? 'enable' : 'disable');
+    try {
+      const previousRuntimeState = entry.runtimeState;
+      const previousConnected = entry.runtimeConnected;
+      const config = { ...entry.config, enabled: next };
+      const nextProviders = [...this.entries.values()].map((e) => (e.config.id === id ? config : e.config));
+      const commitEnabledState = () => {
         entry.config = config;
         if (!next) {
           entry.runtimeState = 'disabled';
@@ -732,27 +840,72 @@ export class ProviderManager {
         } else {
           entry.runtimeState = 'running';
         }
-      },
-    });
-    if (!next) {
-      if (entry.hosted?.isOwned()) {
+      };
+      if (!next && entry.hosted?.isOwned()) {
+        // Stop the Gateway-owned process before persisting the disabled state.
+        // A failed stop must never leave a disabled config with a live process
+        // while reporting success.
+        const stopped = await entry.hosted.stop();
+        if (!stopped?.ok) {
+          if (entry.hosted.isOwned()) {
+            entry.runtimeState = previousConnected ? 'connected' : previousRuntimeState;
+            entry.runtimeConnected = Boolean(previousConnected);
+          }
+          const provider = this.summary(entry);
+          const err = new ProviderError('RUNTIME_STOP_FAILED',
+            `cannot disable runtime ${id}: Gateway-owned process could not be stopped (${stopped?.reason || 'unknown'})`, {
+              status: 409, providerId: id,
+            });
+          err.provider = provider;
+          throw err;
+        }
+        const configSnapshot = this._snapshotConfig();
         try {
-          const stopped = await entry.hosted.stop();
-          if (!stopped?.ok) this._log(`disable hosted stop failed: ${id} ${stopped?.reason || 'unknown'}`);
-        } catch (err) { this._log(`disable hosted stop failed: ${id} ${err.message}`); }
+          this._persistMutation({
+            configSnapshot,
+            nextProviders,
+            onCommit: commitEnabledState,
+          });
+        } catch (err) {
+          // Persistence failed after the process was stopped. Try to restart
+          // and verify it so the old enabled/connected state remains truthful.
+          try {
+            await this._restoreHostedAfterFailedMutation(entry, previousRuntimeState, previousConnected);
+          } catch (restoreErr) {
+            const failureAt = new Date().toISOString();
+            entry.runtimeState = 'failed';
+            entry.runtimeConnected = false;
+            entry.lastError = `partial_failure: ${redactString(restoreErr?.message || String(restoreErr))}`;
+            entry.lastErrorAt = failureAt;
+            entry.health = { ok: false, checkedAt: failureAt, error: entry.lastError, latencyMs: null };
+            if (this.registry?.markProviderUnavailable) this.registry.markProviderUnavailable(id, entry.lastError);
+            throw this._runtimePartialFailure(err, [restoreErr], id);
+          }
+          throw err;
+        }
+        if (this.registry?.markProviderUnavailable) this.registry.markProviderUnavailable(id, 'provider disabled');
+        this._logLifecycle(entry, 'enabled', 'false');
+        return this.summary(entry);
       }
-      if (this.registry?.markProviderUnavailable) this.registry.markProviderUnavailable(id, 'provider disabled');
-    } else if (config.kind === 'cloud-api') {
-      this._logLifecycle(entry, 'enabled');
-      try { await this.refreshModels(id); } catch {}
-    } else {
-      this._logLifecycle(entry, 'enabled');
+      const configSnapshot = this._snapshotConfig();
+      this._persistMutation({
+        configSnapshot,
+        nextProviders,
+        onCommit: commitEnabledState,
+      });
+      if (!next) {
+        if (this.registry?.markProviderUnavailable) this.registry.markProviderUnavailable(id, 'provider disabled');
+      } else if (config.kind === 'cloud-api') {
+        this._logLifecycle(entry, 'enabled');
+        try { await this.refreshModels(id); } catch {}
+      } else {
+        this._logLifecycle(entry, 'enabled');
+      }
+      this._logLifecycle(entry, next ? 'enabled' : 'disabled');
+      return this.summary(entry);
+    } finally {
+      this._lifecycleBusy.delete(id);
     }
-    this._logLifecycle(entry, next ? 'enabled' : 'disabled');
-    if (previousRuntimeState !== entry.runtimeState || previousConnected !== entry.runtimeConnected) {
-      // Logging above already records the new state; nothing else to mutate.
-    }
-    return this.summary(entry);
   }
 
   async test(id) {

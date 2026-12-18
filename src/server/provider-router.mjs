@@ -29,7 +29,8 @@ function errorResponse(app, res, err, fallbackStatus = 500, { action = null, key
   let status = fallbackStatus;
   if (code === 'PROVIDER_NOT_FOUND' || code === 'PROVIDER_MODEL_NOT_FOUND' || code === 'NOT_A_LOCAL_RUNTIME') status = 404;
   else if (['PROVIDER_ALREADY_EXISTS', 'PROVIDER_ID_CONFLICT', 'PROVIDER_MODEL_EXISTS',
-    'RUNTIME_PROCESS_NOT_OWNED', 'RUNTIME_PORT_IN_USE', 'RUNTIME_STOP_FAILED', 'RUNTIME_PROCESS_BUSY'].includes(code)) status = 409;
+    'RUNTIME_PROCESS_NOT_OWNED', 'RUNTIME_PORT_IN_USE', 'RUNTIME_STOP_FAILED', 'RUNTIME_PROCESS_BUSY',
+    'RUNTIME_STOP_REQUIRED', 'PROVIDER_OPERATION_CONFLICT'].includes(code)) status = 409;
   else if (['PROVIDER_CONFIG_INVALID', 'PLAINTEXT_SECRET_FORBIDDEN', 'PROVIDER_PROTOCOL_UNSUPPORTED',
     'PROVIDER_PRESET_UNKNOWN', 'PROVIDER_KEY_MISSING', 'PROVIDER_CONFIG_CONFLICT', 'LOCAL_RUNTIME_LOOPBACK_ONLY',
     'RUNTIME_ACTION_UNSUPPORTED', 'RUNTIME_HOSTING_DISABLED', 'INVALID_MODEL_ALIAS'].includes(code)) status = 400;
@@ -55,7 +56,8 @@ const OPERATION_STATUS_BY_CODE = new Map([
   ['PROVIDER_CONFIG_CONFLICT', 400], ['LOCAL_RUNTIME_LOOPBACK_ONLY', 400], ['RUNTIME_ACTION_UNSUPPORTED', 400],
   ['RUNTIME_HOSTING_DISABLED', 400], ['INVALID_MODEL_ALIAS', 400], ['PROVIDER_DISABLED', 409],
   ['PROVIDER_STOPPED', 409], ['RUNTIME_START_TIMEOUT', 504], ['RUNTIME_START_FAILED', 502],
-  ['PROVIDER_TRANSACTION_PARTIAL_FAILURE', 500],
+  ['RUNTIME_STOP_REQUIRED', 409], ['PROVIDER_OPERATION_CONFLICT', 409],
+  ['PROVIDER_TRANSACTION_PARTIAL_FAILURE', 500], ['RUNTIME_TRANSACTION_PARTIAL_FAILURE', 500],
 ]);
 
 function operationStatus(code, fallback = 500) {
@@ -246,7 +248,8 @@ export async function handleProviderRoute(app, req, res, { pathname, search }) {
       let action = null;
       if (['start', 'stop', 'enable', 'disable', 'auto-start', 'test', 'refresh-models'].includes(rest)) action = rest === 'refresh-models' ? 'refresh-models' : rest;
       else if (rest === 'edit') action = 'update';
-      else if (rest === 'delete') action = 'delete';
+      else if (rest === 'delete' || (rest === '' && req.method === 'DELETE')) action = 'delete';
+      else if (rest === '' && (req.method === 'PUT' || req.method === 'PATCH')) action = 'update';
       else if (rest === 'models') action = req.method === 'POST' ? 'add-model' : 'remove-model';
       let entity = null;
       try { entity = app.providers.summary(app.providers.getEntry(id)); } catch {}

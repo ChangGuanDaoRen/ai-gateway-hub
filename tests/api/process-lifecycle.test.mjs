@@ -403,3 +403,120 @@ test('gateway shutdown: drains active request, force-closes long SSE with counts
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });
+
+test('gateway shutdown: requests arriving while shuttingDown return 503 gateway_shutting_down', async () => {
+  const dir = tempDir('shutdown-503');
+  const gateway = new Gateway(makeGatewayConfig(dir, { workers: [] }), { root: ROOT });
+  try {
+    await gateway.start();
+    const auth = { authorization: `Bearer ${GATEWAY_KEY}` };
+    // Simulate the shutdown window before server.close() finishes: the HTTP
+    // handler must reject new inference/API requests with 503, not process them.
+    gateway._shuttingDown = true;
+    const res = await fetch(`${gateway.url}/v1/models`, { headers: auth });
+    assert.equal(res.status, 503);
+    const body = await res.json();
+    assert.equal(body.error.code, 'gateway_shutting_down');
+    const admin = await fetch(`${gateway.url}/api/gateway/status`);
+    assert.equal(admin.status, 503);
+    gateway._shuttingDown = false;
+  } finally {
+    try { await gateway.stop(); } catch {}
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('gateway shutdown timeout: aborts active SSE and cleans up Gateway-owned hosted runtime child once', async () => {
+  const dir = tempDir('shutdown-hosted');
+  let mockServer;
+  try {
+    mockServer = http.createServer((req, res) => {
+      const u = new URL(req.url, 'http://127.0.0.1');
+      if (u.pathname === '/v1/models') {
+        const b = Buffer.from(JSON.stringify({ data: [] }));
+        res.writeHead(200, { 'content-type': 'application/json', 'content-length': String(b.length) });
+        res.end(b);
+        return;
+      }
+      if (u.pathname.endsWith('/chat/completions')) {
+        let body = '';
+        req.on('data', (c) => { body += c; });
+        req.on('end', () => {
+          res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
+          let i = 0;
+          const timer = setInterval(() => {
+            if (res.writableEnded || res.destroyed) { clearInterval(timer); return; }
+            res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: `chunk-${i++}` } }] })}\n\n`);
+          }, 30);
+          res.on('close', () => clearInterval(timer));
+        });
+        return;
+      }
+      res.writeHead(404); res.end();
+    });
+    await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    const mockBase = `http://127.0.0.1:${mockServer.address().port}`;
+    const rtPort = await freePort();
+    const gateway = new Gateway(makeGatewayConfig(dir, {
+      gatewayExtra: { shutdownDrainTimeoutMs: 140 },
+      workers: [],
+    }), { root: ROOT });
+    let hostedPid = null;
+    try {
+      gateway.providers.create({
+        id: 'hosted-shutdown', preset: 'vllm', baseUrl: `http://127.0.0.1:${rtPort}`,
+        hosting: {
+          enabled: true, command: process.execPath, args: [RUNTIME_FIXTURE, String(rtPort)], cwd: '.',
+          env: {}, envRefs: {}, readyTimeoutMs: 5000, stopTimeoutMs: 1000,
+        },
+        modelDiscovery: { mode: 'api', path: '/v1/models' },
+      });
+      const connect = await gateway.providers.connectRuntime('hosted-shutdown');
+      assert.equal(connect.ok, true, JSON.stringify(connect));
+      assert.equal(connect.provider.runtimeState, 'connected');
+      hostedPid = connect.provider.hosting.pid;
+      assert.ok(hostedPid > 0 && isProcessAlive(hostedPid), 'hosted fixture must be running before shutdown');
+
+      gateway.providers.create({
+        id: 'stream-shutdown', preset: 'custom-openai', baseUrl: `${mockBase}/v1`,
+        auth: { type: 'none' }, modelDiscovery: { mode: 'manual' },
+        manualModels: [{ id: 'stream-model' }],
+      });
+      await gateway.providers.refreshModels('stream-shutdown');
+      await gateway.start();
+      const auth = { authorization: `Bearer ${GATEWAY_KEY}`, 'content-type': 'application/json' };
+      const sse = await fetch(`${gateway.url}/v1/chat/completions`, {
+        method: 'POST', headers: auth,
+        body: JSON.stringify({ model: 'stream-shutdown/stream-model', stream: true, messages: [] }),
+      });
+      assert.equal(sse.status, 200);
+      const reader = sse.body.getReader();
+      const first = await reader.read();
+      assert.equal(first.done, false);
+
+      await gateway.stop();
+      const stats = gateway.getStatus().shutdownStats;
+      assert.equal(stats.drained, false);
+      assert.ok(stats.abortedRequests >= 1, `abortedRequests=${stats.abortedRequests}`);
+      assert.equal(gateway.events.lines.filter((l) => l.includes('shutdown begin')).length, 1);
+      // Second stop must be idempotent and not trigger cleanup twice.
+      await gateway.stop();
+      assert.equal(gateway.events.lines.filter((l) => l.includes('shutdown begin')).length, 1);
+      const deadline = Date.now() + 1500;
+      while (isProcessAlive(hostedPid) && Date.now() < deadline) await sleep(30);
+      assert.equal(isProcessAlive(hostedPid), false, 'Gateway-owned hosted child must be cleaned up after shutdown');
+      assert.equal(gateway.providers.summary(gateway.providers.getEntry('hosted-shutdown')).hosting.owned, false);
+      try { await reader.cancel(); } catch {}
+    } finally {
+      try { await gateway.stop(); } catch {}
+      if (hostedPid) {
+        const deadline = Date.now() + 1000;
+        while (isProcessAlive(hostedPid) && Date.now() < deadline) await sleep(30);
+        if (isProcessAlive(hostedPid)) { try { process.kill(hostedPid, 'SIGKILL'); } catch {} }
+      }
+    }
+  } finally {
+    try { await new Promise((resolve) => mockServer?.close(() => resolve())); } catch {}
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});

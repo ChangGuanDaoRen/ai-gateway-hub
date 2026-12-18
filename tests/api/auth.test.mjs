@@ -1,8 +1,8 @@
-import { test } from 'node:test';
+import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { AdminAuth } from '../../src/security/admin-auth.mjs';
 import { normalizeConfig } from '../../src/server/config.mjs';
@@ -11,6 +11,7 @@ import { Gateway } from '../../src/server/gateway.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..', '..');
 const TEMP = path.join(ROOT, 'temp', `auth-test-${process.pid}-${Date.now()}`);
+after(() => { try { fs.rmSync(TEMP, { recursive: true, force: true }); } catch {} });
 
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
@@ -175,4 +176,61 @@ test('auth: gateway login failure rate limit returns 429 and logs sanitized even
   } finally {
     await gateway.stop();
   }
+});
+
+
+test('admin password migration: explicit --apply only password change, backup, preserves fields, no secret output', () => {
+  const dir = path.join(TEMP, 'admin-migration');
+  fs.mkdirSync(dir, { recursive: true });
+  const secretFile = path.join(dir, 'secrets.json');
+  const oldPassword = 'old-custom-admin-pass-9381';
+  const gatewayKey = 'gw-migration-secret-value-7742';
+  const workerKey = 'wk-migration-secret-value-5519';
+  const original = {
+    gatewayApiKey: gatewayKey,
+    adminPassword: oldPassword,
+    workerKeys: { workbuddy: workerKey, qoder: 'qd-secret-value-1122' },
+    extra: { note: 'keep-me', nested: [1, 2, 3] },
+  };
+  fs.writeFileSync(secretFile, JSON.stringify(original, null, 2), 'utf8');
+  const script = path.join(ROOT, 'scripts', 'migrate-admin-password.mjs');
+
+  // Without --apply: explicit notice, zero mutation and no backup.
+  let run = spawnSync(process.execPath, [script, '--file', secretFile], { cwd: ROOT, encoding: 'utf8', timeout: 15000 });
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /--apply/);
+  assert.match(run.stdout, /adminPassword/);
+  assert.match(run.stdout, /No changes were made/);
+  assert.equal(fs.readFileSync(secretFile, 'utf8'), JSON.stringify(original, null, 2));
+  assert.deepEqual(fs.readdirSync(dir), ['secrets.json']);
+  for (const value of [oldPassword, gatewayKey, workerKey]) {
+    assert.equal(`${run.stdout}\n${run.stderr}`.includes(value), false, 'must not print secret values');
+  }
+
+  // --apply: sets only adminPassword, creates backup, preserves every other field.
+  run = spawnSync(process.execPath, [script, '--file', secretFile, '--apply'], { cwd: ROOT, encoding: 'utf8', timeout: 15000 });
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /will set adminPassword to the default "admin"/);
+  assert.match(run.stdout, /backup created:/);
+  assert.match(run.stdout, /SECURITY WARNING/);
+  for (const value of [oldPassword, gatewayKey, workerKey, 'qd-secret-value-1122']) {
+    assert.equal(`${run.stdout}\n${run.stderr}`.includes(value), false, 'must not print old secret values');
+  }
+  const saved = JSON.parse(fs.readFileSync(secretFile, 'utf8'));
+  assert.equal(saved.adminPassword, 'admin');
+  assert.equal(saved.gatewayApiKey, gatewayKey);
+  assert.deepEqual(saved.workerKeys, original.workerKeys);
+  assert.deepEqual(saved.extra, original.extra);
+  const backups = fs.readdirSync(dir).filter((n) => n.startsWith('secrets.json.bak-'));
+  assert.equal(backups.length, 1);
+  const backup = JSON.parse(fs.readFileSync(path.join(dir, backups[0]), 'utf8'));
+  assert.deepEqual(backup, original, 'backup must contain the complete original object');
+
+  // Invalid JSON: fail closed, leave original bytes untouched, no new backup.
+  const invalidFile = path.join(dir, 'invalid-secrets.json');
+  fs.writeFileSync(invalidFile, '{not valid json', 'utf8');
+  run = spawnSync(process.execPath, [script, '--file', invalidFile, '--apply'], { cwd: ROOT, encoding: 'utf8', timeout: 15000 });
+  assert.notEqual(run.status, 0);
+  assert.equal(fs.readFileSync(invalidFile, 'utf8'), '{not valid json');
+  assert.equal(fs.readdirSync(dir).filter((n) => n.startsWith('invalid-secrets.json.bak-')).length, 0);
 });

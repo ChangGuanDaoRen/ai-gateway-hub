@@ -294,3 +294,40 @@ test('provider config: unreadable file blocks lossy overwrite; invalid records a
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('provider delete transaction: rollback failure reports partial failure without pretending deletion succeeded', async () => {
+  const dir = tempDir('provider-delete-partial');
+  try {
+    const gateway = makeGateway(dir);
+    const providers = gateway.providers;
+    const configFile = providers.configFile;
+    const secretFile = gateway.providerSecrets.file;
+    providers.create(providerInput('p1', { apiKey: 'sk-p1-delete-key' }));
+    const configBefore = fs.readFileSync(configFile, 'utf8');
+    const fake = makeFs();
+    providers._fs = fake.fs;
+    gateway.providerSecrets._fs = fake.fs;
+    let configFailed = false;
+    fake.setFault((op, args) => {
+      if (op !== 'renameSync') return null;
+      const dest = String(args[1]);
+      if (dest === configFile) {
+        configFailed = true;
+        return new Error('delete config rename denied');
+      }
+      if (configFailed && dest === secretFile) return new Error('secret rollback denied');
+      return null;
+    });
+    const err = await providers.remove('p1').catch((e) => e);
+    assert.ok(err);
+    assert.equal(err.code, 'PROVIDER_TRANSACTION_PARTIAL_FAILURE');
+    assert.equal(err.partialFailure, true);
+    assert.match(err.message, /partial_failure/);
+    assert.ok(Array.isArray(err.rollbackErrors) && err.rollbackErrors.length >= 1);
+    assert.equal(providers.entries.has('p1'), true, 'memory entry must not be removed after failed delete');
+    assert.equal(providers.getEntry('p1').config.displayName, JSON.parse(configBefore).providers[0].displayName);
+    assert.equal(fs.readFileSync(configFile, 'utf8'), configBefore, 'config file stays intact when delete fails');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

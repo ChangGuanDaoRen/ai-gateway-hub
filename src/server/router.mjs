@@ -9,7 +9,7 @@ import { handleApiRoute } from './api-router.mjs';
 import { handleProviderRoute } from './provider-router.mjs';
 import { redactString } from '../security/redaction.mjs';
 import {
-  enforceAdminAccess, isAdminProtectedPath, validateAdminOrigin,
+  enforceAdminAccess, isAdminProtectedPath, validateAdminOrigin, SPA_VIEW_PATHS,
 } from '../security/admin-middleware.mjs';
 
 const STATIC_FILES = {
@@ -514,7 +514,8 @@ export async function handleRequest(app, req, res) {
     }
     if (pathname === '/providers' || pathname.startsWith('/providers/')
         || pathname === '/runtimes' || pathname.startsWith('/runtimes/')
-        || pathname === '/kernels' || pathname.startsWith('/kernels/')) {
+        || pathname === '/kernels' || pathname.startsWith('/kernels/')
+        || SPA_VIEW_PATHS.has(pathname)) {
       if (req.method !== 'GET' && req.method !== 'HEAD') {
         sendJson(res, 405, { error: { message: 'method not allowed', code: 'method_not_allowed' } });
         return;

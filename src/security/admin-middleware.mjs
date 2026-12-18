@@ -15,6 +15,8 @@
 import { sendJson } from '../server/http-utils.mjs';
 
 export const LOGIN_PATH = '/login';
+// SPA-only views served by public/index.html; they are admin-protected pages.
+export const SPA_VIEW_PATHS = new Set(['/models', '/api', '/logs', '/settings']);
 
 export function isAdminProtectedPath(pathname) {
   if (pathname === '/api/gateway/session' || pathname === '/api/gateway/login') return false;
@@ -24,6 +26,7 @@ export function isAdminProtectedPath(pathname) {
   if (pathname === '/kernels' || pathname.startsWith('/kernels/')) return true;
   if (pathname === '/runtimes' || pathname.startsWith('/runtimes/')) return true;
   if (pathname === '/providers' || pathname.startsWith('/providers/')) return true;
+  if (SPA_VIEW_PATHS.has(pathname)) return true;
   if (pathname === '/api/providers' || pathname.startsWith('/api/providers/')) return true;
   if (pathname === '/api/models/manage' || pathname.startsWith('/api/models/manage/')) return true;
   if (pathname === '/api/runtime' || pathname.startsWith('/api/runtime/')) return true;
@@ -76,6 +79,7 @@ function wantsNavigation(req, pathname) {
   // without an explicit Accept header is still treated as browser navigation.
   if (/^\/(?:admin|kernels|runtimes)\/[a-z0-9-]+\/?$/.test(pathname)) return true;
   if (/^\/(?:providers|runtimes|kernels)(?:\/[a-z0-9-]+\/?)?$/.test(pathname)) return true;
+  if (SPA_VIEW_PATHS.has(pathname)) return true;
   return false;
 }
 
