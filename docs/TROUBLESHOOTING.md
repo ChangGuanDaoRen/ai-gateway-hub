@@ -91,3 +91,17 @@
 
 ### 模型搜索结果“跳回旧结果”
 - 第五轮起搜索有 280ms 防抖、递增请求序号与 AbortController；旧请求即使晚返回或被取消失败也不会覆盖最新结果。若仍异常，检查浏览器控制台是否有脚本错误，或用详情页模型筛选（局部、无网络竞态）确认。
+
+## 第六轮新增故障排查
+
+- **`INSTANCE_LOCKED`**：同一数据目录已有 Gateway 在运行。诊断行包含占用方 pid/port/cwd/acquiredAt；不要删除锁文件，先停止占用进程（`stop.cmd` 或管理 API `/api/gateway/shutdown`）。
+- **`INSTANCE_LOCK_UNRESOLVED`**：锁属主 PID 仍存活但无法验证身份（例如旧格式 `{pid,startedAt}` 或身份查询失败）。确认没有 Gateway 进程后手动移除 `data/gateway.pid` 再启动；`data/gateway.pid.stale-*` 是可恢复的陈旧锁备份，不是活动锁。
+- **`PROVIDER_OPERATION_CONFLICT`（409）**：同实例正在执行其他生命周期操作；响应含 `operationId`。在 `/api/gateway/operations` 或 `GET /api/gateway/operations/:id` 查看 `activeAction`。刷新/测试进行中会 in-flight 合并而不是 409。
+- **`STALE_REFRESH_RESPONSE`（409）**：模型刷新期间实例被更新/启停/删除或 Registry epoch 变化，旧结果被丢弃（不会复活已删模型）；重新同步即可。
+- **`gateway_shutting_down`（503）**：Gateway 正在关闭，生命周期操作与新请求被拒绝；等待现有请求排空后重新启动。
+- **`provider_overloaded`（429）/`provider_queue_timeout`（503）**：该 Provider 推理并发/排队或全局 SSE 上限触发，响应带 `Retry-After`；其他 Provider 与管理 API 不受影响。可调整 `limits.providerMaxConcurrentRequests/providerQueueMax/maxConcurrentSse`。
+- **`overloaded`（503）**：入站全局并发或管理员池达到上限（`limits.maxConcurrentRequests/maxAdminConcurrentRequests`），带 `Retry-After: 1`。
+- **`provider_address_blocked`**：出站地址为特殊用途/私网地址。官方 Provider 与普通自定义 Provider 默认拒绝私网/链路本地/元数据地址；可信私网端点需在 Provider 配置 `networkPolicy.allowPrivateAddresses: true`。
+- **`/readyz` 503**：查看 `reasons`（`not_started`/`shutting_down`/`provider_config_unreadable`/`worker_state_unreadable`）；修复配置/状态文件后恢复。
+- **刷新后操作中心空白或记录消失**：`GET /api/gateway/operations` 是权威来源；OperationManager 仅保留最近 200 条内存记录（重启清零），前端仅隐藏用户点 ✕ 忽略的条目与 10 分钟前已完成的记录。
+- **慢请求/慢头测试**：`gateway.headersTimeoutMs` 与 `requestTimeoutMs` 非零，且 `connectionsCheckingInterval` 自动对齐到头超时的一半（50ms–1000ms），慢头会在超时后被关闭/返回 408/400。

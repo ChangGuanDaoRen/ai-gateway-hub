@@ -44,3 +44,16 @@
 - **真实 `data/codearts/config.json` 未改动**：其中既有 `listen` 字段属于本地真实配置，未自动改写；若使用 CodeArts OAuth 回调，请将其中虚拟 listen 端口与 Gateway 当前端口对齐（示例/初始化脚本新默认 18787）。
 - **已脱敏提交并推送 GitHub；未创建 Release**：第三轮与窗口启停改造已按用户要求提交推送；真实账号/用量数据目录与备份保持在本地 `data/`（Git 忽略），未进入仓库；未在真实账号上发起推理请求。
 - **既有 CI 不稳定历史项**：my-agent/agent-toolkit 的既有 CI 抖动与本项目无关，仍保留。
+
+## 第六轮补充（2026-12-18/19，0.5.0）
+
+- **前端只完成模块化拆分的第一阶段**：`public/js/app.js` 仍是主要视图编排文件（约 3000 行），已拆出 `core/`（formatters、store、event-bus、poller、api-client）、`components/`（modal、toast、operation-center）、`views/`（models、overview）；视图级业务拆分（workers/providers/runtimes/详情独立 view 模块）尚未完成，未引入框架。
+- **模型批量操作仅覆盖启用/禁用与导出**：批量别名修改、按能力/协议批量筛选后的批量操作、虚拟滚动（当前为 20 条/页分页）未实现。
+- **OperationManager 为内存记录**：重启后历史操作记录清空（浏览器刷新可恢复当前运行中/近期记录）；未持久化操作审计日志或接入外部 TSDB/OTel。
+- **DNS Rebinding 防护边界**：`enforceOutboundPolicy` 在请求前对主机名做一次 DNS 解析并检查所有地址、禁止自动重定向、并拒绝 URL 中嵌入凭据；Node 内置 fetch 不支持注入自定义 lookup，未做到解析地址与连接地址强绑定，不能宣称完全消除 DNS rebinding。DNS 查询失败时交由 HTTP 客户端正常报网络错误（离线/测试环境的 mock fetch 行为保持不变）。
+- **SSRF 测试仅覆盖 URL 语法/特殊地址/IPv4/IPv6 分类与可控 lookup 结果**，未在真实外网 DNS 或企业内网环境实测。
+- **真实云 API / 真实 Runtime / 真实内核账号仍全部未用真实凭据或二进制验证**；本轮所有新增自动化均为 Mock/fixture/真实子进程（锁）与真实 Chrome（E2E）。
+- **压力测试为单次短时本机 Mock 运行**（约 400+ 请求，见 `docs/STRESS_REPORT.md`）；未做长时间浸泡、内存曲线、真实代理/TLS 延迟或跨进程同时压测；进程内与客户端同进程内存增量不能等同于服务端泄漏结论。
+- **启动过程仍会等待自动启动源**：`Gateway.start()` 保留等待 `_startAutoSources()` 以兼容既有行为；模型发现对 `/v1/models` 与推理请求的阻塞已解除，但"启动时完全异步初始化模型目录"仅以定时后台刷新 + 显式触发实现，未把 auto-start 本身改为完全后台。
+- **单实例锁基于本机文件系统原子 `O_EXCL`/rename**：适用于本机单数据目录；网络共享文件系统或跨主机并发不在保证范围。
+- **第六轮改动尚未提交/推送**（按本轮要求不自行 `git push`、不创建 Release）；工作区修改与新增文件等待用户决定。

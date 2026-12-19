@@ -89,3 +89,11 @@
 - `tests/api/process-lifecycle.test.mjs`：新增关闭期间 503 `gateway_shutting_down`、关闭超时强关 SSE 并安全清理托管子进程且幂等。
 - `tests/api/auth.test.mjs`：新增 `migrate-admin-password.mjs --apply` 只改密码、备份、保留字段、无效 JSON 不覆盖、不输出密钥。
 - `tests/e2e/ui.e2e.test.mjs`：新增第二个 E2E 场景（Modal 焦点/inert、搜索竞态、详情输入保持、刷新真实性、操作失败/部分失败/取消、运行中托管配置保护、移动端抽屉、1920/1440/1024/768/390 视口）。
+
+## 第六轮新增测试计划（已执行）
+
+- `tests/api/instance-lock.test.mjs`（7）：真实 Node 子进程争抢同一数据目录、不同端口/`--port 0`、锁文件字节不变、优雅关闭释放、SIGKILL 后陈旧锁恢复、端口冲突失败不遗留锁、不可读/旧格式锁拒绝、PID 重用判定、并发启动仅一成功。
+- `tests/api/lifecycle-coordinator.test.mjs`（11）：状态机合法/非法迁移；同资源冲突、跨资源并行、嵌套调用；idempotency/coalesce/shutdown；诚实取消（忽略取消仍 succeeded）；deadline；desiredState 持久化与显式停止不自动重启；有限自动恢复预算；start/stop/update/delete 冲突；revision 栅栏丢弃旧刷新；Registry epoch tombstone/别名保留；WorkerManager 协调。
+- `tests/api/resilience-observability.test.mjs`（10）：调度器并发/去重/队列上限/手动优先/永久错误/429 Retry-After/预算；发现不阻塞 `/v1/models` 与推理；失败保留 stale 目录且不对外可用；每 Provider 过载 429+Retry-After 与管理 API 独立；推理闸队列超时与 SSE 上限；入站超时/慢头/并发上限/requestId/readyz/metrics；Operation API；出站网络策略（IPv4/IPv6/DNS/特殊地址/私网 opt-in）；日志与记录脱敏/标签基数；AdaptivePoller 行为。
+- `tests/e2e/ui.e2e.test.mjs` 第 3 场景（真实 Chrome/CDP）：命令面板 Ctrl+K 与输入框不抢快捷键、刷新后服务端操作恢复/忽略、模型目录分页（20/页）、全选与批量禁用确认弹窗、导出、生命周期字段、390px 无横向溢出、零页面异常。
+- `tests/stress/stress.mjs`（`npm run test:stress`）：本机 Mock 上游混合压力（非流式/SSE/管理并发/故障隔离/刷新突发/关闭排空），结果见 `docs/STRESS_REPORT.md`。

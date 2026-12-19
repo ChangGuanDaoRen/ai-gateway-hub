@@ -352,3 +352,15 @@ npm run test:e2e   :: 真实 Chrome headless（CDP）浏览器端到端测试
 3. 替换源码并重新应用 `patches/` 中对应 patch（CodeArts `--stdio-worker` + `codearts2api-sso.patch`；Trae OAuth 回调）。
 4. `npm run build:codearts` 重新构建 CodeArts Worker。
 5. 启动 Gateway，检查首页/SSO/模型/详情页/测试（`npm test`）。不要覆盖 `data/` 中账号数据。
+
+## 第六轮：控制面、状态机、可观测性与模块化
+
+- **单实例锁**：`data/gateway.pid`（可由 `storage.lockFile` 或 `--lock-file` 指定）现在是原子独占创建的数据目录锁，owner 含 PID/创建时间/可执行路径/`instanceToken`/端口；只有当前 token 能释放；陈旧锁（进程死亡或 PID 重用）移到 `*.stale-*` 后安全重建，不可读/无法判定的锁拒绝覆盖。详见 `docs/ADR-ROUND6.md`、`docs/STATE_MACHINES.md`。
+- **统一生命周期协调器**：所有 Worker/Provider/Runtime 生命周期操作经 `LifecycleCoordinator`（同资源互斥 `409 PROVIDER_OPERATION_CONFLICT`，刷新/测试 in-flight 合并，跨资源并行，`idempotencyKey` 重放，deadline，诚实取消，shutdown 拒绝）。Provider 摘要新增 `desiredState`（持久化）、`observedState`、`healthState`、`reconciliationState`、`revision`、`lastOperation`、`activeOperation`。
+- **revision/epoch 栅栏**：模型刷新结果提交前校验实例 revision 与 Registry epoch，旧响应不会覆盖更新/删除后的状态；`removeProvider` 递增 epoch 作为 tombstone。
+- **推理与模型发现解耦**：`/v1/models` 与推理不再等待 `ensureModelsFresh()`；后台 bounded `ModelRefreshScheduler`（全局并发、每来源去重、队列上限、手动优先、永久错误停止、429 Retry-After、退避+重试预算）。推理按 Provider 并发闸隔离（`provider_overloaded` 429 + Retry-After；SSE 上限 503），管理 API 有独立并发池。
+- **HTTP 加固**：`gateway.requestTimeoutMs`（默认 30000，非零）、`headersTimeoutMs`、`keepAliveTimeoutMs`、`maxHeadersCount`、`maxRequestsPerSocket`、`maxConcurrentRequests`、`maxAdminConcurrentRequests`、`maxConcurrentSse`；出站网络策略（`network-policy.mjs`）校验 scheme/凭据/特殊 IP 与 DNS 解析结果，私网端点需 `networkPolicy.allowPrivateAddresses: true`，Loopback 测试/Runtime 继续允许，禁止自动跟随重定向。
+- **服务端 Operation Center 与可观测性**：`/api/gateway/operations`（列表/详情/取消/白名单分派）、`/api/gateway/metrics`、`/readyz`（存活用精简 `/healthz`）；每请求 `x-request-id`，日志与操作记录脱敏，指标标签基数有界（`_docs/OBSERVABILITY.md`）。
+- **前端 ES Modules**：`public/js/{core,components,views}`（formatters、store、event-bus、poller、api-client、toast、modal、operation-center、views/models、views/overview），自适应轮询（活动 2s / 空闲 5s / 失败退避 / 隐藏暂停 / 恢复立即同步）、服务端操作中心刷新恢复、模型目录分页/全选/批量启停/导出、Ctrl+K 命令面板、总览“需要处理”异常列表、生命周期状态字段展示。
+- **测试**：`npm test` 133/133；`npm run test:e2e` 3/3（第三场景覆盖命令面板、服务端操作恢复、模型分页/批量、390px）；`npm run test:stress` 输出见 `docs/STRESS_REPORT.md`。
+- 版本 `0.5.0`。

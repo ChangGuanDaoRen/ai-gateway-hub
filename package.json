@@ -1,6 +1,6 @@
 {
   "name": "ai-gateway-hub",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
   "description": "Single-port local AI gateway hub: unified SSO, kernel stdio workers, official cloud providers and local model runtimes",
@@ -15,6 +15,7 @@
     "build:codearts": "node scripts/build-codearts-worker.mjs",
     "migrate:secrets": "node scripts/migrate-secrets.mjs",
     "migrate:admin-password": "node scripts/migrate-admin-password.mjs",
-    "test:e2e": "node --test --test-concurrency=1 tests/e2e/*.test.mjs"
+    "test:e2e": "node --test --test-concurrency=1 tests/e2e/*.test.mjs",
+    "test:stress": "node tests/stress/stress.mjs"
   }
 }

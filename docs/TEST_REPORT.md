@@ -1,5 +1,19 @@
 # 测试报告
 
+
+
+## 第六轮测试结果（2026-12-19，版本 0.5.0）
+
+- `npm test`：**133 tests / 133 pass / 0 fail / 0 skipped**（约 158 秒；`--test-concurrency=1`）。
+- `npm run test:e2e`：**3 tests / 3 pass / 0 fail / 0 skipped**（约 60 秒；真实 Chrome headless/CDP；新增第三场景：命令面板、服务端操作恢复、模型分页/批量、390px 无溢出）。
+- 新增测试文件：`tests/api/instance-lock.test.mjs`（7）、`tests/api/lifecycle-coordinator.test.mjs`（11）、`tests/api/resilience-observability.test.mjs`（10）；`tests/e2e/ui.e2e.test.mjs` 增加第 3 个场景。
+- `npm run test:stress`：实跑结果见 `docs/STRESS_REPORT.md`（单次短时 Mock：非流式 240 请求 p50/p95/p99=45/134/197ms；SSE 48 请求 p50/p95/p99=87/102/102ms，全部完整；混合 120 请求 p99=46ms；故障隔离 15/15 失败仅限故障 Provider，健康 Provider 全部成功；关闭排空 10/10 在途请求完成）。
+- 以上自动化与压力测试均为 Mock 上游/本地 fixture/真实子进程锁测试，不代表真实云 API、真实本地 Runtime 二进制或真实内核账号推理已经验证；边界见 `docs/INCOMPLETE.md`。
+
+### 第六轮改动文件（摘要）
+
+- 新增：`src/process/instance-lock.mjs`、`src/providers/state-machine.mjs`、`src/providers/lifecycle-coordinator.mjs`、`src/providers/network-policy.mjs`、`src/routing/refresh-scheduler.mjs`、`src/server/concurrency.mjs`、`src/server/operation-manager.mjs`、`src/observability/metrics.mjs`、`public/js/core/*`、`public/js/components/*`、`public/js/views/*`、`tests/api/instance-lock.test.mjs`、`tests/api/lifecycle-coordinator.test.mjs`、`tests/api/resilience-observability.test.mjs`、`tests/stress/stress.mjs`、`docs/AUDIT_ROUND6.md`、`docs/ADR-ROUND6.md`、`docs/STATE_MACHINES.md`、`docs/OBSERVABILITY.md`、`docs/STRESS_REPORT.md`。
+- 修改：`server.mjs`、`src/server/config.mjs`、`src/server/gateway.mjs`、`src/server/router.mjs`、`src/server/api-router.mjs`、`src/server/provider-router.mjs`、`src/providers/provider-config.mjs`、`src/providers/provider-manager.mjs`、`src/providers/http-client.mjs`、`src/providers/cloud/openai-compatible.mjs`、`src/routing/model-registry.mjs`、`src/workers/base-worker.mjs`、`src/workers/worker-manager.mjs`、`public/js/app.js`、`public/index.html`、`public/css/app.css`、`package.json` 及本报告/README/ARCHITECTURE/TEST_PLAN/TROUBLESHOOTING/INCOMPLETE 等文档。
 日期：2026-12-18（第五轮完成后）
 环境：Windows 10 LTSC 19044 x64；Node v26.13.1；Python 3.13.17；Go 1.27.4；Chrome 159（headless/CDP）；项目根 `C:\tools\ai-gateway-hub`。
 

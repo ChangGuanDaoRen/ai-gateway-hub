@@ -167,3 +167,13 @@ Node.js 26 Gateway（server.mjs / src/server/*）
 - **统一 Modal Controller**：焦点进入、Tab/Shift+Tab 循环、Esc 策略关闭、背景 `inert`、焦点栈与恢复、危险操作统一确认弹窗（对象名/ID/影响范围/确认前重查状态）；移动端抽屉键盘与焦点管理。
 - **详情局部更新**：编辑/焦点/脏状态期间仅更新状态/健康/PID/错误/时间字段，不重建 DOM，保留输入、光标、滚动、筛选与展开状态；日志独立刷新保留滚动。
 - **管理员密码迁移**：`scripts/migrate-admin-password.mjs`（`npm run migrate:admin-password -- --apply`）显式设置 `adminPassword='admin'`，只改该字段、先备份、严格校验、临时文件校验+原子替换、失败保留原文件、不输出密钥；`init-local.mjs` 不重置已有密码。
+
+## 5.8 第六轮：控制面升级
+
+- **数据目录单实例锁**（`src/process/instance-lock.mjs`）：`server.mjs` 在创建 Gateway 前用 `O_EXCL` 写 owner 锁（`data/gateway.pid`，含 pid/instanceToken/cwd/processCreatedAt/processExe/port）；启动失败与退出只按 token 释放；陈旧锁移到 `*.stale-*`；不可读/无法判定拒绝启动。
+- **Lifecycle Coordinator**（`src/providers/lifecycle-coordinator.mjs`）：keyed lock（`provider:<id>` / `worker:<id>`）+ `AsyncLocalStorage` 重入、idempotencyKey 重放、coalesce 去重、deadline、诚实取消、shutdown 拒绝、有界操作记录；`WorkerManager` 与 `ProviderManager` 全部生命周期方法接入。状态机表与 desired/observed 分离见 `docs/STATE_MACHINES.md`。
+- **异步栅栏**：`ProviderManager._assertRefreshFence`（entry 身份、revision、enabled）+ `ModelRegistry` epoch/fence（`syncProvider/syncWorker/markProviderUnavailable` 接受 `{epoch,fence}`；`removeProvider` 递增 epoch 并清空）。Registry 持久化改用 `atomicWriteJsonFile`（临时文件+校验+备份）。
+- **后台刷新调度与推理隔离**：`src/routing/refresh-scheduler.mjs`（`maxConcurrent/modelRefreshQueueMax/retryBudget`、`classifyRefreshError`、重试状态）；`Gateway.scheduleBackgroundModelRefresh()` 依据 TTL/失败恢复与 `ProviderManager._canAutoRefresh` 选定候选并在后台调度；`/v1/models` 与 `/v1/*` 立即使用当前 Registry 快照。`src/server/concurrency.mjs` 的 `InferenceGate` 按 Provider 限制并发与 SSE、排队超时，超载 `provider_overloaded`/`provider_queue_timeout`。
+- **HTTP 加固**：`Gateway.start()` 设置非零 `requestTimeout/headersTimeout/keepAliveTimeout/maxHeadersCount/maxRequestsPerSocket/connectionsCheckingInterval`；入站计数区分全局与管理员池；每请求 `x-request-id` 与 HTTP 指标；`/healthz` 精简、`/readyz` 按启动/关闭/配置可读性判定。出站 `src/providers/network-policy.mjs` 在每次 `listModels/testConnection/invoke` 前执行（`ProviderManager._enforceNetwork`）。
+- **Operation Manager & Metrics**：`src/server/operation-manager.mjs` 与协调器共享；`src/observability/metrics.mjs` 有界标签计数器/仪表/直方图；端点见 `docs/OBSERVABILITY.md`。
+- **前端模块化**：`public/js/app.js` 迁移为 ES Module 入口，拆分 `public/js/core/*`、`public/js/components/*`、`public/js/views/*`；`router.mjs` 提供 `/js/*` 与 `/css/*` 静态模块；新增 AdaptivePoller、服务端操作中心、模型分页/批量/导出、命令面板与总览异常列表。
