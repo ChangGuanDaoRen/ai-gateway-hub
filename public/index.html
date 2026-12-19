@@ -108,6 +108,7 @@
             <div class="page-actions"><button class="btn" id="btn-refresh-all" type="button"><svg class="ico" aria-hidden="true"><use href="#i-refresh"/></svg>刷新状态</button></div>
           </div>
           <div class="kpi-grid" id="overview-stats"></div>
+          <section class="card overview-anomalies-card"><h2>需要处理</h2><div id="overview-anomalies" class="anomaly-list" aria-live="polite"></div></section>
           <div class="section-title"><h2>来源实例</h2><span class="hint" id="overview-source-hint">每个实例独立生命周期</span></div>
           <div class="card-grid" id="overview-sources"></div>
           <div class="two-col">
@@ -154,7 +155,16 @@
             <label class="filter-field"><span>能力</span><select id="model-capability"><option value="">能力（全部）</option><option value="reasoning:true">reasoning=true</option><option value="vision:true">vision=true</option><option value="tools:true">tools=true</option><option value="reasoning:false">reasoning=false</option><option value="vision:false">vision=false</option><option value="tools:false">tools=false</option><option value="reasoning:unknown">reasoning=unknown</option></select></label>
           </div>
           <div id="model-summary" class="muted small model-summary"></div>
-          <div class="table-wrap"><table class="data-table"><thead><tr><th>公开模型 ID</th><th>显示别名</th><th>来源实例</th><th>类型 / 厂商</th><th>原始模型 ID</th><th>协议</th><th>能力</th><th>状态 / 最近同步</th><th>元数据来源</th><th>操作</th></tr></thead><tbody id="model-rows"></tbody></table></div>
+          <div class="model-toolbar">
+            <span id="model-bulk-info" class="muted small">未选择模型</span>
+            <div class="inline-actions">
+              <button class="btn small" type="button" id="btn-model-bulk-enable" data-model-bulk="enable">批量启用</button>
+              <button class="btn small" type="button" id="btn-model-bulk-disable" data-model-bulk="disable">批量禁用</button>
+              <button class="btn small" type="button" id="btn-export-models" data-model-export>导出筛选结果</button>
+            </div>
+          </div>
+          <div class="table-wrap"><table class="data-table"><thead><tr><th><input type="checkbox" id="model-select-all" aria-label="选择当前页全部模型"></th><th>公开模型 ID</th><th>显示别名</th><th>来源实例</th><th>类型 / 厂商</th><th>原始模型 ID</th><th>协议</th><th>能力</th><th>状态 / 最近同步</th><th>元数据来源</th><th>操作</th></tr></thead><tbody id="model-rows"></tbody></table></div>
+          <div id="model-pager" class="model-pager"></div>
         </section>
 
         <section class="view" data-panel="api" id="tab-api">
@@ -304,7 +314,16 @@
     </div>
   </div>
 
+  <div class="modal hidden" id="command-palette" role="dialog" aria-modal="true" aria-labelledby="command-palette-title">
+    <div class="modal-box command-box">
+      <h3 id="command-palette-title">命令面板</h3>
+      <label class="field"><span class="sr-only">搜索命令、实例或模型</span><input id="command-input" type="search" placeholder="搜索 Worker / Provider / Runtime / 模型 / 页面，或执行刷新（Ctrl+K）" autocomplete="off"></label>
+      <div id="command-results" class="command-results" role="listbox" aria-label="命令结果"></div>
+      <p class="hint small">Ctrl+K 打开/关闭 · ↑/↓ 选择 · Enter 执行 · Esc 关闭</p>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
-  <script src="/js/app.js"></script>
+  <script type="module" src="/js/app.js"></script>
 </body>
 </html>

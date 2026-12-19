@@ -1,5 +1,13 @@
-(() => {
-  'use strict';
+import { escapeHtml, escapeAttr, formatTime, formatDuration, formatRetry, errorCodeOf, errorIsPartialFailure, errorText, errorHintFor } from './core/formatters.js';
+import { createStore } from './core/store.js';
+import { EventBus } from './core/event-bus.js';
+import { AdaptivePoller } from './core/poller.js';
+import { ApiClient } from './core/api-client.js';
+import { createToast } from './components/toast.js';
+import { getFocusable, setInert } from './components/modal.js';
+import { paginate, modelRowHtml, pagerHtml } from './views/models.js';
+import { collectAnomalies } from './views/overview.js';
+import { OP_ACTION_NAMES, OP_STATUS_LABEL, opActionName, serverOperationToView } from './components/operation-center.js';
 
   const $ = (id) => document.getElementById(id);
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
@@ -7,7 +15,7 @@
   const THEMES = ['light', 'dark', 'classic'];
   const THEME_LABELS = { light: '浅色', dark: '深色', classic: '暖色' };
 
-  const state = {
+  const initialAppState = {
     authenticated: false,
     csrfToken: '',
     presets: [],
@@ -61,132 +69,33 @@
     promptTrigger: null,
     confirmTrigger: null,
     lastClickTrigger: null,
+    serverOperations: [],
+    serverOpsError: null,
+    dismissedOps: new Set(),
+    modelPage: 1,
+    modelPageSize: 20,
+    selectedModels: new Set(),
+    commandPaletteIndex: 0,
+    commandPaletteResults: [],
   };
+  const store = createStore(initialAppState);
+  const state = store.state;
+  const bus = new EventBus();
   const modalStack = [];
   let mobileSidebarLastFocus = null;
 
-  function escapeHtml(value) {
-    return String(value ?? '').replace(/[&<>"']/g, (c) => ({
-      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
-    }[c]));
-  }
-  function escapeAttr(value) { return escapeHtml(value); }
+  const toast = createToast(() => $('toast'));
+  function showToast(message, isError = false) { toast.show(message, isError); }
 
-  function formatTime(value) {
-    if (!value) return '—';
-    const d = new Date(value);
-    if (Number.isNaN(d.getTime())) return String(value);
-    const pad = (n) => String(n).padStart(2, '0');
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-  }
-  function formatDuration(ms) {
-    if (!Number.isFinite(ms) || ms < 0) return '0s';
-    if (ms < 1000) return `${Math.round(ms)}ms`;
-    if (ms < 60000) return `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)}s`;
-    const m = Math.floor(ms / 60000);
-    const s = Math.round((ms % 60000) / 1000);
-    return `${m}m ${s}s`;
-  }
-  function formatRetry(nextRetryAt) {
-    if (!nextRetryAt) return '';
-    const t = Date.parse(nextRetryAt);
-    if (!Number.isFinite(t)) return '';
-    const diff = t - Date.now();
-    if (diff <= 0) return '已到达自动重试时间';
-    return `约 ${Math.max(1, Math.ceil(diff / 1000))} 秒后`;
-  }
-  function errorCodeOf(err) {
-    if (!err) return null;
-    if (typeof err === 'string') return null;
-    return err.code || err.data?.error?.code || null;
-  }
-  function errorIsPartialFailure(err, data = null) {
-    const code = errorCodeOf(err) || data?.error?.code || '';
-    if (err?.partialFailure || data?.partialFailure) return true;
-    if (/_PARTIAL_FAILURE$/.test(code)) return true;
-    const msg = String(err?.message || data?.error?.message || '');
-    return /partial_failure/i.test(msg);
-  }
-  function errorText(err) {
-    if (!err) return '未知错误';
-    const code = errorCodeOf(err);
-    const prefix = code ? `${code}：` : '';
-    return `${prefix}${err.message || String(err)}`;
-  }
-  const ERROR_HINTS = {
-    RUNTIME_STOP_REQUIRED: '该 Runtime 的 Gateway 自有托管进程仍在运行。请先停止托管进程，再修改启动配置或停用/删除。',
-    RUNTIME_STOP_FAILED: '自有托管进程停止失败，可能仍在运行或等待清理。请检查托管状态与 PID，确认后再重试。',
-    RUNTIME_TRANSACTION_PARTIAL_FAILURE: '配置或托管进程补偿未完成。请检查 PID、cleanupPending 与配置后按实际状态处理，不要反复保存覆盖。',
-    PROVIDER_TRANSACTION_PARTIAL_FAILURE: '跨文件回滚失败。请检查 config/gateway.json 对应的 Provider 配置与加密密钥库备份后再操作。',
-    PROVIDER_CONFIG_WRITE_FAILED: '配置写入失败，已尽量回滚。请检查数据目录权限、磁盘空间与备份后重试。',
-    SECRET_PERSIST_FAILED: '密钥库写入失败，原密钥保持不变。请检查密钥库文件权限与系统加密环境后重试。',
-    PROVIDER_OPERATION_CONFLICT: '该实例正在执行其他生命周期操作。请等待当前操作完成，再发起更新或删除。',
-    RUNTIME_PROCESS_BUSY: '仍存在待清理的托管进程或启动中的操作。请确认旧 PID 已退出后再试。',
-    RUNTIME_PROCESS_NOT_OWNED: '该进程不是 Gateway 创建并可验证身份的自有进程，Gateway 不会停止它；请手动管理外部 Runtime。',
-    RUNTIME_PORT_IN_USE: '目标端口已被占用。请先关闭占用端口的进程或修改 Runtime 地址。',
-    PROVIDER_NOT_FOUND: '实例不存在或已被删除，请刷新列表。',
-    PROVIDER_KEY_MISSING: '密钥引用未配置。请重新填写 API Key 或修正密钥引用。',
-  };
-  function errorHintFor(code) {
-    return code ? (ERROR_HINTS[code] || null) : null;
-  }
-
-  function showToast(message, isError = false) {
-    const el = $('toast');
-    if (!el) return;
-    el.textContent = message;
-    el.classList.toggle('is-error', Boolean(isError));
-    el.classList.remove('hidden');
-    clearTimeout(el._timer);
-    el._timer = setTimeout(() => el.classList.add('hidden'), 4600);
-  }
-
-  async function api(reqPath, opts = {}) {
-    const method = String(opts.method || 'GET').toUpperCase();
-    const headers = { ...(opts.headers || {}) };
-    let body = opts.body;
-    if (body && typeof body === 'object' && !(body instanceof FormData) && !(body instanceof Blob)) {
-      if (!headers['content-type'] && !headers['Content-Type']) headers['content-type'] = 'application/json';
-      body = JSON.stringify(body);
-    } else if (method === 'POST' && body === undefined) {
-      body = '{}';
-    }
-    if (method !== 'GET' && method !== 'HEAD' && state.csrfToken && !headers['X-AIGW-CSRF']) {
-      headers['X-AIGW-CSRF'] = state.csrfToken;
-    }
-    let res;
-    try {
-      res = await fetch(reqPath, { ...opts, method, headers, body, credentials: 'same-origin', cache: 'no-store' });
-    } catch (err) {
-      if (err?.name === 'AbortError') {
-        const e = new Error('已取消客户端等待');
-        e.code = 'client_cancelled';
-        e.cancelled = true;
-        throw e;
-      }
-      const e = new Error('无法连接 Gateway 服务');
-      e.code = 'network_error';
-      throw e;
-    }
-    const text = await res.text();
-    let data = null;
-    try { data = text ? JSON.parse(text) : null; } catch { data = { raw: text }; }
-    if (!res.ok) {
-      const msg = data?.error?.message || `HTTP ${res.status}`;
-      const err = new Error(msg);
-      err.status = res.status;
-      err.code = data?.error?.code || 'http_error';
-      err.data = data;
-      err.partialFailure = errorIsPartialFailure(err, data);
-      if (res.status === 401 && reqPath !== '/api/gateway/session' && reqPath !== '/api/gateway/login') {
-        state.authenticated = false;
-        state.csrfToken = '';
-        location.href = `/login?returnTo=${encodeURIComponent(location.pathname + location.search)}`;
-      }
-      throw err;
-    }
-    return data;
-  }
+  const apiClient = new ApiClient({
+    getCsrf: () => state.csrfToken,
+    onUnauthorized: () => {
+      state.authenticated = false;
+      state.csrfToken = '';
+      location.href = `/login?returnTo=${encodeURIComponent(location.pathname + location.search)}`;
+    },
+  });
+  const api = (reqPath, opts = {}) => apiClient.request(reqPath, opts);
 
   function captureOpener(excludeEl = null) {
     const active = document.activeElement;
@@ -198,24 +107,6 @@
   }
 
   // ---------------- Modal controller / focus management ----------------
-  function getFocusable(root) {
-    if (!root) return [];
-    return $$('a[href], button, input, select, textarea, [tabindex], [contenteditable="true"]', root)
-      .filter((el) => !el.disabled && el.tabIndex !== -1 && !el.hidden
-        && el.getClientRects().length > 0
-        && getComputedStyle(el).visibility !== 'hidden'
-        && getComputedStyle(el).display !== 'none');
-  }
-  function setInert(el, on) {
-    if (!el) return;
-    if (on) {
-      el.setAttribute('inert', '');
-      try { el.inert = true; } catch {}
-    } else {
-      el.removeAttribute('inert');
-      try { el.inert = false; } catch {}
-    }
-  }
   function isMobileSidebarOpen() {
     const shell = $('app-shell');
     return Boolean(shell && window.innerWidth <= 900 && shell.classList.contains('sidebar-open'));
@@ -465,19 +356,6 @@
   }
 
   // ---------------- Operation Center ----------------
-  const OP_ACTION_NAMES = {
-    start: '启动', stop: '停止', restart: '重启', 'refresh-models': '同步模型', refresh: '同步模型',
-    test: '测试连接', enable: '启用', disable: '停用', connect: '连接', disconnect: '断开连接',
-    'host-start': '启动托管进程', 'host-stop': '停止托管进程', 'auto-start': '自动启动/连接',
-    delete: '删除实例', 'add-model': '添加手动模型', 'remove-model': '移除手动模型', save: '保存配置',
-    toggle: '启停模型', alias: '设置模型别名', 'refresh-all': '同步全部模型',
-    'model-info': '模型信息', 'model-load': '加载模型', 'model-unload': '卸载模型',
-  };
-  const OP_STATUS_LABEL = {
-    running: '进行中', success: '成功', failed: '失败', partial_failure: '部分完成',
-    cancelled_wait: '已取消等待', pending_confirmation: '等待确认',
-  };
-  function opActionName(action) { return OP_ACTION_NAMES[action] || action || '操作'; }
   function beginOperation({ key, kind, id, action, label, stage = '正在准备操作', cancellable = false, instanceName = '' }) {
     const opKey = key || `${kind}:${id || 'global'}:${action || 'op'}:${++state.opCounter}`;
     const existing = state.operations.get(opKey);
@@ -543,7 +421,18 @@
     }
     return false;
   }
-  function cancelOperation(key) {
+  async function cancelOperation(key) {
+    if (String(key).startsWith('server:')) {
+      const opId = String(key).slice('server:'.length);
+      try {
+        const res = await api(`/api/gateway/operations/${encodeURIComponent(opId)}/cancel`, { method: 'POST', body: {} });
+        showToast(res?.status === 'cancelling' ? '已向服务端发送取消请求（等待操作确认）' : '取消请求已接受');
+      } catch (err) {
+        showToast(`无法取消：${errorText(err)}`, true);
+      }
+      await loadServerOperations().catch(() => {});
+      return;
+    }
     const op = state.operations.get(key);
     if (!op || op.status !== 'running' || !op.cancellable || !op.controller) return;
     op.cancelled = true;
@@ -552,6 +441,11 @@
     renderOperationCenter();
   }
   function dismissOperation(key) {
+    if (String(key).startsWith('server:')) {
+      state.dismissedOps.add(key);
+      renderOperationCenter();
+      return;
+    }
     const op = state.operations.get(key);
     if (op && op.status !== 'running') {
       state.operations.delete(key);
@@ -565,16 +459,44 @@
     if (op.kind === 'runtime') return `/runtimes/${encodeURIComponent(op.id)}/`;
     return null;
   }
+  function combinedOperations() {
+    const local = [...state.operations.values()];
+    const seen = new Set(local.map((o) => o.operationId).filter(Boolean));
+    const runtimeIds = new Set((state.runtimes || []).map((r) => r.id));
+    const server = [];
+    for (const raw of state.serverOperations || []) {
+      if (seen.has(raw.operationId)) continue;
+      const view = serverOperationToView(raw, { runtimeIds });
+      if (!view || state.dismissedOps.has(view.key)) continue;
+      // Drop finished server records older than 10 minutes to keep the UI bounded.
+      if (view.endedAt && Date.now() - view.endedAt > 10 * 60 * 1000 && !view.cancellable) continue;
+      server.push(view);
+    }
+    return [...local, ...server];
+  }
+  async function loadServerOperations() {
+    if (!state.authenticated) return { ok: false, error: null };
+    try {
+      const data = await api('/api/gateway/operations?limit=80');
+      state.serverOperations = data.operations || [];
+      state.serverOpsError = null;
+      renderOperationCenter();
+      return { ok: true, error: null };
+    } catch (err) {
+      state.serverOpsError = err;
+      return { ok: false, error: err };
+    }
+  }
   function renderOperationCenter() {
     const root = $('operation-center');
     if (!root) return;
-    const ops = [...state.operations.values()].sort((a, b) => {
+    const ops = combinedOperations().sort((a, b) => {
       const ar = a.status === 'running' ? 1 : 0;
       const br = b.status === 'running' ? 1 : 0;
       if (ar !== br) return br - ar;
       return (b.endedAt || b.startedAt) - (a.endedAt || a.startedAt);
     });
-    if (!ops.length) {
+    if (!ops.length && !state.serverOpsError) {
       root.hidden = true;
       root.innerHTML = '';
       return;
@@ -582,30 +504,32 @@
     const active = ops.filter((o) => o.status === 'running').length;
     root.hidden = false;
     root.innerHTML = `
-      <div class="op-head"><span>Operation Center</span><span>${active ? `${active} 个操作进行中 · 实际耗时` : '最近操作结果'}</span></div>
+      <div class="op-head"><span>Operation Center（服务端权威记录）</span><span>${active ? `${active} 个操作进行中 · 实际耗时` : '最近操作结果'} · <button class="btn small" type="button" data-op-refresh>刷新任务</button></span></div>
+      ${state.serverOpsError ? `<div class="op-hint">读取服务端操作失败：${escapeHtml(errorText(state.serverOpsError))}</div>` : ''}
       <div class="op-list">${ops.map((op) => {
         const running = op.status === 'running';
         const tone = op.status === 'success' ? 'is-success'
           : op.status === 'failed' ? 'is-failed'
             : op.status === 'partial_failure' ? 'is-partial'
               : op.status === 'cancelled_wait' ? 'is-cancelled'
-                : op.status === 'pending_confirmation' ? 'is-pending' : 'is-running';
+                : op.status === 'cancelled' ? 'is-cancelled'
+                  : op.status === 'pending_confirmation' ? 'is-pending' : 'is-running';
         const statusLabel = OP_STATUS_LABEL[op.status] || op.status;
         const resultLine = running
           ? ''
           : `<div class="op-result">${escapeHtml(op.status === 'success' ? (op.resultText || '成功') : (op.error || op.resultText || statusLabel))}</div>`;
         const hintLine = !running && op.hint ? `<div class="op-hint">建议：${escapeHtml(op.hint)}</div>` : '';
         const path = operationDetailPath(op);
-        return `<div class="op-item ${tone}" data-status="${escapeAttr(op.status)}" data-op-key="${escapeAttr(op.key)}">
+        return `<div class="op-item ${tone}" data-status="${escapeAttr(op.status)}" data-op-key="${escapeAttr(op.key)}"${op.server ? ' data-op-server="1"' : ''}>
           ${running ? '<span class="op-spinner" aria-hidden="true"></span>' : '<span class="op-dot" aria-hidden="true"></span>'}
           <div class="op-main">
             <div class="op-title"><span class="op-name">${escapeHtml(op.label || opActionName(op.action))}</span> <span class="op-tag">${escapeHtml(statusLabel)}</span></div>
-            <div class="op-detail">实例：${escapeHtml(op.instanceName || op.id || '系统')}${op.id ? `（${escapeHtml(op.id)}）` : ''} · 操作：${escapeHtml(opActionName(op.action))} · 阶段：${escapeHtml(op.stage || '—')}</div>
+            <div class="op-detail">实例：${escapeHtml(op.instanceName || op.id || '系统')}${op.id ? `（${escapeHtml(op.id)}）` : ''} · 操作：${escapeHtml(opActionName(op.action))} · 阶段：${escapeHtml(op.stage || '—')}${op.server ? ` · 服务端状态：${escapeHtml(op.serverStatus || '')}` : ''}</div>
             ${resultLine}${hintLine}
           </div>
           <span class="op-time" data-op-elapsed="${escapeAttr(op.key)}">${formatDuration((op.endedAt || Date.now()) - op.startedAt)}</span>
           <div class="inline-actions op-actions">
-            ${running && op.cancellable ? `<button class="btn small" type="button" data-op-cancel="${escapeAttr(op.key)}" title="取消客户端等待；服务端操作可能继续完成">取消等待</button>` : ''}
+            ${running && op.cancellable ? `<button class="btn small" type="button" data-op-cancel="${escapeAttr(op.key)}" title="取消服务端操作（只有操作确认中止才算已取消）">取消</button>` : ''}
             ${path ? `<button class="btn small" type="button" data-op-open="${escapeAttr(path)}" title="打开实例详情">详情</button>` : ''}
             ${!running ? `<button class="icon-btn" type="button" data-op-dismiss="${escapeAttr(op.key)}" title="忽略此结果" aria-label="忽略此结果">✕</button>` : ''}
           </div>
@@ -614,8 +538,9 @@
     updateOperationElapsed();
   }
   function updateOperationElapsed() {
+    const map = new Map(combinedOperations().map((o) => [o.key, o]));
     for (const el of $$('[data-op-elapsed]')) {
-      const op = state.operations.get(el.dataset.opElapsed);
+      const op = map.get(el.dataset.opElapsed);
       if (!op) continue;
       el.textContent = formatDuration((op.endedAt || Date.now()) - op.startedAt);
     }
@@ -638,6 +563,8 @@
         signal: op.controller?.signal,
         setStage: (stage) => setOperationStage(op, stage),
       });
+      if (value && typeof value === 'object' && value.operationId && op) op.operationId = value.operationId;
+      bus.emit('operation:updated', { key, stage: 'result' });
       // Some endpoints/adapters may return HTTP 200 with an explicit ok:false.
       if (value && typeof value === 'object' && Object.prototype.hasOwnProperty.call(value, 'ok') && value.ok === false) {
         const err = new Error(value.error?.message || (typeof value.error === 'string' ? value.error : '服务端返回操作失败'));
@@ -653,6 +580,7 @@
         return { ok: false, error: err, value };
       }
       finishOperation(op, 'success', { resultText: meta.successText || '完成' });
+      loadServerOperations().catch(() => {});
       return { ok: true, value };
     } catch (err) {
       if (op.cancelled || err?.name === 'AbortError' || err?.code === 'client_cancelled') {
@@ -662,6 +590,7 @@
       const partial = errorIsPartialFailure(err, err?.data);
       if (partial) err.partialFailure = true;
       finishOperation(op, partial ? 'partial_failure' : 'failed', { error: err });
+      loadServerOperations().catch(() => {});
       return { ok: false, partialFailure: partial, error: err };
     }
   }
@@ -744,15 +673,18 @@
     return el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable;
   }
   function applyStatus(data) {
-    state.status = data;
-    state.gateway = data.gateway || {};
-    state.security = data.security || {};
-    state.providerSummary = data.providerSummary || {};
-    state.configDiagnostics = data.configDiagnostics || null;
-    state.workers = data.workers || [];
-    state.providers = (data.providers || []).filter((p) => p.kind === 'cloud-api');
-    state.runtimes = data.runtimes || [];
-    state.modelsSummary = data.models || state.modelsSummary;
+    store.set({
+      status: data,
+      gateway: data.gateway || {},
+      security: data.security || {},
+      providerSummary: data.providerSummary || {},
+      configDiagnostics: data.configDiagnostics || null,
+      workers: data.workers || [],
+      providers: (data.providers || []).filter((p) => p.kind === 'cloud-api'),
+      runtimes: data.runtimes || [],
+      modelsSummary: data.models || state.modelsSummary,
+    });
+    bus.emit('status:updated', data);
   }
   async function refreshStatus({ silent = false } = {}) {
     if (!state.authenticated) {
@@ -855,6 +787,8 @@
       state.modelAbortController = null;
     }
     state.modelLoading = false;
+    state.modelPage = 1;
+    state.selectedModels.clear();
     state.modelDebounceTimer = setTimeout(() => {
       state.modelDebounceTimer = null;
       loadModels({ silent: state.modelsLoaded }).catch(() => {});
@@ -1062,6 +996,13 @@
       ...state.runtimes.map((r) => sourceOverviewCard('runtime', r)),
     ];
     sources.innerHTML = cards.length ? cards.join('') : '<div class="card" style="grid-column:1/-1"><div class="empty">尚未配置任何 Worker、官方 API 或本地 Runtime。</div></div>';
+    const anomaliesEl = $('overview-anomalies');
+    if (anomaliesEl) {
+      const anomalies = collectAnomalies(state, { formatRetry });
+      anomaliesEl.innerHTML = anomalies.length
+        ? anomalies.map((a) => `<div class="anomaly-row tone-${a.tone}"><span class="badge ${a.tone}">${a.tone === 'danger' ? '异常' : '注意'}</span><span class="anomaly-text">${escapeHtml(a.text)}</span><button class="btn small" type="button" data-nav-path="${escapeAttr(a.path)}">查看</button></div>`).join('')
+        : '<div class="empty">当前没有需要处理的异常。</div>';
+    }
   }
   function sourceOverviewCard(kind, entity) {
     const isWorker = kind === 'kernel';
@@ -1168,6 +1109,9 @@
       healthBadge(p),
       retryBadge(p),
       p.autoStart ? badge('自动启动', 'info') : badge('手动启动', 'muted'),
+      p.desiredState ? badge(`期望：${p.desiredState}`, 'muted') : '',
+      p.reconciliationState && p.reconciliationState !== 'idle' ? badge(`协调：${p.reconciliationState}`, p.reconciliationState === 'retrying' ? 'warn' : 'info', true) : '',
+      p.lastOperation?.operationId ? badge(`最近操作：${opActionName(p.lastOperation.action)} · ${p.lastOperation.status}`, 'muted') : '',
     ].filter(Boolean).join('') + (running ? '' : '');
   }
   function providerCardHtml(p) {
@@ -1230,6 +1174,9 @@
       retryBadge(r),
       r.autoStart ? badge('自动连接', 'info') : badge('手动连接', 'muted'),
       r.hosting?.enabled ? badge(`托管：${stateLabel(r.hosting.state || (r.hosting.owned ? 'running' : 'stopped'))}`, r.hosting.owned ? 'info' : 'muted', true) : badge('托管未配置', 'muted'),
+      r.desiredState ? badge(`期望：${r.desiredState}`, 'muted') : '',
+      r.reconciliationState && r.reconciliationState !== 'idle' ? badge(`协调：${r.reconciliationState}`, r.reconciliationState === 'retrying' ? 'warn' : 'info', true) : '',
+      r.lastOperation?.operationId ? badge(`最近操作：${opActionName(r.lastOperation.action)} · ${r.lastOperation.status}`, 'muted') : '',
     ].filter(Boolean).join('');
   }
   function runtimeCardHtml(r) {
@@ -1302,42 +1249,39 @@
   }
   function renderModels() {
     const rows = $('model-rows');
+    const pager = $('model-pager');
     if (!rows) return;
     populateProviderFilter();
     renderModelSummary();
     if (!state.modelsLoaded && !state.modelsError) {
-      rows.innerHTML = '<tr><td colspan="10" class="empty">读取模型目录中…</td></tr>';
+      rows.innerHTML = '<tr><td colspan="11" class="empty">读取模型目录中…</td></tr>';
+      if (pager) pager.innerHTML = '';
       return;
     }
     if (state.modelsError && !state.modelsLoaded) {
-      rows.innerHTML = `<tr><td colspan="10" class="empty is-error">读取模型目录失败：${escapeHtml(errorText(state.modelsError))}<div><button class="btn small" type="button" data-retry-models>重试</button></div></td></tr>`;
+      rows.innerHTML = `<tr><td colspan="11" class="empty is-error">读取模型目录失败：${escapeHtml(errorText(state.modelsError))}<div><button class="btn small" type="button" data-retry-models>重试</button></div></td></tr>`;
+      if (pager) pager.innerHTML = '';
       return;
     }
     if (!state.models.length) {
-      rows.innerHTML = '<tr><td colspan="10" class="empty">没有匹配的模型。请确认来源已启动/连接并同步模型，或调整筛选条件。</td></tr>';
+      rows.innerHTML = '<tr><td colspan="11" class="empty">没有匹配的模型。请确认来源已启动/连接并同步模型，或调整筛选条件。</td></tr>';
+      if (pager) pager.innerHTML = '';
       return;
     }
-    rows.innerHTML = state.models.map((m) => {
-      const disabled = m.enabled === false;
-      const available = m.available && !m.stale && !disabled;
-      const label = disabled ? '已禁用' : available ? '可用' : m.stale ? '数据过期' : '不可用';
-      const tone = disabled ? 'muted' : available ? 'ok' : m.stale ? 'warn' : 'danger';
-      return `<tr>
-        <td class="mono">${escapeHtml(m.publicModelId)}</td>
-        <td>${m.alias ? escapeHtml(m.alias) : '<span class="muted">—</span>'}</td>
-        <td>${escapeHtml(m.providerId)}</td>
-        <td>${escapeHtml(m.providerType || 'kernel-worker')}<div class="small muted">${escapeHtml(m.vendor || '—')}</div></td>
-        <td class="mono">${escapeHtml(m.rawModelId)}</td>
-        <td>${protocolBadges(m.protocols)}</td>
-        <td><div class="cap-list">${capabilityBadges(m.capabilities)}</div></td>
-        <td>${badge(label, tone, true)}<div class="small muted">${escapeHtml(formatTime(m.lastSeen))}</div></td>
-        <td>${escapeHtml(m.metadataSource || 'unknown')}</td>
-        <td><div class="inline-actions">
-          <button class="btn small" type="button" data-toggle-model="${escapeAttr(m.publicModelId)}" data-enabled="${m.enabled ? '0' : '1'}">${m.enabled ? '禁用' : '启用'}</button>
-          <button class="btn small" type="button" data-alias-model="${escapeAttr(m.publicModelId)}">别名</button>
-        </div></td>
-      </tr>`;
-    }).join('');
+    const pageSize = state.modelPageSize || 20;
+    const pg = paginate(state.models, state.modelPage, pageSize);
+    state.modelPage = pg.page;
+    const helpers = { escapeHtml, escapeAttr, badge, protocolBadges, capabilityBadges, formatTime };
+    rows.innerHTML = pg.items.map((m) => modelRowHtml(m, helpers)).join('');
+    if (pager) pager.innerHTML = pagerHtml(pg, helpers);
+    const selectAll = $('model-select-all');
+    if (selectAll) {
+      const eligible = pg.items.filter((m) => m.enabled !== false);
+      selectAll.checked = eligible.length > 0 && eligible.every((m) => state.selectedModels.has(m.publicModelId));
+      selectAll.indeterminate = eligible.some((m) => state.selectedModels.has(m.publicModelId)) && !selectAll.checked;
+    }
+    const bulkInfo = $('model-bulk-info');
+    if (bulkInfo) bulkInfo.textContent = state.selectedModels.size ? `已选 ${state.selectedModels.size} 个模型` : '未选择模型';
   }
 
   // ---------------- Events / settings ----------------
@@ -2826,10 +2770,15 @@
   }
 
   // ---------------- Login / boot / polling ----------------
+  let poller = null;
+  function stopPolling() {
+    if (poller) { poller.stop(); poller = null; }
+    if (state.pollingTimer) { clearInterval(state.pollingTimer); state.pollingTimer = null; }
+  }
   function showLoginScreen() {
     $('app-shell')?.classList.add('hidden');
     $('login-panel')?.classList.remove('hidden');
-    if (state.pollingTimer) { clearInterval(state.pollingTimer); state.pollingTimer = null; }
+    stopPolling();
   }
   function showApp() {
     $('login-panel')?.classList.add('hidden');
@@ -2840,14 +2789,25 @@
     startPolling();
   }
   function startPolling() {
-    if (state.pollingTimer) return;
-    state.pollingTimer = setInterval(async () => {
-      if (!state.authenticated || document.hidden || state.editorOpen || modalStack.length > 0) return;
-      if ($('provider-editor') && !$('provider-editor').classList.contains('hidden')) return;
-      await refreshStatus({ silent: true });
-      if (state.activeView === 'detail' && state.detailKind && state.detailId) await refreshDetailSilent();
-      updateOperationElapsed();
-    }, 5000);
+    if (poller) return;
+    poller = new AdaptivePoller({
+      idleMs: 5000,
+      activeMs: 2000,
+      maxBackoffMs: 30000,
+      isActive: () => [...state.operations.values()].some((o) => o.status === 'running')
+        || (state.serverOperations || []).some((o) => ['running', 'accepted', 'queued', 'waiting_upstream', 'reconciling', 'cancelling'].includes(o.status)),
+      tick: async () => {
+        if (!state.authenticated || state.editorOpen || modalStack.length > 0) return true;
+        if ($('provider-editor') && !$('provider-editor').classList.contains('hidden')) return true;
+        const statusRes = await refreshStatus({ silent: true });
+        if (statusRes && statusRes.ok === false && statusRes.skipped !== true) return false;
+        if (state.activeView === 'detail' && state.detailKind && state.detailId) await refreshDetailSilent();
+        await loadServerOperations().catch(() => {});
+        updateOperationElapsed();
+        return true;
+      },
+    });
+    poller.start();
   }
   async function checkSession() {
     try {
@@ -2866,6 +2826,7 @@
     try { await loadPresets(); } catch (err) { showToast(`加载预设失败：${errorText(err)}`, true); }
     await refreshStatus({ silent: false });
     await loadModels({ silent: true }).catch(() => {});
+    await loadServerOperations().catch(() => {});
     await applyRoute();
   }
   async function login(ev) {
@@ -2931,6 +2892,114 @@
     state.editorLastPresetId = newPreset.id;
     clearEditorError();
   }
+  // ---------------- Model bulk actions / export ----------------
+  async function bulkToggleModels(enable) {
+    if (!state.selectedModels.size) { showToast('请先勾选要处理的模型', true); return; }
+    const ids = [...state.selectedModels];
+    const targets = state.models.filter((m) => state.selectedModels.has(m.publicModelId));
+    const confirmed = await confirmDialog({
+      title: enable ? '批量启用模型' : '批量禁用模型',
+      message: `将修改 ${ids.length} 个模型，影响 /v1 模型列表与推理路由可用性。`,
+      details: targets.slice(0, 8).map((m) => m.publicModelId).concat(ids.length > 8 ? [`… 其余 ${ids.length - 8} 个`] : []),
+      confirmLabel: enable ? '批量启用' : '批量禁用',
+      danger: !enable,
+    });
+    if (!confirmed) return;
+    let okCount = 0; let fail = 0;
+    for (const id of ids) {
+      try {
+        await api('/api/gateway/models/toggle', { method: 'POST', body: { publicModelId: id, enabled: enable } });
+        okCount += 1;
+      } catch { fail += 1; }
+    }
+    state.selectedModels.clear();
+    showToast(`批量${enable ? '启用' : '禁用'}完成：成功 ${okCount}${fail ? `，失败 ${fail}` : ''}`, fail > 0);
+    await loadModels({ silent: true }).catch(() => {});
+  }
+  function exportFilteredModels() {
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      count: state.models.length,
+      models: state.models.map((m) => ({
+        publicModelId: m.publicModelId, rawModelId: m.rawModelId, providerId: m.providerId,
+        providerType: m.providerType, vendor: m.vendor, protocols: m.protocols,
+        capabilities: m.capabilities, enabled: m.enabled !== false, available: m.available,
+        stale: m.stale, status: m.status, alias: m.alias || null, metadataSource: m.metadataSource,
+      })),
+    };
+    try {
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `models-export-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast(`已导出 ${payload.count} 个筛选结果`);
+    } catch (err) {
+      showToast(`导出失败：${errorText(err)}`, true);
+    }
+  }
+
+  // ---------------- Command palette ----------------
+  function commandPaletteItems() {
+    const q = ($('command-input')?.value || '').trim().toLowerCase();
+    const items = [
+      { label: '前往：总览', hint: '/overview', run: () => navigate('/overview') },
+      { label: '前往：内核 Worker', hint: '/kernels', run: () => navigate('/kernels') },
+      { label: '前往：官方 API', hint: '/providers', run: () => navigate('/providers') },
+      { label: '前往：本地 Runtime', hint: '/runtimes', run: () => navigate('/runtimes') },
+      { label: '前往：模型目录', hint: '/models', run: () => navigate('/models') },
+      { label: '前往：API 接入', hint: '/api', run: () => navigate('/api') },
+      { label: '前往：日志与诊断', hint: '/logs', run: () => navigate('/logs') },
+      { label: '前往：设置', hint: '/settings', run: () => navigate('/settings') },
+      { label: '刷新状态', hint: '操作', run: () => manualRefreshData({ statusMessage: '状态已刷新' }) },
+      { label: '刷新服务端操作记录', hint: '操作', run: () => loadServerOperations().catch(() => {}) },
+    ];
+    for (const w of state.workers || []) items.push({ label: `Worker：${w.displayName || w.id}`, hint: `${w.id} · ${w.runtimeState || w.process}`, run: () => navigate(`/kernels/${encodeURIComponent(w.id)}/`) });
+    for (const p of state.providers || []) items.push({ label: `Provider：${p.displayName || p.id}`, hint: `${p.id} · ${p.observedState || p.runtimeState}`, run: () => navigate(`/providers/${encodeURIComponent(p.id)}/`) });
+    for (const r of state.runtimes || []) items.push({ label: `Runtime：${r.displayName || r.id}`, hint: `${r.id} · ${r.observedState || r.runtimeState}`, run: () => navigate(`/runtimes/${encodeURIComponent(r.id)}/`) });
+    for (const m of state.models || []) {
+      const path = m.providerType === 'local-runtime' ? `/runtimes/${encodeURIComponent(m.providerId)}/`
+        : m.providerType === 'cloud-api' ? `/providers/${encodeURIComponent(m.providerId)}/`
+          : `/kernels/${encodeURIComponent(m.providerId)}/`;
+      items.push({ label: `模型：${m.publicModelId}`, hint: m.alias ? `别名 ${m.alias}` : m.providerId, run: () => navigate(path) });
+    }
+    const filtered = q ? items.filter((it) => `${it.label} ${it.hint}`.toLowerCase().includes(q)) : items;
+    return filtered.slice(0, 30);
+  }
+  function renderCommandPalette() {
+    const box = $('command-results');
+    if (!box) return;
+    const items = commandPaletteItems();
+    state.commandPaletteResults = items;
+    if (state.commandPaletteIndex >= items.length) state.commandPaletteIndex = Math.max(0, items.length - 1);
+    box.innerHTML = items.length
+      ? items.map((it, i) => `<button type="button" class="command-item ${i === state.commandPaletteIndex ? 'is-active' : ''}" data-command-item="${i}" role="option" aria-selected="${i === state.commandPaletteIndex}"><span>${escapeHtml(it.label)}</span><span class="muted small">${escapeHtml(it.hint || '')}</span></button>`).join('')
+      : '<div class="empty">没有匹配的命令或实例。</div>';
+  }
+  function openCommandPalette() {
+    const modal = $('command-palette');
+    if (!modal) return;
+    state.commandPaletteIndex = 0;
+    showManagedModal({
+      id: 'command-palette', trigger: captureOpener(modal), initialFocus: 'command-input',
+      fallbackFocus: '#main-content', onEscape: closeCommandPalette, onBackdrop: closeCommandPalette,
+    });
+    const input = $('command-input');
+    if (input) { input.value = ''; setTimeout(() => { try { input.focus(); } catch {} }, 0); }
+    renderCommandPalette();
+  }
+  function closeCommandPalette() { hideManagedModal('command-palette'); }
+  function runCommandPaletteItem(idx) {
+    const item = state.commandPaletteResults[idx];
+    if (!item) return;
+    closeCommandPalette();
+    try { item.run(); } catch (err) { showToast(errorText(err), true); }
+  }
+
   function bindEvents() {
     document.addEventListener('click', (ev) => {
       const t = ev.target?.closest?.('button, a, [role="button"], summary');
@@ -3028,12 +3097,31 @@
       if (first && ev.target !== first) { try { first.focus({ preventScroll: true }); } catch {} }
     });
     document.addEventListener('keydown', (ev) => {
+      if ((ev.ctrlKey || ev.metaKey) && String(ev.key).toLowerCase() === 'k') {
+        const paletteOpen = modalStack.some((entry) => entry.id === 'command-palette');
+        if (!isEditingElement(ev.target) || paletteOpen) {
+          ev.preventDefault();
+          if (paletteOpen) closeCommandPalette();
+          else openCommandPalette();
+          return;
+        }
+      }
       if (handleModalKeydown(ev)) return;
       if (ev.key === 'Escape' && isMobileSidebarOpen()) {
         ev.preventDefault();
         closeMobileSidebar({ restoreFocus: true });
       }
     }, true);
+    $('command-input')?.addEventListener('input', () => { state.commandPaletteIndex = 0; renderCommandPalette(); });
+    $('command-input')?.addEventListener('keydown', (ev) => {
+      if (ev.key === 'ArrowDown') { ev.preventDefault(); state.commandPaletteIndex = Math.min(state.commandPaletteResults.length - 1, state.commandPaletteIndex + 1); renderCommandPalette(); }
+      else if (ev.key === 'ArrowUp') { ev.preventDefault(); state.commandPaletteIndex = Math.max(0, state.commandPaletteIndex - 1); renderCommandPalette(); }
+      else if (ev.key === 'Enter') { ev.preventDefault(); runCommandPaletteItem(state.commandPaletteIndex); }
+    });
+    $('command-results')?.addEventListener('click', (ev) => {
+      const item = ev.target.closest('[data-command-item]');
+      if (item) runCommandPaletteItem(Number(item.dataset.commandItem));
+    });
 
     for (const id of ['model-search', 'model-provider', 'model-type', 'model-protocol', 'model-status', 'model-capability']) {
       const el = $(id);
@@ -3120,6 +3208,21 @@
     if (toggleBtn) { toggleModel(toggleBtn.dataset.toggleModel, toggleBtn.dataset.enabled === '1'); return; }
     const aliasBtn = ev.target.closest('button[data-alias-model]');
     if (aliasBtn) { setModelAlias(aliasBtn.dataset.aliasModel); return; }
+    const pageBtn = ev.target.closest('[data-model-page]');
+    if (pageBtn) {
+      const p = Number(pageBtn.dataset.modelPage);
+      if (Number.isInteger(p) && p >= 1) { state.modelPage = p; renderModels(); }
+      return;
+    }
+    if (ev.target.closest('[data-op-refresh]')) { loadServerOperations().catch(() => {}); return; }
+    if (ev.target.closest('[data-model-export]')) { exportFilteredModels(); return; }
+    const bulk = ev.target.closest('[data-model-bulk]');
+    if (bulk) { bulkToggleModels(bulk.dataset.modelBulk === 'enable'); return; }
+    if (ev.target.closest('[data-command-item]')) {
+      const idx = Number(ev.target.closest('[data-command-item]').dataset.commandItem);
+      runCommandPaletteItem(idx);
+      return;
+    }
   }
   function handleMainInput(ev) {
     const draft = ev.target.closest('[data-detail-draft]');
@@ -3129,6 +3232,23 @@
     if (draft.matches('[data-detail-model-search]')) applyDetailModelFilter();
   }
   function handleMainChange(ev) {
+    if (ev.target.matches?.('[data-model-select]')) {
+      if (ev.target.checked) state.selectedModels.add(ev.target.value);
+      else state.selectedModels.delete(ev.target.value);
+      renderModels();
+      return;
+    }
+    if (ev.target.id === 'model-select-all') {
+      const pageSize = state.modelPageSize || 20;
+      const pg = paginate(state.models, state.modelPage, pageSize);
+      for (const m of pg.items) {
+        if (m.enabled === false) continue;
+        if (ev.target.checked) state.selectedModels.add(m.publicModelId);
+        else state.selectedModels.delete(m.publicModelId);
+      }
+      renderModels();
+      return;
+    }
     const draft = ev.target.closest('[data-detail-draft]');
     if (draft && $('detail-content')?.contains(draft)) {
       state.detailDirty = true;
@@ -3161,4 +3281,3 @@
     const el = $('login-error');
     if (el) el.textContent = errorText(err);
   });
-})();
