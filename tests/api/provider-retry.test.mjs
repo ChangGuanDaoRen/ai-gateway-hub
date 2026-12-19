@@ -178,6 +178,9 @@ test('provider retry: failed refresh is cooled down per instance; /v1/models and
     await sleep(160);
     const callsBeforeRetry = mock.modelsCalls();
     await ctx.apiFetch('/v1/models');
+    // Discovery is background (stale-while-revalidate): /v1/models returns
+    // immediately and the probe completes asynchronously.
+    for (let i = 0; i < 80 && mock.modelsCalls() === callsBeforeRetry; i += 1) await sleep(25);
     assert.equal(mock.modelsCalls(), callsBeforeRetry + 1, 'automatic probe after cooldown');
     const detail2 = (await (await ctx.adminFetch('/api/gateway/providers/p1')).json()).provider;
     assert.equal(detail2.consecutiveFailures, 2);

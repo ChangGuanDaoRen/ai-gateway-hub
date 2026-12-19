@@ -1054,3 +1054,92 @@ test('browser e2e round5: modal focus/inert, search race, detail edit retention,
     try { await deleteProvider('ui-r5-hosted'); } catch {}
   }
 });
+
+test('browser e2e round6: command palette, server operation restore, model pagination/bulk, lifecycle fields and mobile models', async () => {
+  const auth = await adminLoginNode();
+  const manualModels = Array.from({ length: 25 }, (_, i) => ({ id: `m-${String(i + 1).padStart(2, '0')}` }));
+  const pr = await adminFetchNode('/api/gateway/providers', {
+    method: 'POST', auth,
+    body: {
+      id: 'ui-r6-many', preset: 'custom-openai', baseUrl: `${mockBase}/v1`,
+      auth: { type: 'none' }, modelDiscovery: { mode: 'manual' }, manualModels,
+    },
+  });
+  assert.equal(pr.status, 201);
+  const op = await adminFetchNode('/api/gateway/operations', {
+    method: 'POST', auth,
+    body: { resourceType: 'provider', resourceId: 'ui-r6-many', action: 'refresh-models' },
+  });
+  assert.equal(op.status, 200);
+  const opBody = await op.json();
+  assert.match(opBody.operationId, /^op_/);
+  const opKey = `server:${opBody.operationId}`;
+
+  await ensureLoggedIn();
+  await reloadPage();
+  await waitAppReady();
+  // Server-side operation record is restored after a full page reload.
+  await waitFor(`document.querySelector('#operation-center [data-op-key="${opKey}"]')`, { timeout: 8000, label: 'server op restored' });
+  const opText = await visibleText('#operation-center');
+  assert.match(opText, /ui-r6-many/);
+  assert.match(opText, /同步模型/);
+
+  // Command palette: Ctrl+K opens, focuses input, searches and navigates.
+  await pressKey('k', { code: 'KeyK', modifiers: 2, vk: 75 });
+  await waitFor('document.querySelector("#command-palette") && !document.querySelector("#command-palette").classList.contains("hidden")', { label: 'palette open' });
+  await waitFor('document.activeElement && document.activeElement.id === "command-input"', { label: 'palette focus' });
+  await setVisibleValue('#command-input', 'Worker One');
+  await waitFor('document.querySelectorAll("#command-results [data-command-item]").length >= 1', { label: 'palette results' });
+  await pressKey('Enter', { code: 'Enter', vk: 13 });
+  await waitPath('/kernels/w1/');
+  await sleep(200);
+  assert.equal(await evaluate('document.querySelector("#command-palette").classList.contains("hidden")'), true);
+
+  // Models view: pagination, selection summary, bulk confirm dialog, export button.
+  await navigateView('/models');
+  await waitFor('document.querySelectorAll("#model-rows tr").length > 0 && document.getElementById("model-rows").innerText.includes("ui-r6-many")', { timeout: 9000, label: 'models loaded' });
+  // Ctrl+K while typing in an input must not steal the shortcut.
+  await setVisibleValue('#model-search', 'abc');
+  await evaluate(`(() => { const el = document.getElementById('model-search'); el.focus(); el.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', ctrlKey: true, bubbles: true, cancelable: true })); return true; })()`);
+  await sleep(150);
+  assert.equal(await evaluate('document.querySelector("#command-palette").classList.contains("hidden")'), true, 'typing Ctrl+K in input does not open palette');
+  await setVisibleValue('#model-search', 'ui-r6-many/');
+  await sleep(750);
+  await waitFor('document.querySelectorAll("#model-rows [data-model-select]").length === 20', { timeout: 6000, label: 'page 1 rows=20' });
+  assert.match(await visibleText('#model-pager'), /第 1 \/ 2 页/);
+  await clickVisible('#model-pager [data-model-page="2"]');
+  await waitFor('document.querySelectorAll("#model-rows [data-model-select]").length === 5', { timeout: 4000, label: 'page 2 rows=5' });
+  await clickVisible('#model-select-all');
+  await waitFor('document.getElementById("model-bulk-info").innerText.includes("5")', { label: 'bulk selection count' });
+  await clickVisible('#btn-model-bulk-disable');
+  await waitFor('!document.getElementById("confirm-modal").classList.contains("hidden")', { label: 'bulk confirm dialog' });
+  const confirmText = await visibleText('#confirm-message');
+  assert.match(confirmText, /5 个模型/);
+  await clickVisible('#confirm-cancel');
+  await sleep(150);
+  await clickVisible('#btn-export-models');
+  await sleep(250);
+
+  // Lifecycle state fields are visible on cards.
+  await navigateView('/providers');
+  await waitFor('document.getElementById("provider-cards").innerText.includes("ui-r6-many")', { label: 'provider card' });
+  const cardText = await visibleText('#provider-cards');
+  assert.match(cardText, /期望：/);
+
+  // Dismissing a server operation hides it (server record still authoritative).
+  await reloadPage();
+  await waitAppReady();
+  await waitFor(`document.querySelector('#operation-center [data-op-key="${opKey}"]')`, { timeout: 8000, label: 'server op after reload' });
+  await clickVisible(`#operation-center [data-op-key="${opKey}"] [data-op-dismiss]`);
+  await sleep(150);
+  assert.equal(await evaluate(`Boolean(document.querySelector('#operation-center [data-op-key="${opKey}"]'))`), false);
+
+  // Mobile 390px: models view with pager/table has no horizontal overflow.
+  await sendPage('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  await navigateView('/models');
+  await sleep(350);
+  const overflow = await evaluate('document.documentElement.scrollWidth - document.documentElement.clientWidth');
+  assert.ok(overflow <= 2, `horizontal overflow at 390px: ${overflow}px`);
+  await sendPage('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  assert.equal(pageErrors.length, 0, pageErrors.join('\n'));
+});
