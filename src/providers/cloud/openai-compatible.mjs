@@ -46,7 +46,7 @@ export class OpenAICompatibleProvider extends BaseProvider {
     return joinUrl(this.config.baseUrl, path);
   }
 
-  async _fetchModels() {
+  async _fetchModels(signal = null) {
     const headers = {
       accept: 'application/json',
       'accept-encoding': 'identity',
@@ -60,6 +60,7 @@ export class OpenAICompatibleProvider extends BaseProvider {
       headers,
       timeoutMs: this.config.timeoutMs || this.preset.timeoutMs || 120000,
       providerId: this.id,
+      ...(signal ? { signal } : {}),
     });
     const json = res.json;
     let list = [];
@@ -85,7 +86,7 @@ export class OpenAICompatibleProvider extends BaseProvider {
     return normalized;
   }
 
-  async listModels({ forTest = false } = {}) {
+  async listModels({ forTest = false, signal = null } = {}) {
     const mode = this.config.modelDiscovery?.mode || this.preset.modelDiscovery?.mode || 'api';
     if (mode === 'manual' || mode === 'static') {
       const source = mode === 'static' ? 'static-catalog' : 'manual';
@@ -100,12 +101,13 @@ export class OpenAICompatibleProvider extends BaseProvider {
           headers: this._baseHeaders(),
           timeoutMs: this.config.timeoutMs || this.preset.timeoutMs || 120000,
           providerId: this.id,
+          ...(signal ? { signal } : {}),
         });
         if (res.status >= 200 && res.status < 300) return manual;
       }
       return manual;
     }
-    const discovered = await this._fetchModels();
+    const discovered = await this._fetchModels(signal);
     return this.mergeManualModels(discovered, { protocols: this._protocols() });
   }
 

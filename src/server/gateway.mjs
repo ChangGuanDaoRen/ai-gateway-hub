@@ -3,6 +3,8 @@
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
+import crypto from 'node:crypto';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { SecretStore } from '../security/secret-store.mjs';
 import { ProviderSecrets } from '../security/provider-secrets.mjs';
 import { ProviderManager } from '../providers/provider-manager.mjs';
@@ -12,8 +14,13 @@ import { RingLog } from '../security/redaction.mjs';
 import { WorkerManager } from '../workers/worker-manager.mjs';
 import { ModelRegistry } from '../routing/model-registry.mjs';
 import { handleRequest } from './router.mjs';
+import { OperationManager } from './operation-manager.mjs';
+import { LifecycleCoordinator } from '../providers/lifecycle-coordinator.mjs';
+import { InferenceGate } from './concurrency.mjs';
+import { ModelRefreshScheduler } from '../routing/refresh-scheduler.mjs';
+import { MetricsRegistry } from '../observability/metrics.mjs';
 
-export const GATEWAY_VERSION = '0.4.0';
+export const GATEWAY_VERSION = '0.5.0';
 
 function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
 
@@ -63,12 +70,22 @@ export class Gateway {
       cacheFile: config.storage?.modelCacheFile || 'data/models.json',
       logger: (line) => this.events.push(`[models] ${line}`),
     });
+    this.operations = new OperationManager({
+      limit: Math.max(50, config.operationHistoryLimit || 200),
+      logger: (line) => this.events.push(line),
+    });
+    this.coordinator = new LifecycleCoordinator({
+      operationManager: this.operations,
+      logger: (line) => this.events.push(line),
+    });
     this.workers = new WorkerManager(config, {
       root: this.root,
       secretStore: this.secretStore,
       limits: config.limits,
       onEvent: (ev) => this._onWorkerEvent(ev),
       gatewayUrl: () => this.url,
+      coordinator: this.coordinator,
+      operationManager: this.operations,
     });
     this.providers = new ProviderManager({
       root: this.root,
@@ -79,6 +96,8 @@ export class Gateway {
       workers: this.workers,
       reservedIds: (config.workers || []).map((w) => w.id),
       logger: (line) => this.events.push(`[providers] ${line}`),
+      coordinator: this.coordinator,
+      operationManager: this.operations,
     });
     this.httpServer = null;
     this.host = null;
@@ -89,7 +108,28 @@ export class Gateway {
     this._shutdownRequested = false;
     this._stopPromise = null;
     this._activeRequests = 0;
+    this._adminActive = 0;
     this._connections = 0;
+    this._refreshTimer = null;
+    this._loopMonitor = null;
+    this._autoStartPromise = null;
+    this.metrics = new MetricsRegistry();
+    this.gate = new InferenceGate({
+      perProviderMax: config.limits.providerMaxConcurrentRequests,
+      perProviderSseMax: config.limits.providerMaxConcurrentSse,
+      queueMax: config.limits.providerQueueMax,
+      queueWaitMs: config.limits.providerQueueWaitMs,
+      maxConcurrentSse: config.limits.maxConcurrentSse,
+    });
+    this.refreshScheduler = new ModelRefreshScheduler({
+      refreshFn: (sourceId, opts) => this._refreshSource(sourceId, opts),
+      ttlMs: config.limits.modelCacheTtlMs,
+      maxConcurrent: config.limits.modelRefreshMaxConcurrent,
+      queueMax: config.limits.modelRefreshQueueMax,
+      retryBudget: config.limits.modelRefreshRetryBudget,
+      retryPolicy: config.providerRetry,
+      logger: (line) => this.events.push(line),
+    });
     this._shutdownStats = { abortedRequests: 0, abortedConnections: 0, drained: true };
     this.onShutdown = null;
   }
@@ -125,7 +165,13 @@ export class Gateway {
   syncWorkerModels(worker) {
     const existing = this._modelSyncPromises.get(worker.id);
     if (existing) return existing;
-    const p = this.registry.syncWorker(worker)
+    const startedRevision = worker.revision || 0;
+    const p = this.registry.syncWorker(worker, {
+      epoch: this.registry.providerEpoch ? this.registry.providerEpoch(worker.id) : null,
+      fence: () => this.workers.workers.get(worker.id) === worker
+        && (worker.revision || 0) === startedRevision
+        && worker.status().process === 'running',
+    })
       .catch((err) => ({ providerId: worker.id, error: err.message }))
       .finally(() => this._modelSyncPromises.delete(worker.id));
     this._modelSyncPromises.set(worker.id, p);
@@ -157,20 +203,148 @@ export class Gateway {
     return { workers: workerResults, providers: providerResults, skippedWorkers };
   }
 
-  async ensureModelsFresh() {
+  async _refreshSource(sourceId, { auto = false } = {}) {
+    if (typeof sourceId === 'string' && sourceId.startsWith('worker:')) {
+      const id = sourceId.slice('worker:'.length);
+      const w = this.workers.get(id);
+      const st = w.status();
+      if (st.process !== 'running' || st.ipc !== 'ready') {
+        const err = new Error(`worker ${id} is not running`);
+        err.code = 'worker_unavailable';
+        err.status = 503;
+        throw err;
+      }
+      const result = await this.syncWorkerModels(w);
+      if (result && result.error) throw Object.assign(new Error(result.error), { code: 'worker_model_sync_failed' });
+      return { ok: true, providerId: id, result };
+    }
+    const entry = this.providers.entries.get(sourceId);
+    if (entry && entry.runtimeState === 'failed' && this.providers._desiredActive(entry)) {
+      let res;
+      try {
+        res = entry.config.kind === 'local-runtime'
+          ? await this.providers.connectRuntime(sourceId)
+          : await this.providers.start(sourceId);
+      } catch (err) {
+        if (err?.code !== 'PROVIDER_OPERATION_CONFLICT' && err?.code !== 'gateway_shutting_down') {
+          this.providers._recordRefreshFailure(entry, err, { auto });
+        }
+        throw err;
+      }
+      if (res && res.ok === false) {
+        const err = new Error(res.error?.message || 'auto recovery failed');
+        err.code = res.error?.code || 'auto_recovery_failed';
+        err.status = res.error?.status || 502;
+        this.providers._recordRefreshFailure(entry, err, { auto });
+        throw err;
+      }
+      return res;
+    }
+    return this.providers.refreshModels(sourceId, { auto });
+  }
+
+  autoRefreshCandidates() {
     const ttl = this.config.limits.modelCacheTtlMs || 60000;
-    try { await this.providers.ensureFresh(ttl); } catch {}
-    const running = this.workers.list().filter((w) => w.status().process === 'running' && w.status().ipc === 'ready');
-    if (!running.length) return { workers: [] };
-    const stale = running.some((w) => {
-      const p = this.registry.providerSummary(w.id);
-      if (!p || !p.lastSync) return true;
-      return Date.now() - Date.parse(p.lastSync) > ttl;
-    });
-    if (!stale) return { workers: [] };
-    if (Date.now() - this._lastRefreshAttempt < 500 && this.registry.summary().total === 0) return { workers: [] };
-    const workerResults = await Promise.all(running.map((w) => this.syncWorkerModels(w)));
-    return { workers: workerResults };
+    const now = Date.now();
+    const out = [];
+    for (const w of this.workers.list()) {
+      const st = w.status();
+      if (!w.enabled || st.process !== 'running' || st.ipc !== 'ready') continue;
+      const sum = this.registry.providerSummary(w.id);
+      const last = sum?.lastSync ? Date.parse(sum.lastSync) : 0;
+      if (!last || now - last > ttl || sum?.status === 'unavailable') out.push(`worker:${w.id}`);
+    }
+    for (const e of this.providers.entries.values()) {
+      if (!e.config.enabled) continue;
+      const desiredActive = this.providers._desiredActive(e);
+      const active = e.config.kind === 'local-runtime'
+        ? (e.runtimeConnected && e.runtimeState === 'connected')
+        : ['running', 'starting', 'degraded'].includes(e.runtimeState);
+      const recoverable = desiredActive && e.runtimeState === 'failed';
+      if (!active && !recoverable) continue;
+      const last = e.lastSync ? Date.parse(e.lastSync) : 0;
+      if (!(recoverable || !last || now - last > ttl)) continue;
+      // Reuse ProviderManager retry policy: cooldown, retry budget and
+      // permanent-error stop prevent background probes from storming upstream.
+      if (!this.providers._canAutoRefresh(e, now)) continue;
+      out.push(e.config.id);
+    }
+    return out;
+  }
+
+  // Non-blocking: trigger bounded background refresh of stale sources and
+  // return immediately. Never blocks inference or /v1/models.
+  scheduleBackgroundModelRefresh() {
+    const candidates = this.autoRefreshCandidates();
+    const summary = { candidates: candidates.length, scheduled: 0, deduped: 0, skipped: 0, rejected: 0 };
+    for (const id of candidates) {
+      const r = this.refreshScheduler.scheduleAuto(id);
+      if (r.accepted && !r.deduped) summary.scheduled += 1;
+      else if (r.deduped) summary.deduped += 1;
+      else if (r.rejected) summary.rejected += 1;
+      else summary.skipped += 1;
+    }
+    return summary;
+  }
+
+  // Stale-while-revalidate entry point: never awaits discovery.
+  async ensureModelsFresh() {
+    const summary = this.scheduleBackgroundModelRefresh();
+    return { background: true, ...summary };
+  }
+
+  getReadiness() {
+    const reasons = [];
+    if (!this._started) reasons.push('not_started');
+    if (this._shuttingDown) reasons.push('shutting_down');
+    const diag = this.providers.getDiagnostics ? this.providers.getDiagnostics() : null;
+    if (diag && diag.state === 'unreadable') reasons.push('provider_config_unreadable');
+    const ws = this.workers.stateStatus ? this.workers.stateStatus() : null;
+    if (ws && ws.state === 'unreadable') reasons.push('worker_state_unreadable');
+    return { ready: reasons.length === 0, reasons };
+  }
+
+  getMetrics() {
+    const usage = process.memoryUsage();
+    const lagMs = this._loopMonitor ? this._loopMonitor.mean / 1e6 : 0;
+    const ops = this.operations.list({ limit: 200 });
+    return {
+      timestamp: new Date().toISOString(),
+      process: {
+        pid: process.pid,
+        version: this.version,
+        uptimeSec: process.uptime(),
+        memory: usage,
+        eventLoopLagMsMean: Number(lagMs.toFixed(3)),
+        activeHandles: typeof process._getActiveHandles === 'function' ? process._getActiveHandles().length : null,
+      },
+      gateway: {
+        activeRequests: this._activeRequests,
+        adminActiveRequests: this._adminActive,
+        connections: this._connections,
+        sseActive: this.gate.sseActive,
+        shuttingDown: this._shuttingDown,
+        shutdownStats: { ...this._shutdownStats },
+      },
+      http: this.metrics.snapshot(),
+      inferenceGate: this.gate.stats(),
+      refresh: this.refreshScheduler.stats(),
+      providers: this.providers.list().map((p) => ({
+        id: p.id, kind: p.kind, desiredState: p.desiredState, observedState: p.observedState,
+        healthState: p.healthState, reconciliationState: p.reconciliationState, revision: p.revision,
+        circuitState: p.circuitState, consecutiveFailures: p.consecutiveFailures,
+        nextRetryAt: p.nextRetryAt, metrics: p.metrics || null,
+      })),
+      workers: this.workers.statuses().map((w) => ({
+        id: w.id, process: w.process, ipc: w.ipc, healthy: w.healthy, revision: w.revision,
+        modelsAvailable: w.modelsAvailable, lastError: w.lastError,
+      })),
+      operations: {
+        active: this.coordinator.active.size,
+        recorded: ops.length,
+        byStatus: ops.reduce((acc, op) => { acc[op.status] = (acc[op.status] || 0) + 1; return acc; }, {}),
+      },
+    };
   }
 
   // Trae OAuth state -> panel token map (used by /oauth/trae/authorize).
@@ -353,7 +527,11 @@ export class Gateway {
         providerConfig: this.providers.getDiagnostics ? this.providers.getDiagnostics() : null,
         workerState: this.workers.stateStatus ? this.workers.stateStatus() : null,
       },
+      readiness: this.getReadiness(),
       shutdownStats: { ...this._shutdownStats },
+      operations: this.operations.list({ limit: 50 }),
+      refreshScheduler: this.refreshScheduler.stats(),
+      inferenceGate: this.gate.stats(),
       workers,
       models,
       providers: providerList,
@@ -381,15 +559,58 @@ export class Gateway {
     this._shutdownStats = { abortedRequests: 0, abortedConnections: 0, drained: true };
     await assertGatewayPortAvailable(this.config.gateway.host, this.config.gateway.port);
     this.httpServer = http.createServer((req, res) => {
+      const requestId = crypto.randomUUID();
+      req.requestId = requestId;
+      const startedAtMs = Date.now();
+      try { res.setHeader('x-request-id', requestId); } catch {}
+      const rawUrl = String(req.url || '/');
+      const isAdminReq = /^\/(api\/gateway\/|api\/|admin\/)/.test(rawUrl);
+      const isApiReq = rawUrl === '/v1' || rawUrl.startsWith('/v1/');
+      const isHealthReq = rawUrl.startsWith('/healthz') || rawUrl.startsWith('/readyz');
+      const limits = this.config.limits || {};
+      let recorded = false;
+      const record = (outcome) => {
+        if (recorded) return;
+        recorded = true;
+        const durationMs = Date.now() - startedAtMs;
+        const status = res.statusCode || 0;
+        const route = isApiReq ? (rawUrl.startsWith('/v1/models') ? 'api_models' : 'api_inference')
+          : isAdminReq ? 'admin' : isHealthReq ? 'health' : 'other';
+        this.metrics.inc('http_requests_total', {
+          route, method: req.method || 'GET', status_class: `${Math.floor(status / 100)}xx`, outcome,
+        });
+        this.metrics.observe('http_request_duration_ms', { route }, durationMs);
+        if (res.req?.readableEnded === false && outcome === 'aborted') this.metrics.inc('http_requests_aborted_total', { route });
+        this.metrics.setGauge('http_active_requests', {}, this._activeRequests);
+        this.metrics.setGauge('http_admin_active_requests', {}, this._adminActive);
+        this.metrics.setGauge('sse_active_streams', {}, this.gate.sseActive);
+      };
+      // Independent management concurrency pool so inference saturation does
+      // not starve the dashboard/API.
+      if (isAdminReq && this._adminActive >= (limits.maxAdminConcurrentRequests || 32)) {
+        res.writeHead(503, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'retry-after': '1', 'x-request-id': requestId, connection: 'close' });
+        res.end(JSON.stringify({ error: { message: 'admin API concurrency limit reached; try again later', code: 'overloaded' } }));
+        this.metrics.inc('http_requests_total', { route: 'admin', method: req.method || 'GET', status_class: '5xx', outcome: 'overloaded' });
+        return;
+      }
+      if (!isAdminReq && !isHealthReq && (this._activeRequests - this._adminActive) >= (limits.maxConcurrentRequests || 256)) {
+        res.writeHead(503, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'retry-after': '1', 'x-request-id': requestId, connection: 'close' });
+        res.end(JSON.stringify({ error: { message: 'gateway concurrency limit reached; try again later', code: 'overloaded' } }));
+        this.metrics.inc('http_requests_total', { route: isApiReq ? 'api_inference' : 'other', method: req.method || 'GET', status_class: '5xx', outcome: 'overloaded' });
+        return;
+      }
       this._activeRequests += 1;
+      if (isAdminReq) this._adminActive += 1;
       let released = false;
       const release = () => {
         if (released) return;
         released = true;
         this._activeRequests = Math.max(0, this._activeRequests - 1);
+        if (isAdminReq) this._adminActive = Math.max(0, this._adminActive - 1);
+        this.metrics.setGauge('http_active_requests', {}, this._activeRequests);
       };
-      res.once('finish', release);
-      res.once('close', release);
+      res.once('finish', () => { record('completed'); release(); });
+      res.once('close', () => { release(); record(res.writableEnded ? 'completed' : 'aborted'); });
       if (this._shuttingDown) {
         res.writeHead(503, {
           'content-type': 'application/json; charset=utf-8',
@@ -413,9 +634,15 @@ export class Gateway {
       this._connections += 1;
       socket.once('close', () => { this._connections = Math.max(0, this._connections - 1); });
     });
-    this.httpServer.requestTimeout = 0;
-    this.httpServer.headersTimeout = 60000;
-    this.httpServer.keepAliveTimeout = 5000;
+    this.httpServer.requestTimeout = this.config.gateway.requestTimeoutMs;
+    this.httpServer.headersTimeout = this.config.gateway.headersTimeoutMs;
+    this.httpServer.keepAliveTimeout = this.config.gateway.keepAliveTimeoutMs;
+    this.httpServer.maxHeadersCount = this.config.gateway.maxHeadersCount;
+    this.httpServer.maxRequestsPerSocket = this.config.gateway.maxRequestsPerSocket;
+    // Node checks header/request timeouts on this interval (default 30s);
+    // align it with the configured header timeout so slow-header protection
+    // takes effect promptly.
+    this.httpServer.connectionsCheckingInterval = Math.max(50, Math.min(1000, Math.floor(this.config.gateway.headersTimeoutMs / 2)));
     this.httpServer.on('clientError', (err, socket) => {
       if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
     });
@@ -448,6 +675,19 @@ export class Gateway {
     this.startedAt = new Date().toISOString();
     this._started = true;
     this.events.push(`[gateway] listening on ${this.url}`);
+    try {
+      this._loopMonitor = monitorEventLoopDelay({ resolution: 20 });
+      this._loopMonitor.enable();
+    } catch {}
+    const intervalMs = Math.max(1000, Math.min(30000, Math.floor((this.config.limits.modelCacheTtlMs || 60000) / 2)));
+    this._refreshTimer = setInterval(() => {
+      if (!this._shuttingDown) {
+        try { this.scheduleBackgroundModelRefresh(); } catch {}
+      }
+    }, intervalMs);
+    this._refreshTimer.unref?.();
+    // Auto-start sources (worker/provider start); model refresh is bounded
+    // and /v1 requests never wait for background discovery.
     await this._startAutoSources();
   }
 
@@ -488,7 +728,10 @@ export class Gateway {
     if (!this._started && !this.httpServer) return;
     const startedAt = Date.now();
     this._shuttingDown = true;
-    this.events.push('[gateway] shutdown begin: rejecting new requests');
+    try { this.coordinator.beginShutdown(); } catch {}
+    if (this._refreshTimer) { try { clearInterval(this._refreshTimer); } catch {} this._refreshTimer = null; }
+    if (this._loopMonitor) { try { this._loopMonitor.disable(); } catch {} }
+    this.events.push('[gateway] shutdown begin: rejecting new requests and lifecycle operations');
     const server = this.httpServer;
     let closePromise = Promise.resolve();
     let abortedRequests = 0;

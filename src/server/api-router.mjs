@@ -40,7 +40,9 @@ export async function handleApiRoute(app, req, res, { pathname, search }) {
       sendOpenAiError(res, 405, 'method not allowed', { code: 'method_not_allowed' }, { allow: 'GET' });
       return;
     }
-    try { await app.ensureModelsFresh(); } catch {}
+    // Stale-while-revalidate: serve current snapshot immediately; stale or
+    // failed sources refresh in the background without blocking this request.
+    try { app.scheduleBackgroundModelRefresh?.(); } catch {}
     const models = app.registry.list({ enabledOnly: true, availableOnly: true })
       .filter((rec) => sourceIsActive(app, rec))
       .map((rec) => ({
@@ -92,9 +94,8 @@ export async function handleApiRoute(app, req, res, { pathname, search }) {
     sendOpenAiError(res, 400, 'request body must be a JSON object', { code: 'invalid_request' });
     return;
   }
-  try {
-    await app.ensureModelsFresh();
-  } catch {}
+  // Never block inference on model discovery; kick a bounded background refresh.
+  try { app.scheduleBackgroundModelRefresh?.(); } catch {}
   let routed;
   try {
     routed = routeModel({
@@ -120,21 +121,28 @@ export async function handleApiRoute(app, req, res, { pathname, search }) {
   }
   const ac = new AbortController();
   let result = null;
+  const isSse = payload.stream === true;
   const onClose = () => {
     if (!res.writableEnded) {
       ac.abort(new Error('client disconnected'));
       try { result?.cancel?.('client disconnected'); } catch {}
+      if (isSse) app.metrics?.inc('sse_requests_cancelled_total', {});
     }
   };
   res.on('close', onClose);
   const startedAt = Date.now();
+  if (isSse) {
+    app.metrics?.inc('sse_connections_total', {});
+    app.metrics?.setGauge('sse_active_streams', {}, app.gate ? app.gate.sseActive : 0);
+  }
   try {
-    result = await provider.invoke({
+    result = await app.gate.run(record.providerId, { sse: isSse }, () => provider.invoke({
       protocol,
       model: record.rawModelId,
       request: payload,
       signal: ac.signal,
-    });
+    }));
+    if (result.statusCode === 429) app.metrics?.inc('provider_rate_limited_total', { provider: record.providerId });
     const headers = buildResponseHeaders(result.headers);
     if (!res.headersSent) res.writeHead(result.statusCode, headers);
     if (typeof res.flushHeaders === 'function') res.flushHeaders();
@@ -143,26 +151,30 @@ export async function handleApiRoute(app, req, res, { pathname, search }) {
       if (!res.write(chunk)) await waitDrain(res);
     }
     if (!res.writableEnded) res.end();
-    logLine(app, `${new Date().toISOString()} [api] action=${req.method} ${pathname} provider=${record.providerId} type=${record.providerType || 'kernel-worker'} model=${record.publicModelId} status=${result.statusCode} ms=${Date.now() - startedAt}`);
+    logLine(app, `${new Date().toISOString()} [api] reqId=${req.requestId || '-'} action=${req.method} ${pathname} provider=${record.providerId} type=${record.providerType || 'kernel-worker'} model=${record.publicModelId} status=${result.statusCode} ms=${Date.now() - startedAt}`);
+    app.metrics?.observe('provider_inference_duration_ms', { provider: record.providerId }, Date.now() - startedAt);
   } catch (err) {
     if (ac.signal.aborted || err?.code === 'client_cancelled') {
       try { result?.cancel?.('client aborted'); } catch {}
       if (!res.writableEnded) res.destroy();
-      logLine(app, `${new Date().toISOString()} [api] action=${req.method} ${pathname} provider=${record.providerId} status=cancelled ms=${Date.now() - startedAt}`);
+      logLine(app, `${new Date().toISOString()} [api] reqId=${req.requestId || '-'} action=${req.method} ${pathname} provider=${record.providerId} status=cancelled ms=${Date.now() - startedAt}`);
       return;
     }
     const code = err?.code || 'UPSTREAM_ERROR';
     const message = redactString(err?.message || String(err));
-    logLine(app, `${new Date().toISOString()} [api] action=${req.method} ${pathname} provider=${record.providerId} status=error code=${code} ${message}`);
+    logLine(app, `${new Date().toISOString()} [api] reqId=${req.requestId || '-'} action=${req.method} ${pathname} provider=${record.providerId} status=error code=${code} ${message}`);
+    app.metrics?.inc('provider_request_errors_total', { provider: record.providerId, code });
     if (!res.headersSent) {
       const status = Number.isInteger(err?.status) && err.status >= 400 && err.status <= 599
         ? err.status
         : (code === 'WORKER_NOT_RUNNING' || code === 'WORKER_EXITED' || code === 'RESPONSE_BUFFER_LIMIT' ? 502 : 502);
-      sendOpenAiError(res, status, message, { type: 'upstream_error', code });
+      const extraHeaders = Number.isFinite(err?.retryAfterSeconds) ? { 'retry-after': String(err.retryAfterSeconds) } : {};
+      sendOpenAiError(res, status, message, { type: 'upstream_error', code }, extraHeaders);
     } else if (!res.writableEnded) {
       res.destroy();
     }
   } finally {
     res.off('close', onClose);
+    if (isSse) app.metrics?.setGauge('sse_active_streams', {}, app.gate ? app.gate.sseActive : 0);
   }
 }

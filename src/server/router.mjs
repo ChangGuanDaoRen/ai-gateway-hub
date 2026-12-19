@@ -211,6 +211,7 @@ function sendWorkerOperation(res, action, workerStatus, { extra = {}, failureErr
   const body = {
     ok,
     action,
+    ...(workerStatus?.operationId ? { operationId: workerStatus.operationId } : {}),
     status: workerStatus,
     worker: workerStatus,
     ...(extra.models ? { models: extra.models } : {}),
@@ -240,6 +241,99 @@ async function handleAdminApi(app, req, res, { pathname, search, adminSession })
   }
   if (pathname === '/api/gateway/workers' && req.method === 'GET') {
     sendJson(res, 200, { workers: app.workers.statuses(), summary: app.workers.summary() });
+    return;
+  }
+  if (pathname === '/api/gateway/operations' && req.method === 'GET') {
+    const q = new URLSearchParams(search);
+    const limit = Number(q.get('limit') || 100);
+    const ops = app.operations.list({
+      status: q.get('status') || null,
+      resourceId: q.get('resourceId') || null,
+      resourceType: q.get('resourceType') || null,
+      limit: Number.isFinite(limit) ? limit : 100,
+    });
+    sendJson(res, 200, {
+      operations: ops,
+      active: app.coordinator.list().filter((o) => !['succeeded', 'failed', 'partial_failure', 'cancelled'].includes(o.status)),
+      scheduler: app.refreshScheduler.stats(),
+    });
+    return;
+  }
+  if (pathname === '/api/gateway/operations' && req.method === 'POST') {
+    const body = await readJsonBody(req, res, 64 * 1024);
+    if (!body) return;
+    const resourceType = String(body.resourceType || '').trim();
+    const resourceId = String(body.resourceId || '').trim();
+    const action = String(body.action || '').trim();
+    if (!resourceType || !resourceId || !action) {
+      sendJson(res, 400, { ok: false, error: { message: 'resourceType, resourceId and action are required', code: 'bad_request', status: 400 } });
+      return;
+    }
+    try {
+      let result;
+      if (resourceType === 'worker') {
+        if (action === 'start') result = await app.workers.start(resourceId);
+        else if (action === 'stop') result = await app.workers.stop(resourceId);
+        else if (action === 'restart') result = await app.workers.restart(resourceId);
+        else if (action === 'refresh-models') result = await app.syncWorkerModels(app.workers.get(resourceId));
+        else if (action === 'auto-start') result = await app.workers.setAutoStart(resourceId, body.params?.autoStart);
+        else {
+          sendJson(res, 400, { ok: false, error: { message: `unsupported worker operation: ${action}`, code: 'operation_action_unsupported', status: 400 } });
+          return;
+        }
+      } else if (resourceType === 'provider' || resourceType === 'runtime') {
+        const m = app.providers;
+        if (action === 'start') result = await m.start(resourceId);
+        else if (action === 'stop') result = await m.stop(resourceId);
+        else if (action === 'enable') result = await m.setEnabled(resourceId, true);
+        else if (action === 'disable') result = await m.setEnabled(resourceId, false);
+        else if (action === 'delete') result = await m.remove(resourceId);
+        else if (action === 'refresh-models') result = await m.refreshModels(resourceId, { idempotencyKey: body.idempotencyKey || null });
+        else if (action === 'connect') result = await m.connectRuntime(resourceId);
+        else if (action === 'disconnect') result = await m.disconnectRuntime(resourceId, { stopHosted: body.params?.stopHosted === true });
+        else if (action === 'host-start') result = await m.startHosted(resourceId);
+        else if (action === 'host-stop') result = await m.stopHosted(resourceId);
+        else if (action === 'test') result = await m.test(resourceId);
+        else {
+          sendJson(res, 400, { ok: false, error: { message: `unsupported provider operation: ${action}`, code: 'operation_action_unsupported', status: 400 } });
+          return;
+        }
+      } else {
+        sendJson(res, 400, { ok: false, error: { message: `unsupported resourceType: ${resourceType}`, code: 'operation_action_unsupported', status: 400 } });
+        return;
+      }
+      const operationId = result?.operationId || null;
+      sendJson(res, 200, {
+        ok: true, accepted: true, operationId,
+        operation: operationId ? app.operations.get(operationId) : null,
+        result,
+      });
+    } catch (err) {
+      const status = Number.isInteger(err?.status) ? err.status : 500;
+      sendJson(res, status, {
+        ok: false,
+        ...(err?.operationId ? { operationId: err.operationId } : {}),
+        error: { code: err?.code || 'operation_failed', message: redactString(err?.message || String(err)), status },
+      });
+    }
+    return;
+  }
+  const opDetail = /^\/api\/gateway\/operations\/(op_[a-f0-9-]+)$/.exec(pathname);
+  if (opDetail && req.method === 'GET') {
+    const op = app.operations.get(opDetail[1]);
+    if (!op) { sendJson(res, 404, { error: { message: 'operation not found', code: 'operation_not_found' } }); return; }
+    sendJson(res, 200, { operation: op });
+    return;
+  }
+  const opCancel = /^\/api\/gateway\/operations\/(op_[a-f0-9-]+)\/cancel$/.exec(pathname);
+  if (opCancel && req.method === 'POST') {
+    const result = await app.operations.cancel(opCancel[1]);
+    const status = result.ok ? 200 : (result.status || 400);
+    sendJson(res, status, result);
+    return;
+  }
+  if (pathname === '/api/gateway/metrics' && req.method === 'GET') {
+    sendJson(res, 200, app.getMetrics());
     return;
   }
   const workerDetail = /^\/api\/gateway\/workers\/([a-z0-9-]+)$/.exec(pathname);
@@ -433,14 +527,22 @@ export async function handleRequest(app, req, res) {
     }
     const { pathname, search } = parsed;
     if (pathname === '/healthz') {
-      const workers = app.workers.statuses();
+      // Liveness only: minimal, no internal topology details.
       sendJson(res, 200, {
         ok: true,
         service: 'ai-gateway-hub',
         version: app.version,
         pid: process.pid,
-        workersOnline: workers.filter((w) => w.process === 'running').length,
-        models: app.registry.summary().total,
+        uptimeMs: app.startedAt ? Date.now() - Date.parse(app.startedAt) : 0,
+      });
+      return;
+    }
+    if (pathname === '/readyz') {
+      const readiness = app.getReadiness();
+      sendJson(res, readiness.ready ? 200 : 503, {
+        ok: readiness.ready,
+        ready: readiness.ready,
+        reasons: readiness.reasons,
       });
       return;
     }
@@ -489,6 +591,14 @@ export async function handleRequest(app, req, res) {
     }
     if (req.method === 'GET' && Object.prototype.hasOwnProperty.call(STATIC_FILES, pathname)) {
       const [rel, type] = STATIC_FILES[pathname];
+      serveStatic(app, res, rel, type);
+      return;
+    }
+    // ES module assets under public/js and stylesheets under public/css.
+    if (req.method === 'GET' && /^\/(js|css)\/[A-Za-z0-9._\/-]+$/.test(pathname)
+        && !pathname.includes('..') && /\.(js|css)$/.test(pathname)) {
+      const rel = `public${pathname}`;
+      const type = pathname.endsWith('.js') ? 'application/javascript; charset=utf-8' : 'text/css; charset=utf-8';
       serveStatic(app, res, rel, type);
       return;
     }

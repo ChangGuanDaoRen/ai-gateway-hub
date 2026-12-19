@@ -19,6 +19,17 @@ export const DEFAULT_LIMITS = Object.freeze({
   maxLogLines: 200,
   maxAdminHtmlBytes: 16 * 1024 * 1024,
   modelCacheTtlMs: 60000,
+  // Inbound HTTP concurrency and provider/runtime inference isolation.
+  maxConcurrentRequests: 256,
+  maxAdminConcurrentRequests: 32,
+  maxConcurrentSse: 64,
+  providerMaxConcurrentRequests: 8,
+  providerMaxConcurrentSse: 4,
+  providerQueueMax: 64,
+  providerQueueWaitMs: 15000,
+  modelRefreshMaxConcurrent: 2,
+  modelRefreshQueueMax: 64,
+  modelRefreshRetryBudget: 12,
 });
 
 function isPlainObject(v) {
@@ -68,6 +79,11 @@ export function normalizeConfig(input, root = process.cwd()) {
     autoStartWorkers: inputGateway.autoStartWorkers !== undefined ? inputGateway.autoStartWorkers : false,
     shutdownDrainTimeoutMs: inputGateway.shutdownDrainTimeoutMs !== undefined
       ? inputGateway.shutdownDrainTimeoutMs : 10000,
+    requestTimeoutMs: inputGateway.requestTimeoutMs !== undefined ? inputGateway.requestTimeoutMs : 30000,
+    headersTimeoutMs: inputGateway.headersTimeoutMs !== undefined ? inputGateway.headersTimeoutMs : 15000,
+    keepAliveTimeoutMs: inputGateway.keepAliveTimeoutMs !== undefined ? inputGateway.keepAliveTimeoutMs : 5000,
+    maxHeadersCount: inputGateway.maxHeadersCount !== undefined ? inputGateway.maxHeadersCount : 2000,
+    maxRequestsPerSocket: inputGateway.maxRequestsPerSocket !== undefined ? inputGateway.maxRequestsPerSocket : 1000,
   };
   if (typeof gateway.host !== 'string') throw new Error('gateway.host must be a string');
   const allowedHosts = new Set(['127.0.0.1', '::1', 'localhost']);
@@ -79,6 +95,14 @@ export function normalizeConfig(input, root = process.cwd()) {
   assertNumber(gateway.shutdownDrainTimeoutMs, 'gateway.shutdownDrainTimeoutMs', {
     integer: true, min: 50, max: 300000,
   });
+  assertNumber(gateway.requestTimeoutMs, 'gateway.requestTimeoutMs', { integer: true, min: 1000, max: 3600000 });
+  assertNumber(gateway.headersTimeoutMs, 'gateway.headersTimeoutMs', { integer: true, min: 1000, max: 600000 });
+  assertNumber(gateway.keepAliveTimeoutMs, 'gateway.keepAliveTimeoutMs', { integer: true, min: 100, max: 600000 });
+  assertNumber(gateway.maxHeadersCount, 'gateway.maxHeadersCount', { integer: true, min: 1, max: 10000 });
+  assertNumber(gateway.maxRequestsPerSocket, 'gateway.maxRequestsPerSocket', { integer: true, min: 0, max: 1000000 });
+  if (gateway.headersTimeoutMs > gateway.requestTimeoutMs) {
+    throw new Error('gateway.headersTimeoutMs must be <= gateway.requestTimeoutMs');
+  }
 
   if (input.security !== undefined && !isPlainObject(input.security)) {
     throw new Error('security must be a JSON object');
@@ -102,6 +126,9 @@ export function normalizeConfig(input, root = process.cwd()) {
   const integerLimits = new Set([
     'maxRequestBodyBytes', 'maxConcurrentRequestsPerWorker', 'maxResponseBufferBytesPerRequest',
     'maxFrameBytes', 'maxLogLines', 'maxAdminHtmlBytes', 'modelCacheTtlMs',
+    'maxConcurrentRequests', 'maxAdminConcurrentRequests', 'maxConcurrentSse',
+    'providerMaxConcurrentRequests', 'providerMaxConcurrentSse', 'providerQueueMax', 'providerQueueWaitMs',
+    'modelRefreshMaxConcurrent', 'modelRefreshQueueMax', 'modelRefreshRetryBudget',
   ]);
   const maxByKey = {
     maxRequestBodyBytes: 2 * 1024 * 1024 * 1024,
@@ -111,6 +138,16 @@ export function normalizeConfig(input, root = process.cwd()) {
     maxLogLines: 10000,
     maxAdminHtmlBytes: 256 * 1024 * 1024,
     modelCacheTtlMs: 24 * 60 * 60 * 1000,
+    maxConcurrentRequests: 100000,
+    maxAdminConcurrentRequests: 10000,
+    maxConcurrentSse: 100000,
+    providerMaxConcurrentRequests: 10000,
+    providerMaxConcurrentSse: 10000,
+    providerQueueMax: 100000,
+    providerQueueWaitMs: 600000,
+    modelRefreshMaxConcurrent: 1000,
+    modelRefreshQueueMax: 10000,
+    modelRefreshRetryBudget: 100000,
   };
   for (const key of Object.keys(DEFAULT_LIMITS)) {
     assertNumber(limits[key], `limits.${key}`, {
@@ -200,6 +237,7 @@ export function normalizeConfig(input, root = process.cwd()) {
     providersFile: 'data/providers.json',
     providerSecretsFile: 'data/provider-secrets.json',
     workerStateFile: 'data/worker-state.json',
+    lockFile: 'data/gateway.pid',
     ...inputStorage,
   };
   for (const [key, value] of Object.entries(storage)) {

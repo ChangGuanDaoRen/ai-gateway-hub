@@ -4,10 +4,15 @@ import path from 'node:path';
 import { BaseWorker } from './base-worker.mjs';
 import { RingLog, redactString } from '../security/redaction.mjs';
 import { atomicWriteJsonFile } from '../security/atomic-file.mjs';
+import { LifecycleCoordinator } from '../providers/lifecycle-coordinator.mjs';
 
 export class WorkerManager {
-  constructor(config, { root, secretStore, limits = {}, onEvent = () => {}, gatewayUrl = () => null, fsImpl = fs }) {
+  constructor(config, { root, secretStore, limits = {}, onEvent = () => {}, gatewayUrl = () => null, fsImpl = fs, coordinator = null, operationManager = null }) {
     this.root = root;
+    this.coordinator = coordinator || new LifecycleCoordinator({
+      logger: (line) => this.events.push(redactString(String(line))),
+      operationManager,
+    });
     this.config = config;
     this.limits = limits;
     this.workers = new Map();
@@ -125,22 +130,29 @@ export class WorkerManager {
   }
 
   statuses() {
-    return this.list().map((w) => w.status());
+    return this.list().map((w) => {
+      const st = w.status();
+      return {
+        ...st,
+        lastOperation: this.coordinator ? this.coordinator.latestFor(w.id, { resourceType: 'worker' }) : null,
+        activeOperation: this.coordinator ? this.coordinator.activeFor(w.id, { resourceType: 'worker' }) : null,
+      };
+    });
   }
 
   async startAll() {
     const enabled = this.list().filter((w) => w.enabled);
-    await Promise.allSettled(enabled.map((w) => w.start()));
+    await Promise.allSettled(enabled.map((w) => this.start(w.id)));
     return this.statuses();
   }
 
   async startAuto() {
     const targets = this.list().filter((w) => w.enabled && w.autoStart);
-    await Promise.allSettled(targets.map((w) => w.start()));
+    await Promise.allSettled(targets.map((w) => this.start(w.id)));
     return this.statuses();
   }
 
-  setAutoStart(id, autoStart) {
+  _setAutoStartImpl(id, autoStart) {
     const worker = this.get(id);
     if (typeof autoStart !== 'boolean') {
       const err = new Error('autoStart must be a JSON boolean');
@@ -158,6 +170,7 @@ export class WorkerManager {
     this._persistStateOverrides(nextOverrides);
     try {
       this._autoStartOverrides = nextOverrides;
+      worker.revision = (worker.revision || 0) + 1;
       worker.setAutoStart(autoStart);
     } catch (err) {
       this._autoStartOverrides = previousOverrides;
@@ -180,16 +193,28 @@ export class WorkerManager {
     };
   }
 
+  setAutoStart(id, autoStart) {
+    this.get(id);
+    return this.coordinator.runSync({ resourceType: 'worker', resourceId: id, action: 'auto-start' },
+      () => this._setAutoStartImpl(id, autoStart));
+  }
+
   async start(id) {
-    return this.get(id).start();
+    const worker = this.get(id);
+    return this.coordinator.run({ resourceType: 'worker', resourceId: id, action: 'start' },
+      () => worker.start());
   }
 
   async stop(id) {
-    return this.get(id).stop();
+    const worker = this.get(id);
+    return this.coordinator.run({ resourceType: 'worker', resourceId: id, action: 'stop' },
+      () => worker.stop());
   }
 
   async restart(id) {
-    return this.get(id).restart();
+    const worker = this.get(id);
+    return this.coordinator.run({ resourceType: 'worker', resourceId: id, action: 'restart' },
+      () => worker.restart());
   }
 
   logs(id, n = 100) {

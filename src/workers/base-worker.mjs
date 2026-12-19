@@ -76,6 +76,7 @@ export class BaseWorker {
     this._startedAt = null;
     this._lastError = null;
     this._health = null;
+    this.revision = 1;
     this._healthCheckedAt = null;
     this._stopping = false;
   }
@@ -130,6 +131,9 @@ export class BaseWorker {
   }
 
   _setState(patch) {
+    if (patch.process !== undefined && patch.process !== this._process) {
+      this.revision = (this.revision || 0) + 1;
+    }
     if (patch.process !== undefined) this._process = patch.process;
     if (patch.ipc !== undefined) this._ipc = patch.ipc;
     if (patch.api !== undefined) this._api = patch.api;
@@ -166,6 +170,9 @@ export class BaseWorker {
       enabled: this.enabled,
       autoStart: this.autoStart,
       desiredState: this.enabled ? this._desiredState : 'stopped',
+      observedState: this._runtimeState(),
+      healthState: this._healthy() ? 'healthy' : (this._process === 'failed' ? 'unhealthy' : 'unknown'),
+      revision: this.revision || 0,
       runtimeState: this._runtimeState(),
       healthy: this._healthy(),
       modelsAvailable: this._modelsAvailable(),

@@ -65,6 +65,21 @@ function classifyNetworkError(err, { providerId, signal, timeoutFlag, timeoutMs,
   return new ProviderError('provider_unreachable', `provider ${providerId} unreachable: ${message}`, { status: 502, providerId });
 }
 
+export function parseRetryAfterMs(headers) {
+  try {
+    if (!headers) return null;
+    let raw = null;
+    if (typeof headers.get === 'function') raw = headers.get('retry-after');
+    else raw = headers['retry-after'] ?? headers['Retry-After'] ?? null;
+    if (raw === null || raw === undefined) return null;
+    const secs = Number(raw);
+    if (Number.isFinite(secs) && secs >= 0) return secs * 1000;
+    const at = Date.parse(String(raw));
+    if (Number.isFinite(at)) return Math.max(0, at - Date.now());
+  } catch {}
+  return null;
+}
+
 export function classifyHttpError(status, text, providerId) {
   const cleaned = redactString(String(text || '').replace(/\s+/g, ' ').trim()).slice(0, 500);
   const detail = cleaned ? `: ${cleaned}` : '';
@@ -198,7 +213,12 @@ export async function fetchJson(url, {
     const text = await readLimitedBody(resp, {
       maxResponseBytes, providerId, signal: ac.signal, context: resp.ok ? '' : 'error ',
     });
-    if (!resp.ok) throw classifyHttpError(resp.status, text, providerId);
+    if (!resp.ok) {
+      const err = classifyHttpError(resp.status, text, providerId);
+      const retryAfterMs = parseRetryAfterMs(resp.headers);
+      if (retryAfterMs !== null) err.retryAfterMs = retryAfterMs;
+      throw err;
+    }
     let json = null;
     try { json = text ? JSON.parse(text) : null; } catch {
       if (!allowNonJson) {
@@ -276,7 +296,10 @@ export async function openUpstreamStream(url, {
       const text = await readLimitedBody(resp, {
         maxResponseBytes, providerId, signal: ac.signal, context: 'error ',
       });
-      throw classifyHttpError(resp.status, text, providerId);
+      const err = classifyHttpError(resp.status, text, providerId);
+      const retryAfterMs = parseRetryAfterMs(resp.headers);
+      if (retryAfterMs !== null) err.retryAfterMs = retryAfterMs;
+      throw err;
     } catch (err) {
       if (err instanceof ProviderError) throw err;
       if (readTimeoutFlag || ac.signal.aborted) {

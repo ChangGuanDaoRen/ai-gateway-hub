@@ -35,10 +35,15 @@ function errorResponse(app, res, err, fallbackStatus = 500, { action = null, key
     'PROVIDER_PRESET_UNKNOWN', 'PROVIDER_KEY_MISSING', 'PROVIDER_CONFIG_CONFLICT', 'LOCAL_RUNTIME_LOOPBACK_ONLY',
     'RUNTIME_ACTION_UNSUPPORTED', 'RUNTIME_HOSTING_DISABLED', 'INVALID_MODEL_ALIAS'].includes(code)) status = 400;
   else if (['PROVIDER_DISABLED', 'PROVIDER_STOPPED'].includes(code)) status = 409;
+  else if (['STALE_REFRESH_RESPONSE', 'PROVIDER_DELETED', 'operation_cancelled'].includes(code)) status = code === 'operation_cancelled' ? 499 : 409;
+  else if (code === 'gateway_shutting_down') status = 503;
+  else if (code === 'refresh_queue_full' || code === 'provider_overloaded') status = 429;
+  else if (code === 'provider_queue_timeout') status = 503;
   else if (code === 'RUNTIME_START_TIMEOUT') status = 504;
   else if (Number.isInteger(err?.status) && err.status >= 400 && err.status <= 599) status = err.status;
   logLine(app, `[providers] ${code}: ${message}`);
   const body = { ok: false, error: { message, code, status } };
+  if (err?.operationId) { body.operationId = err.operationId; body.error.operationId = err.operationId; }
   if (action) body.action = action;
   if (entity) {
     body[key] = entity;
@@ -58,6 +63,9 @@ const OPERATION_STATUS_BY_CODE = new Map([
   ['PROVIDER_STOPPED', 409], ['RUNTIME_START_TIMEOUT', 504], ['RUNTIME_START_FAILED', 502],
   ['RUNTIME_STOP_REQUIRED', 409], ['PROVIDER_OPERATION_CONFLICT', 409],
   ['PROVIDER_TRANSACTION_PARTIAL_FAILURE', 500], ['RUNTIME_TRANSACTION_PARTIAL_FAILURE', 500],
+  ['STALE_REFRESH_RESPONSE', 409], ['PROVIDER_DELETED', 409], ['INVALID_STATE_TRANSITION', 500],
+  ['operation_cancelled', 499], ['gateway_shutting_down', 503], ['refresh_queue_full', 429],
+  ['provider_overloaded', 429], ['provider_queue_timeout', 503],
 ]);
 
 function operationStatus(code, fallback = 500) {

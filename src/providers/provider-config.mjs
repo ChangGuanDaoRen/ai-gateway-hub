@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { AUTH_TYPES, getPreset, defaultBaseUrlForPreset, knownBaseUrlsForPreset } from './provider-registry.mjs';
 import { normalizeProtocols } from '../routing/protocol-capabilities.mjs';
+import { normalizeDesiredState } from './state-machine.mjs';
+import { validateUrlSyntax } from './network-policy.mjs';
 import { atomicWriteFile, atomicWriteJsonFile } from '../security/atomic-file.mjs';
 
 export class ProviderConfigError extends Error {
@@ -269,6 +271,17 @@ export function normalizeProviderConfig(input, { existing = null, preset: preset
   const autoStart = input.autoStart !== undefined
     ? strictBool(input.autoStart, 'autoStart')
     : (base.autoStart !== undefined ? Boolean(base.autoStart) : false);
+  const desiredState = normalizeDesiredState(kind,
+    input.desiredState !== undefined ? input.desiredState : base.desiredState,
+    { enabled });
+  const networkPolicyInput = input.networkPolicy !== undefined ? input.networkPolicy : (base.networkPolicy || {});
+  if (networkPolicyInput !== null && (typeof networkPolicyInput !== 'object' || Array.isArray(networkPolicyInput))) {
+    throw new ProviderConfigError('PROVIDER_CONFIG_INVALID', 'networkPolicy must be an object');
+  }
+  const allowPrivateAddresses = networkPolicyInput?.allowPrivateAddresses !== undefined
+    ? strictBool(networkPolicyInput.allowPrivateAddresses, 'networkPolicy.allowPrivateAddresses')
+    : false;
+  const networkPolicy = { allowPrivateAddresses };
   const hostingInput = input.hosting !== undefined ? input.hosting : base.hosting;
   const hosting = normalizeHosting(hostingInput, base.hosting, { id, kind, presetId: preset.id });
 
@@ -303,6 +316,11 @@ export function normalizeProviderConfig(input, { existing = null, preset: preset
   if (!baseUrl) baseUrl = defaultBaseUrlForPreset(preset, { region, endpoint });
   if (!baseUrl) throw new ProviderConfigError('PROVIDER_CONFIG_INVALID', 'baseUrl is required');
   baseUrl = validateProviderBaseUrl(baseUrl, { kind, presetId: preset.id });
+  try {
+    validateUrlSyntax(baseUrl, { kind, allowPrivateAddresses });
+  } catch (err) {
+    throw new ProviderConfigError(err.code || 'PROVIDER_CONFIG_INVALID', err.message);
+  }
 
   const authInput = input.auth && typeof input.auth === 'object' ? input.auth : {};
   const baseAuth = base.auth && typeof base.auth === 'object' ? base.auth : {};
@@ -368,6 +386,8 @@ export function normalizeProviderConfig(input, { existing = null, preset: preset
     displayName,
     enabled,
     autoStart,
+    desiredState,
+    networkPolicy,
     baseUrl,
     auth: { type: authType, headerName, secretRef: secretRef || null },
     extraHeaders,

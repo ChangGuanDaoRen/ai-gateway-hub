@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { normalizeProtocols } from './protocol-capabilities.mjs';
+import { atomicWriteJsonFile } from '../security/atomic-file.mjs';
 
 function normalizeCapabilities(input) {
   const capabilities = { reasoning: 'unknown', vision: 'unknown', tools: 'unknown' };
@@ -23,6 +24,7 @@ export class ModelRegistry {
     this.logger = logger;
     this.models = new Map();
     this.providers = new Map();
+    this.epochs = new Map();
     this.updatedAt = null;
     this._loadCache();
   }
@@ -63,18 +65,34 @@ export class ModelRegistry {
     }
   }
 
+  providerEpoch(providerId) {
+    return this.epochs.get(providerId) || 0;
+  }
+
+  advanceEpoch(providerId) {
+    const next = (this.epochs.get(providerId) || 0) + 1;
+    this.epochs.set(providerId, next);
+    return next;
+  }
+
   _persist() {
     try {
-      fs.mkdirSync(path.dirname(this.cacheFile), { recursive: true });
       const payload = {
         version: 2,
         updatedAt: this.updatedAt,
         providers: [...this.providers.values()],
         models: [...this.models.values()],
       };
-      const tmp = `${this.cacheFile}.tmp-${process.pid}-${Date.now()}`;
-      fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf8');
-      fs.renameSync(tmp, this.cacheFile);
+      atomicWriteJsonFile(this.cacheFile, payload, {
+        mode: 0o600,
+        backup: true,
+        backupLabel: 'bak',
+        validate: (parsed) => {
+          if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.models)) {
+            throw new Error('model cache payload invalid');
+          }
+        },
+      });
     } catch (err) {
       this.logger(`model cache persist failed: ${err.message}`);
     }
@@ -171,8 +189,16 @@ export class ModelRegistry {
     return { providerId, modelCount: next.size, models: [...next.values()] };
   }
 
-  async syncProvider(provider, rawModels) {
+  _staleResult(providerId, reason = 'stale_epoch') {
+    return { providerId, stale: true, reason, modelCount: 0 };
+  }
+
+  async syncProvider(provider, rawModels, { epoch = null, fence = null } = {}) {
     const providerId = provider.id;
+    if (fence && !fence()) return this._staleResult(providerId, 'fence_rejected');
+    if (epoch !== null && epoch !== undefined && epoch !== this.providerEpoch(providerId)) {
+      return this._staleResult(providerId, 'epoch_mismatch');
+    }
     const caps = typeof provider.getCapabilities === 'function' ? provider.getCapabilities() : {};
     const protocols = caps.protocols || provider.config?.protocols || provider.protocols || [];
     return this._syncProviderModels(provider, rawModels, {
@@ -184,14 +210,22 @@ export class ModelRegistry {
     });
   }
 
-  async syncWorker(worker) {
+  async syncWorker(worker, { epoch = null, fence = null } = {}) {
     const providerId = worker.id;
     const adapterProtocols = normalizeProtocols(worker.status().protocols || worker.adapter.apiProtocols || []);
     if (!worker.status || worker.status().process !== 'running') {
-      return this.markProviderUnavailable(providerId, 'worker is not running');
+      return this.markProviderUnavailable(providerId, 'worker is not running', { epoch, fence });
+    }
+    if (fence && !fence()) return this._staleResult(providerId, 'fence_rejected');
+    if (epoch !== null && epoch !== undefined && epoch !== this.providerEpoch(providerId)) {
+      return this._staleResult(providerId, 'epoch_mismatch');
     }
     try {
       const rawModels = await worker.listModels();
+      if (fence && !fence()) return this._staleResult(providerId, 'fence_rejected');
+      if (epoch !== null && epoch !== undefined && epoch !== this.providerEpoch(providerId)) {
+        return this._staleResult(providerId, 'epoch_mismatch');
+      }
       const result = this._syncProviderModels(worker, rawModels, {
         providerType: 'kernel-worker',
         vendor: 'kernel',
@@ -203,11 +237,15 @@ export class ModelRegistry {
       worker.setModelCount(result.modelCount, null);
       return result;
     } catch (err) {
-      return this.markProviderUnavailable(providerId, err.message);
+      return this.markProviderUnavailable(providerId, err.message, { epoch, fence });
     }
   }
 
-  markProviderUnavailable(providerId, error) {
+  markProviderUnavailable(providerId, error, { epoch = null, fence = null } = {}) {
+    if (fence && !fence()) return this._staleResult(providerId, 'fence_rejected');
+    if (epoch !== null && epoch !== undefined && epoch !== this.providerEpoch(providerId)) {
+      return this._staleResult(providerId, 'epoch_mismatch');
+    }
     const now = new Date().toISOString();
     let count = 0;
     for (const rec of this.models.values()) {
@@ -235,6 +273,9 @@ export class ModelRegistry {
   }
 
   removeProvider(providerId) {
+    // Tombstone: bump epoch so any late sync/refresh result for the removed
+    // provider is rejected instead of resurrecting its models.
+    this.advanceEpoch(providerId);
     for (const [key, rec] of [...this.models.entries()]) {
       if (rec.providerId === providerId) this.models.delete(key);
     }

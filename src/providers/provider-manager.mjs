@@ -22,6 +22,9 @@ import { LlamaCppProvider } from './local/llamacpp.mjs';
 import { HostedRuntimeProcess } from './local/runtime-process.mjs';
 import { KernelProvider } from './kernel/kernel-provider.mjs';
 import { redactString } from '../security/redaction.mjs';
+import { LifecycleCoordinator } from './lifecycle-coordinator.mjs';
+import { assertTransition } from './state-machine.mjs';
+import { enforceOutboundPolicy } from './network-policy.mjs';
 
 function createAdapter(config, { secretStore, preset, logger }) {
   const opts = { secretStore, preset, logger };
@@ -56,8 +59,13 @@ function hostingRuntimeChanged(prevRaw, nextRaw) {
 }
 
 export class ProviderManager {
-  constructor({ root, config = {}, secretStore, providerSecrets, registry, workers = null, logger = () => {}, reservedIds = [] } = {}) {
+  constructor({ root, config = {}, secretStore, providerSecrets, registry, workers = null, logger = () => {}, reservedIds = [], coordinator = null, operationManager = null } = {}) {
     this.root = root || process.cwd();
+    this.coordinator = coordinator || new LifecycleCoordinator({
+      logger: (line) => this._log(line),
+      operationManager,
+    });
+    this.operationManager = operationManager || this.coordinator.operationManager || null;
     this.secretStore = secretStore;
     this.providerSecrets = providerSecrets;
     this.registry = registry;
@@ -92,6 +100,53 @@ export class ProviderManager {
     const state = entry.runtimeState || 'unknown';
     const code = entry.lastError ? ` code=${entry.lastError.split(':')[0]}` : '';
     this._log(`${ts} [${kind}] id=${entry.config.id} action=${action} status=${state}${code}${extra ? ` ${extra}` : ''}`);
+  }
+
+  _bumpRevision(entry) {
+    entry.revision = (entry.revision || 0) + 1;
+    return entry.revision;
+  }
+
+  _setObservedState(entry, next) {
+    const kind = entry.config.kind;
+    if (entry.runtimeState === next) return next;
+    assertTransition(kind, entry.runtimeState, next, entry.config.id);
+    entry.runtimeState = next;
+    this._bumpRevision(entry);
+    return next;
+  }
+
+  _desiredActive(entry) {
+    if (!entry.config.enabled) return false;
+    const desired = this._desiredState(entry);
+    return entry.config.kind === 'local-runtime' ? desired === 'connected' : desired === 'running';
+  }
+
+  _healthState(entry, runtimeState) {
+    if (!entry.config.enabled || runtimeState === 'disabled') return 'unknown';
+    if (entry.health?.ok === true) return 'healthy';
+    if (entry.health?.ok === false) return 'unhealthy';
+    return 'unknown';
+  }
+
+  _reconciliationState(entry, runtimeState) {
+    if (!entry.config.enabled) return 'idle';
+    if (['starting', 'connecting', 'disconnecting'].includes(runtimeState)) return 'reconciling';
+    if (this._desiredActive(entry) && (runtimeState === 'failed' || (entry.nextRetryAt && Date.parse(entry.nextRetryAt) > Date.now()))) {
+      return 'retrying';
+    }
+    return 'idle';
+  }
+
+  _persistDesired(entry, desired) {
+    if (entry.config.desiredState === desired) return;
+    const config = { ...entry.config, desiredState: desired };
+    const nextProviders = [...this.entries.values()].map((e) => (e.config.id === config.id ? config : e.config));
+    this._persistMutation({
+      configSnapshot: this._snapshotConfig(),
+      nextProviders,
+      onCommit: () => { entry.config = config; },
+    });
   }
 
   _loadFile() {
@@ -226,10 +281,10 @@ export class ProviderManager {
     await entry.hosted.start();
     if (previousConnected) {
       await this._waitForRuntimeReady(entry);
-      entry.runtimeState = 'connected';
+      this._setObservedState(entry, 'connected');
       entry.runtimeConnected = true;
     } else {
-      entry.runtimeState = previousRuntimeState;
+      this._setObservedState(entry, previousRuntimeState);
       entry.runtimeConnected = Boolean(previousConnected);
     }
     entry.lastError = null;
@@ -344,6 +399,7 @@ export class ProviderManager {
       preset,
       adapter,
       hosted,
+      revision: (previous?.revision || 0) + 1,
       status: status || previous?.status || (config.enabled ? 'ok' : 'disabled'),
       runtimeState: config.enabled ? state : 'disabled',
       runtimeConnected: config.kind === 'local-runtime'
@@ -361,6 +417,10 @@ export class ProviderManager {
       autoRetryWindowStart: Number.isFinite(previous?.autoRetryWindowStart) ? previous.autoRetryWindowStart : 0,
       health: previous?.health ? { ...previous.health } : { ok: null, checkedAt: null, error: null, latencyMs: null },
       modelCount: previous?.modelCount ?? 0,
+      metrics: previous?.metrics ? { ...previous.metrics } : {
+        requests: 0, errors: 0, rateLimited: 0, activeRequests: 0, activeStreams: 0,
+        totalLatencyMs: 0, lastSuccessAt: null, lastFailureAt: null,
+      },
     };
     return entry;
   }
@@ -434,6 +494,11 @@ export class ProviderManager {
   }
 
   _desiredState(entry) {
+    const configured = entry.config.desiredState;
+    if (configured === 'running' || configured === 'stopped' || configured === 'connected' || configured === 'disconnected') {
+      return configured;
+    }
+    // Legacy config migration fallback (expected persisted at load time).
     if (!entry.config.enabled) return entry.config.kind === 'local-runtime' ? 'disconnected' : 'stopped';
     if (entry.config.kind === 'local-runtime') {
       return entry.runtimeConnected && entry.runtimeState === 'connected' ? 'connected' : 'disconnected';
@@ -490,6 +555,12 @@ export class ProviderManager {
       enabled: config.enabled,
       autoStart: Boolean(config.autoStart),
       desiredState: this._desiredState(entry),
+      observedState: runtimeState,
+      healthState: this._healthState(entry, runtimeState),
+      reconciliationState: this._reconciliationState(entry, runtimeState),
+      revision: entry.revision || 0,
+      lastOperation: this.coordinator ? this.coordinator.latestFor(config.id, { resourceType: 'provider' }) : null,
+      activeOperation: this.coordinator ? this.coordinator.activeFor(config.id, { resourceType: 'provider' }) : null,
       runtimeState,
       runtimeConnected: config.kind === 'local-runtime' ? runtimeState === 'connected' : null,
       healthy: this._healthy(entry),
@@ -506,6 +577,7 @@ export class ProviderManager {
       manualModels: (config.manualModels || []).map((m) => ({ ...m, protocols: [...(m.protocols || [])], capabilities: { ...m.capabilities } })),
       timeoutMs: config.timeoutMs,
       streamIdleTimeoutMs: config.streamIdleTimeoutMs ?? config.timeoutMs,
+      networkPolicy: { allowPrivateAddresses: config.networkPolicy?.allowPrivateAddresses === true },
       ...(config.region !== undefined ? { region: config.region } : {}),
       ...(config.workspaceId !== undefined ? { workspaceId: config.workspaceId } : {}),
       ...(config.billingPlan !== undefined ? { billingPlan: config.billingPlan } : {}),
@@ -526,6 +598,7 @@ export class ProviderManager {
       retryPolicy: { ...this._retryPolicy },
       health: { ...entry.health, ok: entry.health?.ok ?? null },
       modelCount: entry.modelCount,
+      metrics: entry.metrics ? { ...entry.metrics } : null,
       capabilities,
       ...(hostingStatus ? {
         hosting: {
@@ -599,9 +672,11 @@ export class ProviderManager {
     return { type: 'set', name, value: apiKey };
   }
 
-  create(input) {
+  _createImpl(input) {
     this._assertConfigWritable();
-    const { apiKey, clearApiKey, cleaned } = this._extractApiKey(input);
+    const { apiKey, clearApiKey, cleaned: rawCleaned } = this._extractApiKey(input);
+    const cleaned = { ...rawCleaned };
+    delete cleaned.desiredState;
     const rawId = String(cleaned?.id || '').trim();
     if (rawId && this.entries.has(rawId)) {
       throw new ProviderConfigError('PROVIDER_ALREADY_EXISTS', `provider already exists: ${rawId}`);
@@ -644,15 +719,19 @@ export class ProviderManager {
     return this.summary(entry);
   }
 
-  update(id, input) {
+  _updateImpl(id, input) {
     this._assertConfigWritable();
     const entry = this.getEntry(id);
     this._assertNotBusy(id, 'update');
-    const { apiKey, clearApiKey, cleaned } = this._extractApiKey(input);
+    const { apiKey, clearApiKey, cleaned: rawCleaned } = this._extractApiKey(input);
+    const cleaned = { ...rawCleaned };
+    delete cleaned.desiredState;
     const config = normalizeProviderConfig({ ...cleaned, id }, {
       existing: entry.config,
       reservedIds: this.reservedIds,
     });
+    if (!config.enabled) config.desiredState = config.kind === 'local-runtime' ? 'disconnected' : 'stopped';
+    else if (!entry.config.enabled) config.desiredState = config.kind === 'local-runtime' ? 'disconnected' : 'running';
     if (entry.hosted?.isOwned()) {
       const changes = [];
       if (config.baseUrl !== entry.config.baseUrl) changes.push('baseUrl');
@@ -701,6 +780,9 @@ export class ProviderManager {
     } else if (config.kind === 'local-runtime' && config.baseUrl !== entry.config.baseUrl) {
       nextState = entry.runtimeState === 'connected' ? 'disconnected' : entry.runtimeState;
     }
+    if (config.kind === 'local-runtime' && nextState !== entry.runtimeState) {
+      assertTransition(config.kind, entry.runtimeState, nextState, id);
+    }
     const candidate = this._makeEntry(config, { previous: entry, runtimeState: nextState });
     const nextProviders = [...this.entries.values()].map((e) => (e.config.id === id ? config : e.config));
     const configSnapshot = this._snapshotConfig();
@@ -726,7 +808,7 @@ export class ProviderManager {
     return this.summary(candidate);
   }
 
-  async remove(id) {
+  async _removeImpl(id) {
     this._assertConfigWritable();
     const entry = this.getEntry(id);
     this._assertNotBusy(id, 'delete');
@@ -771,7 +853,7 @@ export class ProviderManager {
             await this._restoreHostedAfterFailedMutation(entry, previousRuntimeState, previousConnected);
           } catch (restoreErr) {
             const failureAt = new Date().toISOString();
-            entry.runtimeState = 'failed';
+            try { this._setObservedState(entry, 'failed'); } catch { entry.runtimeState = 'failed'; }
             entry.runtimeConnected = false;
             entry.lastError = `partial_failure: ${redactString(restoreErr?.message || String(restoreErr))}`;
             entry.lastErrorAt = failureAt;
@@ -789,6 +871,84 @@ export class ProviderManager {
     }
   }
 
+  // ---- public lifecycle operations (all routed through LifecycleCoordinator) ----
+  create(input) {
+    const rawId = String(input?.id || '').trim();
+    const resourceId = rawId || `new-${String(input?.preset || 'provider')}`;
+    return this.coordinator.runSync({ resourceType: 'provider', resourceId, action: 'create' },
+      () => this._createImpl(input));
+  }
+
+  update(id, input) {
+    return this.coordinator.runSync({ resourceType: 'provider', resourceId: id, action: 'update' },
+      () => this._updateImpl(id, input));
+  }
+
+  async remove(id) {
+    return this.coordinator.run({ resourceType: 'provider', resourceId: id, action: 'delete' },
+      () => this._removeImpl(id));
+  }
+
+  async setAutoStart(id, autoStart) {
+    return this.coordinator.runSync({ resourceType: 'provider', resourceId: id, action: 'auto-start' },
+      () => this._setAutoStartImpl(id, autoStart));
+  }
+
+  async setEnabled(id, enabled) {
+    return this.coordinator.run({ resourceType: 'provider', resourceId: id, action: enabled ? 'enable' : 'disable' },
+      () => this._setEnabledImpl(id, enabled));
+  }
+
+  async test(id) {
+    return this.coordinator.run({ resourceType: 'provider', resourceId: id, action: 'test', coalesce: true },
+      () => this._testImpl(id));
+  }
+
+  async start(id) {
+    return this.coordinator.run({ resourceType: 'provider', resourceId: id, action: 'start' },
+      () => this._startImpl(id));
+  }
+
+  async stop(id) {
+    return this.coordinator.run({ resourceType: 'provider', resourceId: id, action: 'stop' },
+      () => this._stopImpl(id));
+  }
+
+  async refreshModels(id, opts = {}) {
+    const options = opts && typeof opts === 'object' ? opts : {};
+    const { auto = false, idempotencyKey = null, deadlineMs = null, cancellable = true } = options;
+    return this.coordinator.run({
+      resourceType: 'provider', resourceId: id, action: 'refresh-models',
+      coalesce: true, cancellable, idempotencyKey, deadlineMs,
+    }, (ctx) => this._refreshModelsImpl(id, { auto, operationCtx: ctx }));
+  }
+
+  async connectRuntime(id) {
+    return this.coordinator.run({ resourceType: 'provider', resourceId: id, action: 'connect' },
+      () => this._connectRuntimeImpl(id));
+  }
+
+  async disconnectRuntime(id, opts = {}) {
+    const { stopHosted = false } = opts || {};
+    return this.coordinator.run({ resourceType: 'provider', resourceId: id, action: 'disconnect' },
+      () => this._disconnectRuntimeImpl(id, { stopHosted }));
+  }
+
+  async startHosted(id) {
+    return this.coordinator.run({ resourceType: 'provider', resourceId: id, action: 'host-start' },
+      () => this._startHostedImpl(id));
+  }
+
+  async stopHosted(id) {
+    return this.coordinator.run({ resourceType: 'provider', resourceId: id, action: 'host-stop' },
+      () => this._stopHostedImpl(id));
+  }
+
+  async runtimeModelAction(id, action, model) {
+    return this.coordinator.run({ resourceType: 'provider', resourceId: id, action: `model-${action}` },
+      () => this._runtimeModelActionImpl(id, action, model));
+  }
+
   _generateId(presetId) {
     const base = String(presetId || 'provider').replace(/[^a-z0-9-]/g, '-').toLowerCase() || 'provider';
     for (let i = 1; i < 10000; i += 1) {
@@ -799,7 +959,7 @@ export class ProviderManager {
     throw new ProviderConfigError('PROVIDER_ID_CONFLICT', 'could not allocate a provider id');
   }
 
-  async setAutoStart(id, autoStart) {
+  _setAutoStartImpl(id, autoStart) {
     this._assertConfigWritable();
     const entry = this.getEntry(id);
     this._assertNotBusy(id, 'auto-start');
@@ -817,7 +977,7 @@ export class ProviderManager {
     return this.summary(entry);
   }
 
-  async setEnabled(id, enabled) {
+  async _setEnabledImpl(id, enabled) {
     this._assertConfigWritable();
     const entry = this.getEntry(id);
     const next = this._requireBoolean(enabled, 'enabled');
@@ -827,18 +987,24 @@ export class ProviderManager {
     try {
       const previousRuntimeState = entry.runtimeState;
       const previousConnected = entry.runtimeConnected;
-      const config = { ...entry.config, enabled: next };
+      const config = {
+        ...entry.config,
+        enabled: next,
+        desiredState: next
+          ? (entry.config.kind === 'local-runtime' ? 'disconnected' : 'running')
+          : (entry.config.kind === 'local-runtime' ? 'disconnected' : 'stopped'),
+      };
       const nextProviders = [...this.entries.values()].map((e) => (e.config.id === id ? config : e.config));
       const commitEnabledState = () => {
         entry.config = config;
         if (!next) {
-          entry.runtimeState = 'disabled';
+          this._setObservedState(entry, 'disabled');
           entry.runtimeConnected = config.kind === 'local-runtime' ? false : null;
         } else if (config.kind === 'local-runtime') {
-          entry.runtimeState = 'disconnected';
+          this._setObservedState(entry, 'disconnected');
           entry.runtimeConnected = false;
         } else {
-          entry.runtimeState = 'running';
+          this._setObservedState(entry, 'running');
         }
       };
       if (!next && entry.hosted?.isOwned()) {
@@ -848,7 +1014,7 @@ export class ProviderManager {
         const stopped = await entry.hosted.stop();
         if (!stopped?.ok) {
           if (entry.hosted.isOwned()) {
-            entry.runtimeState = previousConnected ? 'connected' : previousRuntimeState;
+            try { this._setObservedState(entry, previousConnected ? 'connected' : previousRuntimeState); } catch {}
             entry.runtimeConnected = Boolean(previousConnected);
           }
           const provider = this.summary(entry);
@@ -873,7 +1039,7 @@ export class ProviderManager {
             await this._restoreHostedAfterFailedMutation(entry, previousRuntimeState, previousConnected);
           } catch (restoreErr) {
             const failureAt = new Date().toISOString();
-            entry.runtimeState = 'failed';
+            try { this._setObservedState(entry, 'failed'); } catch { entry.runtimeState = 'failed'; }
             entry.runtimeConnected = false;
             entry.lastError = `partial_failure: ${redactString(restoreErr?.message || String(restoreErr))}`;
             entry.lastErrorAt = failureAt;
@@ -908,7 +1074,7 @@ export class ProviderManager {
     }
   }
 
-  async test(id) {
+  async _testImpl(id) {
     const existing = this._testPromises.get(id);
     if (existing) return existing;
     const p = (async () => {
@@ -916,6 +1082,7 @@ export class ProviderManager {
       const startedAt = Date.now();
       let result;
       try {
+        await this._enforceNetwork(entry);
         result = await entry.adapter.testConnection();
       } catch (err) {
         result = {
@@ -935,7 +1102,7 @@ export class ProviderManager {
         entry.lastError = result.error ? `${result.error.code}: ${result.error.message}` : 'test failed';
         entry.lastErrorAt = now;
         if (entry.config.kind === 'local-runtime' && entry.runtimeState !== 'connected') {
-          entry.runtimeState = 'failed';
+          try { this._setObservedState(entry, 'failed'); } catch {}
           entry.runtimeConnected = false;
         }
       }
@@ -962,7 +1129,7 @@ export class ProviderManager {
     return ['running', 'starting', 'degraded', 'failed'].includes(entry.runtimeState);
   }
 
-  async start(id) {
+  async _startImpl(id) {
     const entry = this.getEntry(id);
     if (entry.config.kind === 'local-runtime') return this.connectRuntime(id);
     if (!entry.config.enabled) {
@@ -971,18 +1138,19 @@ export class ProviderManager {
     if (entry.runtimeState === 'starting') {
       return { ok: true, action: 'start', status: this.summary(entry), provider: this.summary(entry) };
     }
-    entry.runtimeState = 'starting';
+    this._persistDesired(entry, 'running');
+    this._setObservedState(entry, 'starting');
     entry.lastError = null;
     entry.lastErrorAt = null;
     this._logLifecycle(entry, 'start');
     try {
       const result = await this.refreshModels(id);
-      if (entry.runtimeState === 'starting') entry.runtimeState = 'running';
+      if (entry.runtimeState === 'starting') this._setObservedState(entry, 'running');
       this._logLifecycle(entry, 'start', 'ok=true');
       const provider = this.summary(entry);
       return { ...result, ok: true, action: 'start', status: provider, provider };
     } catch (err) {
-      entry.runtimeState = 'failed';
+      try { this._setObservedState(entry, 'failed'); } catch {}
       entry.lastError = `${err.code || 'provider_start_failed'}: ${redactString(err.message || String(err))}`;
       entry.lastErrorAt = new Date().toISOString();
       if (this.registry?.markProviderUnavailable) this.registry.markProviderUnavailable(id, entry.lastError);
@@ -998,12 +1166,13 @@ export class ProviderManager {
     }
   }
 
-  async stop(id) {
+  async _stopImpl(id) {
     const entry = this.getEntry(id);
     if (entry.config.kind === 'local-runtime') {
       return this.disconnectRuntime(id, { stopHosted: true });
     }
-    entry.runtimeState = entry.config.enabled ? 'stopped' : 'disabled';
+    this._persistDesired(entry, 'stopped');
+    this._setObservedState(entry, entry.config.enabled ? 'stopped' : 'disabled');
     if (this.registry?.markProviderUnavailable) {
       this.registry.markProviderUnavailable(id, entry.config.enabled ? 'provider stopped' : 'provider disabled');
     }
@@ -1042,7 +1211,9 @@ export class ProviderManager {
   }
 
   _canAutoRefresh(entry, now = Date.now()) {
-    if (!this._activeForRefresh(entry)) return false;
+    const active = this._activeForRefresh(entry);
+    const recoverable = this._desiredActive(entry) && entry.runtimeState === 'failed';
+    if (!active && !recoverable) return false;
     if (this._refreshPromises.has(entry.config.id)) return false;
     if (entry.nextRetryAt && now < Date.parse(entry.nextRetryAt)) return false;
     if (!entry.autoRetryWindowStart || now - entry.autoRetryWindowStart > this._retryPolicy.budgetWindowMs) {
@@ -1061,14 +1232,38 @@ export class ProviderManager {
     return true;
   }
 
-  async refreshModels(id, { auto = false } = {}) {
+  async _enforceNetwork(entry) {
+    await enforceOutboundPolicy(entry.config.baseUrl, {
+      kind: entry.config.kind,
+      allowPrivateAddresses: entry.config.networkPolicy?.allowPrivateAddresses === true,
+      logger: (line) => this._log(line),
+    });
+  }
+
+  _assertRefreshFence(id, entry, startedRevision) {
+    if (this.entries.get(id) !== entry) {
+      throw new ProviderError('PROVIDER_DELETED', `provider ${id} was removed during refresh`, { status: 409, providerId: id });
+    }
+    if ((entry.revision || 0) !== startedRevision) {
+      throw new ProviderError('STALE_REFRESH_RESPONSE',
+        `provider ${id} changed during refresh (revision ${startedRevision} -> ${entry.revision}); stale result discarded`, {
+          status: 409, providerId: id,
+        });
+    }
+    if (!entry.config.enabled) {
+      throw new ProviderConfigError('PROVIDER_DISABLED', `provider is disabled: ${id}`);
+    }
+  }
+
+  async _refreshModelsImpl(id, { auto = false, operationCtx = null } = {}) {
     const existing = this._refreshPromises.get(id);
     if (existing) return existing;
     const p = (async () => {
       const entry = this.getEntry(id);
+      const startedRevision = entry.revision || 0;
       entry.lastRefreshAttempt = new Date().toISOString();
       if (!entry.config.enabled) {
-        entry.runtimeState = 'disabled';
+        try { this._setObservedState(entry, 'disabled'); } catch {}
         const err = new ProviderConfigError('PROVIDER_DISABLED', `provider is disabled: ${id}`);
         throw err;
       }
@@ -1082,10 +1277,32 @@ export class ProviderManager {
       }
       const startedAt = Date.now();
       try {
-        const models = await entry.adapter.listModels({
+        const listOpts = {
           headerTimeoutMs: entry.config.timeoutMs,
           streamIdleTimeoutMs: entry.config.streamIdleTimeoutMs,
-        });
+        };
+        if (operationCtx?.signal) listOpts.signal = operationCtx.signal;
+        await this._enforceNetwork(entry);
+        const models = await entry.adapter.listModels(listOpts);
+        // Generation/revision fence: a stale result must never overwrite a
+        // removed/updated/disabled provider or resurrect its models.
+        this._assertRefreshFence(id, entry, startedRevision);
+        const epoch = this.registry?.providerEpoch ? this.registry.providerEpoch(id) : null;
+        if (this.registry?.syncProvider) {
+          const sync = await this.registry.syncProvider(entry.adapter, models, {
+            epoch,
+            fence: () => this.entries.get(id) === entry
+              && (entry.revision || 0) === startedRevision
+              && entry.config.enabled === true,
+          });
+          if (sync && sync.stale) {
+            throw new ProviderError('STALE_REFRESH_RESPONSE',
+              `provider ${id} refresh result rejected by registry fence (${sync.reason || 'stale'})`, {
+                status: 409, providerId: id,
+              });
+          }
+        }
+        this._assertRefreshFence(id, entry, startedRevision);
         const now = new Date().toISOString();
         entry.lastSync = now;
         entry.lastError = null;
@@ -1094,20 +1311,27 @@ export class ProviderManager {
         this._resetRetryState(entry);
         if (entry.config.kind === 'local-runtime') {
           entry.runtimeConnected = true;
-          if (['connecting', 'failed', 'disconnected'].includes(entry.runtimeState)) entry.runtimeState = 'connected';
+          if (['connecting', 'failed', 'disconnected'].includes(entry.runtimeState)) this._setObservedState(entry, 'connected');
         } else if (['starting', 'failed', 'stopped'].includes(entry.runtimeState)) {
-          entry.runtimeState = 'running';
+          this._setObservedState(entry, 'running');
         }
         entry.health = { ok: true, checkedAt: now, error: null, latencyMs: Date.now() - startedAt };
-        if (this.registry?.syncProvider) {
-          this.registry.syncProvider(entry.adapter, models);
-        }
         this._logLifecycle(entry, 'refresh-models', `count=${models.length} ms=${Date.now() - startedAt}`);
         const provider = this.summary(entry);
         return { ok: true, action: 'refresh-models', providerId: id, modelCount: models.length, status: provider, provider };
       } catch (err) {
         const code = err?.code || 'provider_refresh_failed';
         const message = redactString(err?.message || String(err));
+        if (code === 'STALE_REFRESH_RESPONSE' || code === 'PROVIDER_DELETED') {
+          this._logLifecycle(entry, 'refresh-models', `ok=false stale=true code=${code}`);
+          throw err;
+        }
+        const cancelled = code === 'operation_cancelled' || err?.name === 'AbortError';
+        if (cancelled) {
+          const err2 = new ProviderError('operation_cancelled', 'refresh cancelled', { status: 499, providerId: id });
+          this._logLifecycle(entry, 'refresh-models', 'cancelled');
+          throw err2;
+        }
         const failureAt = new Date().toISOString();
         this._recordRefreshFailure(entry, err, { auto });
         entry.lastError = `${code}: ${message}`;
@@ -1115,9 +1339,11 @@ export class ProviderManager {
         entry.health = { ok: false, checkedAt: failureAt, error: entry.lastError, latencyMs: null };
         if (entry.config.kind === 'local-runtime') {
           entry.runtimeConnected = false;
-          if (!['disabled', 'stopped'].includes(entry.runtimeState)) entry.runtimeState = 'failed';
+          if (!['disabled', 'stopped'].includes(entry.runtimeState)) {
+            try { this._setObservedState(entry, 'failed'); } catch {}
+          }
         } else if (entry.runtimeState === 'starting') {
-          entry.runtimeState = 'failed';
+          try { this._setObservedState(entry, 'failed'); } catch {}
         }
         if (this.registry?.markProviderUnavailable) this.registry.markProviderUnavailable(id, entry.lastError);
         this._logLifecycle(entry, 'refresh-models',
@@ -1148,6 +1374,8 @@ export class ProviderManager {
   async ensureFresh(ttlMs = 60000) {
     const now = Date.now();
     const entries = [...this.entries.values()].filter((e) => {
+      if (!this._desiredActive(e)) return false;
+      if (e.runtimeState === 'failed') return true;
       if (!this._activeForRefresh(e)) return false;
       if (!e.lastSync) return true;
       const last = Date.parse(e.lastSync);
@@ -1156,10 +1384,31 @@ export class ProviderManager {
     if (!entries.length) return [];
     const selected = entries.filter((e) => this._canAutoRefresh(e, now));
     if (!selected.length) return [];
-    const results = await Promise.allSettled(selected.map((e) => this.refreshModels(e.config.id, { auto: true })));
+    const results = await Promise.allSettled(selected.map((e) => {
+      if (e.runtimeState === 'failed') {
+        const recover = e.config.kind === 'local-runtime'
+          ? this.connectRuntime(e.config.id)
+          : this.start(e.config.id);
+        return recover.then((res) => {
+          if (res && res.ok === false) {
+            const code = res.error?.code || res.code || 'auto_recovery_failed';
+            const err = Object.assign(new Error(res.error?.message || `auto recovery failed (${code})`), { code });
+            this._recordRefreshFailure(e, err, { auto: true });
+            throw err;
+          }
+          return res;
+        }, (err) => {
+          if (err?.code !== 'PROVIDER_OPERATION_CONFLICT' && err?.code !== 'gateway_shutting_down') {
+            this._recordRefreshFailure(e, err, { auto: true });
+          }
+          throw err;
+        });
+      }
+      return this.refreshModels(e.config.id, { auto: true });
+    }));
     return results.map((r, i) => r.status === 'fulfilled' ? r.value : {
       ok: false,
-      action: 'refresh-models',
+      action: selected[i].runtimeState === 'failed' ? 'auto-recover' : 'refresh-models',
       providerId: selected[i].config.id,
       status: this.summary(selected[i]),
       error: r.reason?.message || String(r.reason),
@@ -1215,7 +1464,7 @@ export class ProviderManager {
       });
   }
 
-  async connectRuntime(id) {
+  async _connectRuntimeImpl(id) {
     const entry = this.getEntry(id);
     if (entry.config.kind !== 'local-runtime') {
       throw new ProviderConfigError('NOT_A_LOCAL_RUNTIME', `provider is not a local runtime: ${id}`);
@@ -1227,13 +1476,15 @@ export class ProviderManager {
       const provider = this.summary(entry);
       return { ok: true, action: 'connect', tested: true, status: provider, provider };
     }
-    entry.runtimeState = 'connecting';
+    this._persistDesired(entry, 'connected');
+    this._setObservedState(entry, 'connecting');
     entry.runtimeConnected = false;
     entry.lastError = null;
     entry.lastErrorAt = null;
     this._logLifecycle(entry, 'connect');
     let result;
     try {
+      await this._enforceNetwork(entry);
       if (entry.config.hosting?.enabled) {
         await entry.hosted.start();
         result = await this._waitForRuntimeReady(entry);
@@ -1246,7 +1497,7 @@ export class ProviderManager {
       }
       const code = err?.code || 'runtime_connect_failed';
       const message = redactString(err?.message || String(err));
-      entry.runtimeState = 'failed';
+      try { this._setObservedState(entry, 'failed'); } catch {}
       entry.runtimeConnected = false;
       entry.lastError = `${code}: ${message}`;
       entry.lastErrorAt = new Date().toISOString();
@@ -1267,7 +1518,7 @@ export class ProviderManager {
     if (!result || !result.ok) {
       const code = result?.error?.code || 'runtime_connect_failed';
       const message = redactString(result?.error?.message || 'runtime connection test failed');
-      entry.runtimeState = 'failed';
+      try { this._setObservedState(entry, 'failed'); } catch {}
       entry.runtimeConnected = false;
       entry.lastError = `${code}: ${message}`;
       entry.lastErrorAt = new Date().toISOString();
@@ -1288,7 +1539,7 @@ export class ProviderManager {
     }
     const now = new Date().toISOString();
     entry.lastTest = now;
-    entry.runtimeState = 'connected';
+    this._setObservedState(entry, 'connected');
     entry.runtimeConnected = true;
     entry.health = { ok: true, checkedAt: now, error: null, latencyMs: result.latencyMs ?? null };
     entry.lastError = null;
@@ -1312,10 +1563,13 @@ export class ProviderManager {
     };
   }
 
-  async disconnectRuntime(id, { stopHosted = false } = {}) {
+  async _disconnectRuntimeImpl(id, { stopHosted = false } = {}) {
     const entry = this.getEntry(id);
     if (entry.config.kind !== 'local-runtime') {
       throw new ProviderConfigError('NOT_A_LOCAL_RUNTIME', `provider is not a local runtime: ${id}`);
+    }
+    if (entry.runtimeState === 'connected') {
+      try { this._setObservedState(entry, 'disconnecting'); } catch {}
     }
     if (stopHosted && entry.hosted?.isOwned()) {
       const result = await entry.hosted.stop();
@@ -1324,7 +1578,8 @@ export class ProviderManager {
           `failed to stop managed runtime ${id}: ${result.reason || 'unknown'}`, { status: 409, providerId: id });
       }
     }
-    entry.runtimeState = entry.config.enabled ? 'disconnected' : 'disabled';
+    this._persistDesired(entry, 'disconnected');
+    this._setObservedState(entry, entry.config.enabled ? 'disconnected' : 'disabled');
     entry.runtimeConnected = false;
     if (this.registry?.markProviderUnavailable) {
       this.registry.markProviderUnavailable(id, entry.config.enabled ? 'runtime disconnected by administrator' : 'provider disabled');
@@ -1334,7 +1589,7 @@ export class ProviderManager {
     return { ok: true, action: 'disconnect', stoppedHosted: Boolean(stopHosted), status: provider, provider };
   }
 
-  async startHosted(id) {
+  async _startHostedImpl(id) {
     const entry = this.getEntry(id);
     if (entry.config.kind !== 'local-runtime') {
       throw new ProviderConfigError('NOT_A_LOCAL_RUNTIME', `provider is not a local runtime: ${id}`);
@@ -1347,7 +1602,7 @@ export class ProviderManager {
     return { ...result, action: 'host-start' };
   }
 
-  async stopHosted(id) {
+  async _stopHostedImpl(id) {
     const entry = this.getEntry(id);
     if (entry.config.kind !== 'local-runtime') {
       throw new ProviderConfigError('NOT_A_LOCAL_RUNTIME', `provider is not a local runtime: ${id}`);
@@ -1361,7 +1616,8 @@ export class ProviderManager {
       throw new ProviderError('RUNTIME_STOP_FAILED',
         `failed to stop managed runtime ${id}: ${result.reason || 'unknown'}`, { status: 409, providerId: id });
     }
-    entry.runtimeState = entry.config.enabled ? 'disconnected' : 'disabled';
+    this._persistDesired(entry, 'disconnected');
+    this._setObservedState(entry, entry.config.enabled ? 'disconnected' : 'disabled');
     entry.runtimeConnected = false;
     if (this.registry?.markProviderUnavailable) {
       this.registry.markProviderUnavailable(id, 'managed runtime stopped by administrator');
@@ -1390,7 +1646,7 @@ export class ProviderManager {
     this._logLifecycle(entry, 'hosted-exit', `reason=${ev.reason || 'unknown'} code=${ev.code ?? 'null'}`);
     if (ev.wasStopping) return;
     if (entry.runtimeState === 'connected' || entry.runtimeState === 'connecting') {
-      entry.runtimeState = 'failed';
+      try { this._setObservedState(entry, 'failed'); } catch {}
       entry.runtimeConnected = false;
       entry.lastError = `managed runtime exited unexpectedly (${ev.reason || 'unknown'})`;
       entry.lastErrorAt = new Date().toISOString();
@@ -1399,7 +1655,7 @@ export class ProviderManager {
     }
   }
 
-  async runtimeModelAction(id, action, model) {
+  async _runtimeModelActionImpl(id, action, model) {
     const entry = this.getEntry(id);
     if (entry.config.kind !== 'local-runtime') {
       throw new ProviderConfigError('NOT_A_LOCAL_RUNTIME', `provider is not a local runtime: ${id}`);
@@ -1455,31 +1711,63 @@ export class ProviderManager {
         });
       }
     }
-    return adapter.invoke({ protocol, model, request, signal });
+    const startedAt = Date.now();
+    const m = entry?.metrics;
+    const isStream = Boolean(request && typeof request === 'object' && request.stream === true);
+    if (m) {
+      m.requests += 1;
+      m.activeRequests += 1;
+      if (isStream) m.activeStreams += 1;
+    }
+    try {
+      if (entry) await this._enforceNetwork(entry);
+      const result = await adapter.invoke({ protocol, model, request, signal });
+      if (m) {
+        m.totalLatencyMs += Date.now() - startedAt;
+        m.lastSuccessAt = new Date().toISOString();
+      }
+      return result;
+    } catch (err) {
+      if (m) {
+        m.errors += 1;
+        if (err?.status === 429 || err?.upstreamStatus === 429 || err?.code === 'provider_rate_limited') m.rateLimited += 1;
+        m.lastFailureAt = new Date().toISOString();
+        m.totalLatencyMs += Date.now() - startedAt;
+      }
+      throw err;
+    } finally {
+      if (m) {
+        m.activeRequests = Math.max(0, m.activeRequests - 1);
+        if (isStream) m.activeStreams = Math.max(0, m.activeStreams - 1);
+      }
+    }
   }
 
   addManualModel(id, input) {
-    const entry = this.getEntry(id);
-    const modelId = typeof input === 'string' ? input : input?.id;
-    if (typeof modelId !== 'string' || !modelId.trim()) {
-      throw new ProviderConfigError('PROVIDER_CONFIG_INVALID', 'model id is required');
-    }
-    const existing = entry.config.manualModels || [];
-    if (existing.some((m) => m.id === modelId.trim())) {
-      throw new ProviderConfigError('PROVIDER_MODEL_EXISTS', `manual model already exists: ${modelId}`);
-    }
-    const updated = this.update(id, { manualModels: [...existing, input] });
-    return updated;
+    return this.coordinator.runSync({ resourceType: 'provider', resourceId: id, action: 'add-model' }, () => {
+      const entry = this.getEntry(id);
+      const modelId = typeof input === 'string' ? input : input?.id;
+      if (typeof modelId !== 'string' || !modelId.trim()) {
+        throw new ProviderConfigError('PROVIDER_CONFIG_INVALID', 'model id is required');
+      }
+      const existing = entry.config.manualModels || [];
+      if (existing.some((m) => m.id === modelId.trim())) {
+        throw new ProviderConfigError('PROVIDER_MODEL_EXISTS', `manual model already exists: ${modelId}`);
+      }
+      return this.update(id, { manualModels: [...existing, input] });
+    });
   }
 
   removeManualModel(id, rawModelId) {
-    const entry = this.getEntry(id);
-    const existing = entry.config.manualModels || [];
-    const next = existing.filter((m) => m.id !== rawModelId);
-    if (next.length === existing.length) {
-      throw new ProviderConfigError('PROVIDER_MODEL_NOT_FOUND', `manual model not found: ${rawModelId}`);
-    }
-    return this.update(id, { manualModels: next });
+    return this.coordinator.runSync({ resourceType: 'provider', resourceId: id, action: 'remove-model' }, () => {
+      const entry = this.getEntry(id);
+      const existing = entry.config.manualModels || [];
+      const next = existing.filter((m) => m.id !== rawModelId);
+      if (next.length === existing.length) {
+        throw new ProviderConfigError('PROVIDER_MODEL_NOT_FOUND', `manual model not found: ${rawModelId}`);
+      }
+      return this.update(id, { manualModels: next });
+    });
   }
 
   getStatusSummary() {
