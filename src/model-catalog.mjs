@@ -65,17 +65,33 @@ export class ModelCatalog {
   }
 
   // 上游目录未声明档位但实测支持的模型：只补已知事实，不猜。
-  // CodeArts /v1/models 不返回 reasoning_efforts，但它的 DeepSeek 模型收 reasoning_effort
-  // （实测 high / max 返回 200 且有 reasoning_content；none 仍会思考，所以不声明可关）。
+  // CodeArts /v1/models 只返回 id/上下文，不返回 reasoning_efforts。
+  // 下表的档位来自 workbuddy-hub/wb_codearts.py 的上游校验记录与本机实测：
+  //   - 除下列模型外的 CodeArts 模型（speed/智速模式 属自动选模，Qwen3-VL 当前 404 无权限）
+  //     没有确认过思考档位，不在此补；
+  //   - 实测 none 仍会输出 reasoning_content（DeepSeek/GLM/Kimi/OpenPangu），
+  //     因此不声明 reasoning_can_disable，避免 UI 出现“关”却关不掉。
   _enrichKernelModels(sourceId, models) {
     if (sourceId !== 'codearts') return models;
+    const EFFORTS = {
+      'deepseek-v4.1-flash-1017': ['low', 'medium', 'high', 'xhigh', 'max'],
+      'glm-5.2': ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+      'glm-5.2-arkts-spark': ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+      'glm-5.2-sft-harmony': ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+      'glm-5.3': ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+      'glm-5.3-flash': ['low', 'high', 'max'],
+      'kimi-k3': ['low', 'high', 'max'],
+      'kimi-k3.1-pro': ['low', 'high', 'max'],
+      'openpangu-2.1-pro': ['low', 'high', 'max'],
+    };
     return models.map((item) => {
-      if (!/deepseek/i.test(item.rawId)) return item;
+      const efforts = EFFORTS[String(item.rawId || '').toLowerCase()];
+      if (!efforts) return item;
       const meta = item.meta && typeof item.meta === 'object' ? { ...item.meta } : {};
       const declared = Array.isArray(meta.reasoning_efforts) ? meta.reasoning_efforts.filter(Boolean) : [];
       if (declared.length === 0) {
         meta.reasoning = true;
-        meta.reasoning_efforts = ['high', 'max'];
+        meta.reasoning_efforts = [...efforts];
         meta.reasoning_can_disable = false;
       }
       meta.capabilities = { ...(meta.capabilities && typeof meta.capabilities === 'object' ? meta.capabilities : {}), reasoning: true };

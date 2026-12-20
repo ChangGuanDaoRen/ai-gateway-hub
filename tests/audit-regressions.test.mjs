@@ -182,3 +182,40 @@ test('内核启动过程中执行 stopAll：最终状态为 stopped，不当作�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('CodeArts 目录补齐思考能力：Kimi/GLM/DeepSeek/OpenPangu 可声明档位，且不声称可关', async () => {
+  const catalog = new ModelCatalog({
+    config: { kernels: [{ id: 'codearts', name: 'CodeArts', kind: 'codearts', protocols: ['chat.completions'] }] },
+    manager: {
+      async getCatalogModels() {
+        return [{
+          id: 'codearts', ok: true,
+          models: [
+            { id: 'Kimi-K3.1-Pro', context_length: 1048576 },
+            { id: 'kimi-k3.1-pro', context_length: 1048576 },
+            { id: 'glm-5.3-flash', context_length: 1048576 },
+            { id: 'deepseek-v4.1-flash-1017', context_length: 1048576 },
+            { id: 'OpenPangu-2.1-Pro', context_length: 524288 },
+            { id: 'speed', context_length: 1048576 },
+          ],
+        }];
+      },
+    },
+  });
+  const { data } = await catalog.listPublic();
+  const byId = new Map(data.map((m) => [m.id, m]));
+  for (const id of ['Kimi-K3.1-Pro', 'kimi-k3.1-pro', 'OpenPangu-2.1-Pro']) {
+    assert.equal(byId.get(id).reasoning, true, id);
+    assert.deepEqual(byId.get(id).reasoning_efforts, ['low', 'high', 'max'], id);
+    assert.equal(byId.get(id).reasoning_can_disable, false, id);
+  }
+  assert.deepEqual(byId.get('glm-5.3-flash').reasoning_efforts, ['low', 'high', 'max']);
+  assert.deepEqual(byId.get('deepseek-v4.1-flash-1017').reasoning_efforts, ['low', 'medium', 'high', 'xhigh', 'max']);
+  assert.equal(byId.get('speed').reasoning, undefined);
+  await assert.rejects(
+    () => catalog.resolve({ provider: 'codearts', model: 'Kimi-K3.1-Pro', protocol: 'chat.completions', reasoningEffort: 'none' }),
+    (err) => err.code === 'invalid_reasoning_effort',
+  );
+  const ok = await catalog.resolve({ provider: 'codearts', model: 'Kimi-K3.1-Pro', protocol: 'chat.completions', reasoningEffort: 'high' });
+  assert.equal(ok.reasoningEffort, 'high');
+});
