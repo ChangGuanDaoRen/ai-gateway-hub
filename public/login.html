@@ -1,79 +1,105 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="light">
+<html lang="zh-CN">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>管理员登录 · AI Gateway Hub</title>
-  <script>
-    try {
-      var t = localStorage.getItem('aigw-theme');
-      if (t === 'light' || t === 'dark' || t === 'classic') document.documentElement.dataset.theme = t;
-    } catch (e) {}
-  </script>
-  <link rel="stylesheet" href="/css/app.css">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登录 · AI Gateway Hub</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='15' fill='%230b6bcb'/%3E%3Ctext x='32' y='42' text-anchor='middle' font-family='Arial,sans-serif' font-size='28' font-weight='700' fill='white'%3EGW%3C/text%3E%3C/svg%3E">
+<script>
+try {
+  var t = localStorage.getItem('aigw_theme');
+  if (t === 'dark' || (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
+    document.documentElement.setAttribute('data-theme', 'dark');
+  }
+} catch (e) {}
+</script>
+<link rel="stylesheet" href="/static/css/app.css">
 </head>
-<body>
-  <div class="login-screen">
-    <div class="login-card">
-      <div class="login-brand">
-        <span class="brand-mark" aria-hidden="true">AG</span>
-        <div><h1>AI Gateway Hub</h1><p>一次登录，管理首页、四个内核面板与所有模型来源。</p></div>
+<body class="login-page">
+<div class="login-bg" aria-hidden="true"></div>
+<main class="login-wrap">
+  <section class="login-card" aria-labelledby="login-title">
+    <div class="login-brand">
+      <div class="brand-mark big">GW</div>
+      <div>
+        <h1 id="login-title">AI Gateway Hub</h1>
+        <p>统一调度网关 · 管理控制台</p>
       </div>
-      <form id="login-form" class="login-form">
-        <label class="field"><span>管理员密码</span>
-          <input id="password" type="password" autocomplete="current-password" placeholder="Gateway 管理员密码" required>
-        </label>
-        <button type="submit" class="btn primary" id="submit-btn">登录</button>
-        <div id="error" class="error-text" role="alert"></div>
-      </form>
-      <p class="hint">管理员密码与推理 API Key 相互独立。登录后统一 Session 对 <code>/admin/*</code>、<code>/kernels/*</code>、<code>/providers/*</code>、<code>/runtimes/*</code> 与管理 API 生效。</p>
-      <p class="hint">首次安装的默认管理员密码见 README；请登录后尽快修改，并注意默认凭据风险。连续登录失败会触发渐进式限速。</p>
-      <p class="hint"><button class="btn small ghost" type="button" id="theme-btn">切换主题</button> 当前支持浅色、深色与暖色主题。</p>
     </div>
-  </div>
-  <script>
-  (function () {
-    const params = new URLSearchParams(location.search);
-    let returnTo = params.get('returnTo') || '/';
-    if (!returnTo.startsWith('/') || returnTo.startsWith('//')) returnTo = '/';
-    const form = document.getElementById('login-form');
-    const input = document.getElementById('password');
-    const btn = document.getElementById('submit-btn');
-    const err = document.getElementById('error');
-    const themes = ['light', 'dark', 'classic'];
-    document.getElementById('theme-btn').addEventListener('click', () => {
-      const cur = themes.includes(document.documentElement.dataset.theme) ? document.documentElement.dataset.theme : 'light';
-      const next = themes[(themes.indexOf(cur) + 1) % themes.length];
-      document.documentElement.dataset.theme = next;
-      try { localStorage.setItem('aigw-theme', next); } catch (e) {}
-    });
-    fetch('/api/gateway/session', { credentials: 'same-origin', cache: 'no-store' })
-      .then((r) => r.json())
-      .then((s) => { if (s.authenticated) location.replace(returnTo); })
-      .catch(() => {});
-    form.addEventListener('submit', async (ev) => {
-      ev.preventDefault();
-      err.textContent = '';
-      btn.disabled = true;
-      try {
-        const res = await fetch('/api/gateway/login', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ password: input.value }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (res.status === 429) throw new Error('登录尝试过于频繁，请稍后再试');
-        if (!res.ok) throw new Error(data?.error?.message || '登录失败');
-        input.value = '';
-        location.replace(returnTo);
-      } catch (e) {
-        err.textContent = e.message || String(e);
-      } finally {
-        btn.disabled = false;
+    <form id="login-form" autocomplete="off" novalidate>
+      <label class="field-label" for="login-password">网关管理密码</label>
+      <div class="input-wrap">
+        <input id="login-password" name="password" type="password" placeholder="请输入统一网关登录密码" autocomplete="current-password" autofocus>
+        <button type="button" class="input-eye" id="toggle-password" title="显示 / 隐藏密码" aria-label="显示或隐藏密码">显示</button>
+      </div>
+      <div id="login-error" class="login-error" role="alert" hidden></div>
+      <button type="submit" class="btn primary block" id="btn-login-submit">
+        <span class="btn-label">登录控制台</span>
+      </button>
+    </form>
+    <ul class="login-points">
+      <li>只有统一网关需要登录密码</li>
+      <li>登录后内核管理面板自动免密进入</li>
+      <li>全部反代内核随网关常驻运行，按 provider、model、reasoning_effort 路由</li>
+    </ul>
+    <div class="login-foot">仅监听 127.0.0.1 · 零第三方依赖</div>
+  </section>
+</main>
+<script>
+(function () {
+  var form = document.getElementById('login-form');
+  var input = document.getElementById('login-password');
+  var errBox = document.getElementById('login-error');
+  var btn = document.getElementById('btn-login-submit');
+  var eye = document.getElementById('toggle-password');
+
+  fetch('/api/gateway/session', { credentials: 'same-origin', cache: 'no-store' })
+    .then(function (r) { return r.json(); })
+    .then(function (d) { if (d && d.authenticated) location.replace('/'); })
+    .catch(function () {});
+
+  eye.addEventListener('click', function () {
+    var show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    eye.textContent = show ? '隐藏' : '显示';
+    input.focus();
+  });
+
+  function showError(msg) {
+    errBox.textContent = msg;
+    errBox.hidden = false;
+  }
+
+  form.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    errBox.hidden = true;
+    var password = input.value;
+    if (!password) { showError('请输入网关管理密码'); input.focus(); return; }
+    btn.disabled = true;
+    btn.querySelector('.btn-label').textContent = '正在登录…';
+    fetch('/api/gateway/login', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: password })
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (d) { return { status: r.status, data: d }; });
+    }).then(function (res) {
+      if (res.status === 200 && res.data && res.data.ok) {
+        location.replace('/');
+        return;
       }
+      var msg = (res.data && res.data.error && res.data.error.message) || '登录失败，请重试';
+      showError(msg);
+      input.select();
+    }).catch(function () {
+      showError('无法连接网关服务，请确认统一网关正在运行');
+    }).finally(function () {
+      btn.disabled = false;
+      btn.querySelector('.btn-label').textContent = '登录控制台';
     });
-  })();
-  </script>
+  });
+})();
+</script>
 </body>
 </html>

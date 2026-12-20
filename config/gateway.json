@@ -1,0 +1,82 @@
+{
+  "gateway": {
+    "host": "127.0.0.1",
+    "port": 18787
+  },
+  "security": {
+    "secretsFile": "data/secrets.json",
+    "sessionTtlHours": 12,
+    "maxRequestBodyBytes": 67108864,
+    "maxAdminHtmlBytes": 25165824,
+    "kernelStartTimeoutMs": 45000,
+    "modelDiscoveryTimeoutMs": 8000
+  },
+  "kernels": [
+    {
+      "id": "workbuddy",
+      "name": "WorkBuddy",
+      "subtitle": "WorkBuddy 账号池反代",
+      "description": "WorkBuddy 多账号调度与 OpenAI 兼容接口",
+      "kind": "python",
+      "appDir": "workbuddy-hub/wb-proxy",
+      "dataDir": "data/workbuddy",
+      "port": 18801,
+      "healthPath": "/health",
+      "apiKeyRef": "workbuddy",
+      "color": "#5b5bd6",
+      "protocols": ["chat.completions", "responses", "messages"]
+    },
+    {
+      "id": "qoder",
+      "name": "Qoder",
+      "subtitle": "Qoder 账号池反代",
+      "description": "Qoder 多账号调度与 OpenAI 兼容接口",
+      "kind": "python",
+      "appDir": "qoder2api-hub",
+      "dataDir": "data/qoder",
+      "port": 18802,
+      "healthPath": "/health",
+      "apiKeyRef": "qoder",
+      "color": "#0e9f6e",
+      "protocols": ["chat.completions", "responses", "messages"]
+    },
+    {
+      "id": "trae",
+      "name": "Trae",
+      "subtitle": "Trae 账号池反代",
+      "description": "Trae 多账号调度与 OpenAI 兼容接口",
+      "kind": "python",
+      "appDir": "trae2api-hub",
+      "dataDir": "data/trae",
+      "port": 18803,
+      "healthPath": "/health",
+      "apiKeyRef": "trae",
+      "color": "#d97706",
+      "protocols": ["chat.completions", "responses", "messages"]
+    },
+    {
+      "id": "codearts",
+      "name": "CodeArts",
+      "subtitle": "华为云 CodeArts 反代",
+      "description": "CodeArts 账号授权、额度巡检与 OpenAI 兼容接口",
+      "kind": "codearts",
+      "binary": "codearts2api/bin/codearts2api.exe",
+      "baseConfig": "data/codearts/config.json",
+      "runtimeConfig": "data/gateway/codearts.config.json",
+      "port": 18804,
+      "healthPath": "/healthz",
+      "apiKeyRef": "codearts",
+      "color": "#c026d3",
+      "protocols": ["chat.completions"]
+    },
+    {
+      "id": "official",
+      "name": "官方 API",
+      "subtitle": "官方 API 聚合（运行抽象）",
+      "description": "OpenAI、Anthropic、Gemini、DeepSeek 等官方 API 统一接入，按请求 provider 显式路由",
+      "kind": "official",
+      "color": "#0284c7",
+      "protocols": ["chat.completions", "responses", "messages"]
+    }
+  ]
+}

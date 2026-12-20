@@ -1,329 +1,147 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="light">
+<html lang="zh-CN">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>AI Gateway Hub · 控制台</title>
-  <script>
-    try {
-      var t = localStorage.getItem('aigw-theme');
-      if (t === 'light' || t === 'dark' || t === 'classic') document.documentElement.dataset.theme = t;
-    } catch (e) {}
-  </script>
-  <link rel="stylesheet" href="/css/app.css">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Gateway Hub</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='15' fill='%230b6bcb'/%3E%3Ctext x='32' y='42' text-anchor='middle' font-family='Arial,sans-serif' font-size='28' font-weight='700' fill='white'%3EGW%3C/text%3E%3C/svg%3E">
+<script>
+try {
+  var t = localStorage.getItem('aigw_theme');
+  if (t === 'dark' || (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
+    document.documentElement.setAttribute('data-theme', 'dark');
+  }
+} catch (e) {}
+</script>
+<link rel="stylesheet" href="/static/css/app.css">
 </head>
 <body>
-  <svg class="svg-defs" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
-    <symbol id="i-overview" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
-    <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/></symbol>
-    <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7 18h10a4 4 0 0 0 .8-7.9A6 6 0 0 0 6.2 9.5 4.3 4.3 0 0 0 7 18z"/></symbol>
-    <symbol id="i-runtime" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="6" rx="2"/><rect x="4" y="14" width="16" height="6" rx="2"/><path d="M8 7h.01M8 17h.01M12 7h6M12 17h6"/></symbol>
-    <symbol id="i-models" viewBox="0 0 24 24"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></symbol>
-    <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.5.5l2-2A5 5 0 0 0 12.4 4.4l-1.2 1.2"/><path d="M14 11a5 5 0 0 0-7.5-.5l-2 2A5 5 0 0 0 11.6 19.6l1.2-1.2"/></symbol>
-    <symbol id="i-logs" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></symbol>
-    <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-2.8 2.8-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6V21h-4v-.2a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1L4.2 17l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.6-1H3v-4h.2a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9L4.2 7 7 4.2l.1.1a1.7 1.7 0 0 0 1.9.3 1.7 1.7 0 0 0 1-1.6V3h4v.2a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1L19.8 7l-.1.1a1.7 1.7 0 0 0-.3 1.9 1.7 1.7 0 0 0 1.6 1h.2v4H21a1.7 1.7 0 0 0-1.6 1z"/></symbol>
-    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.5-4.5L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.5 4.5L20 16"/><path d="M20 20v-4h-4"/></symbol>
-    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
-    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
-    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></symbol>
-    <symbol id="i-palette" viewBox="0 0 24 24"><path d="M12 3a9 9 0 0 0 0 18h1.5a2 2 0 0 0 0-4H12a2 2 0 0 1 0-4h6a3 3 0 0 0 3-3 7 7 0 0 0-9-7z"/><circle cx="7.5" cy="11" r="1"/><circle cx="9.5" cy="7" r="1"/><circle cx="14" cy="7" r="1"/></symbol>
-    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
-    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
-    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 4.6-3 8.2-7 10-4-1.8-7-5.4-7-10V6z"/><path d="M9.5 12l1.8 1.8 3.4-3.6"/></symbol>
-  </svg>
+<svg class="svg-defs" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="i-logout" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5.5A1.5 1.5 0 0 1 4 19.5v-15A1.5 1.5 0 0 1 5.5 3H9"/><path d="M16 17l5-5-5-5M21 12H9"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 0 0-14.6-4.5L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.6 4.5L20 16"/><path d="M20 20v-4h-4"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
+  <symbol id="i-cpu" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></symbol>
+  <symbol id="i-cloud" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 18h10a4 4 0 0 0 .7-7.95A6 6 0 0 0 6.2 9.1 4.5 4.5 0 0 0 7 18z"/></symbol>
+</svg>
 
-  <div id="login-panel" class="login-screen hidden">
-    <div class="login-card">
-      <div class="login-brand"><span class="brand-mark">AG</span><div><h1>AI Gateway Hub</h1><p>一次登录，管理首页、四个内核面板与所有模型来源。</p></div></div>
-      <form id="login-form" class="login-form">
-        <label class="field"><span>管理员密码</span><input id="login-password" type="password" autocomplete="current-password" placeholder="输入 Gateway 管理员密码" required></label>
-        <button type="submit" class="btn primary" id="btn-login-submit">登录</button>
-        <div id="login-error" class="error-text" role="alert"></div>
-      </form>
-      <p class="hint">管理员密码与推理 API Key 相互独立。首次安装默认管理员密码见 README，请登录后尽快修改并注意默认凭据风险。</p>
+<div class="shell">
+  <aside class="sidebar" id="sidebar" aria-label="主导航">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">AG</span>
+      <div class="brand-text">
+        <div class="brand-name">AI Gateway Hub</div>
+        <div class="brand-sub">127.0.0.1:18787</div>
+      </div>
     </div>
-  </div>
+    <nav class="nav" id="main-nav">
+      <a class="nav-item active" href="/" data-view="overview" id="nav-overview"><svg class="ico" aria-hidden="true"><use href="#i-cpu"/></svg><span class="nav-txt">内核</span></a>
+      <a class="nav-item" href="/#official" data-view="official" id="nav-official"><svg class="ico" aria-hidden="true"><use href="#i-cloud"/></svg><span class="nav-txt">官方 API</span></a>
+    </nav>
+    <div class="side-foot">
+      <div class="side-status"><span class="status-dot" id="side-status-dot"></span><span id="side-status-text">正在连接</span></div>
+      <div class="side-meta">统一网关 · 按 provider / model / reasoning_effort 路由</div>
+    </div>
+  </aside>
+  <div class="sidebar-overlay" id="sidebar-overlay" hidden></div>
 
-  <div class="app-shell hidden" id="app-shell">
-    <aside class="sidebar" id="sidebar" aria-label="主导航">
-      <div class="side-head">
-        <div class="brand">
-          <span class="brand-mark" aria-hidden="true">AG</span>
-          <div class="brand-text">
-            <div class="brand-name">AI Gateway Hub</div>
-            <div class="brand-sub" id="brand-sub">127.0.0.1:18787</div>
-          </div>
-        </div>
-        <button class="icon-btn sidebar-toggle" id="btn-sidebar-collapse" type="button" title="折叠 / 展开侧栏" aria-label="折叠或展开侧栏">
-          <svg class="ico" aria-hidden="true"><use href="#i-menu"/></svg>
-        </button>
+  <div class="main-wrap">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button class="icon-btn menu-btn" id="btn-menu" type="button" title="打开导航" aria-label="打开导航" aria-controls="sidebar" aria-expanded="false"><svg class="ico" aria-hidden="true"><use href="#i-menu"/></svg></button>
+        <strong class="topbar-title">AI Gateway Hub</strong>
       </div>
-      <nav class="nav" id="main-nav">
-        <div class="nav-group">总览</div>
-        <a class="nav-item" href="/" data-route="overview" data-tab="overview" title="总览"><svg class="ico" aria-hidden="true"><use href="#i-overview"/></svg><span class="nav-txt">总览</span></a>
-        <div class="nav-group">来源管理</div>
-        <a class="nav-item" href="/kernels" data-route="kernels" data-tab="kernels" title="内核管理"><svg class="ico" aria-hidden="true"><use href="#i-cpu"/></svg><span class="nav-txt">内核管理</span></a>
-        <a class="nav-item" href="/providers" data-route="providers" data-tab="providers" title="官方 API"><svg class="ico" aria-hidden="true"><use href="#i-cloud"/></svg><span class="nav-txt">官方 API</span></a>
-        <a class="nav-item" href="/runtimes" data-route="runtimes" data-tab="runtimes" title="本地模型 Runtime"><svg class="ico" aria-hidden="true"><use href="#i-runtime"/></svg><span class="nav-txt">本地模型</span></a>
-        <div class="nav-group">模型与接入</div>
-        <a class="nav-item" href="/models" data-route="models" data-tab="models" title="模型目录"><svg class="ico" aria-hidden="true"><use href="#i-models"/></svg><span class="nav-txt">模型目录</span></a>
-        <a class="nav-item" href="/api" data-route="api" data-tab="api" title="API 接入"><svg class="ico" aria-hidden="true"><use href="#i-link"/></svg><span class="nav-txt">API 接入</span></a>
-        <div class="nav-group">运维</div>
-        <a class="nav-item" href="/logs" data-route="logs" data-tab="logs" title="日志与诊断"><svg class="ico" aria-hidden="true"><use href="#i-logs"/></svg><span class="nav-txt">日志与诊断</span></a>
-        <a class="nav-item" href="/settings" data-route="settings" data-tab="settings" title="系统设置"><svg class="ico" aria-hidden="true"><use href="#i-settings"/></svg><span class="nav-txt">系统设置</span></a>
-      </nav>
-      <div class="side-foot">
-        <div class="side-status"><span class="status-dot" id="side-status-dot"></span><span id="side-status-text">正在连接服务</span></div>
-        <div class="side-meta">仅回环监听 · 零第三方运行时依赖</div>
+      <div class="topbar-right">
+        <button class="icon-btn" id="btn-logout" title="退出登录" aria-label="退出登录"><svg class="ico"><use href="#i-logout"/></svg></button>
       </div>
-    </aside>
-    <div class="sidebar-overlay" id="sidebar-overlay" hidden></div>
+    </header>
 
-    <div class="main-wrap">
-      <header class="topbar">
-        <div class="topbar-left">
-          <button class="icon-btn menu-btn" id="btn-menu" type="button" title="打开导航" aria-label="打开导航" aria-controls="sidebar" aria-expanded="false"><svg class="ico" aria-hidden="true"><use href="#i-menu"/></svg></button>
-          <nav class="crumb" aria-label="面包屑">
-            <span>控制台</span><span class="crumb-sep">/</span><strong id="crumb-current">总览</strong>
-          </nav>
-        </div>
-        <div class="topbar-right">
-          <span class="pill" id="top-status-pill" title="Gateway 运行状态"><span class="status-dot" id="top-status-dot"></span><span id="top-status-text">连接中</span></span>
-          <span class="pill mono" id="top-url" title="当前监听地址">127.0.0.1:18787</span>
-          <span class="pill" id="top-session" title="管理员会话状态"><span id="admin-state">未登录</span></span>
-          <button class="icon-btn" id="btn-refresh-title" type="button" title="刷新数据" aria-label="刷新数据"><svg class="ico" aria-hidden="true"><use href="#i-refresh"/></svg></button>
-          <button class="icon-btn" id="btn-theme" type="button" title="切换主题（浅色 / 深色 / 暖色）" aria-label="切换主题"><svg class="ico" aria-hidden="true"><use href="#i-palette"/></svg></button>
-          <button class="btn small ghost hidden" id="btn-logout" type="button">退出登录</button>
-        </div>
-      </header>
+    <main>
+      <div id="error-banner" class="banner error" role="alert" hidden>
+        <span id="error-text"></span>
+        <button class="banner-close" id="error-close" aria-label="关闭提示">×</button>
+      </div>
 
-      <main id="main-content">
-        <div id="operation-center" class="operation-center" role="status" aria-live="polite" hidden></div>
-        <div id="stale-bar" class="stale-bar hidden" role="status" aria-live="polite"></div>
-        <div id="config-error-banner" class="config-error-banner hidden" role="alert"></div>
-
-        <section class="view" data-panel="overview" id="tab-overview">
-          <div class="page-head">
-            <div><h1 class="page-title">总览</h1><p class="page-desc">Gateway、内核 Worker、官方 API、本地 Runtime 与统一模型目录的当前真实状态。</p></div>
-            <div class="page-actions"><button class="btn" id="btn-refresh-all" type="button"><svg class="ico" aria-hidden="true"><use href="#i-refresh"/></svg>刷新状态</button></div>
-          </div>
-          <div class="kpi-grid" id="overview-stats"></div>
-          <section class="card overview-anomalies-card"><h2>需要处理</h2><div id="overview-anomalies" class="anomaly-list" aria-live="polite"></div></section>
-          <div class="section-title"><h2>来源实例</h2><span class="hint" id="overview-source-hint">每个实例独立生命周期</span></div>
-          <div class="card-grid" id="overview-sources"></div>
-          <div class="two-col">
-            <section class="card"><h2>最近错误</h2><div id="overview-errors" class="event-list"></div></section>
-            <section class="card"><h2>最近活动</h2><div id="overview-events" class="event-list"></div></section>
-          </div>
-        </section>
-
-        <section class="view" data-panel="kernels" id="tab-kernels">
-          <div class="page-head">
-            <div><h1 class="page-title">内核管理</h1><p class="page-desc">四个内核 Worker 通过 stdio IPC 运行，不开放独立 TCP 端口；每个实例可独立启动、停止、重启、同步模型和设置自动启动。</p></div>
-            <div class="page-actions"><button class="btn" id="btn-refresh-kernels" type="button"><svg class="ico" aria-hidden="true"><use href="#i-refresh"/></svg>刷新</button></div>
-          </div>
-          <div class="card-grid" id="worker-cards"></div>
-        </section>
-
-        <section class="view" data-panel="providers" id="tab-providers">
-          <div class="page-head">
-            <div><h1 class="page-title">官方 API</h1><p class="page-desc">官方云厂商 API 是 Node 主进程内的逻辑管理单元，不创建额外 OS 进程；同一厂商可创建多个独立实例。</p></div>
-            <div class="page-actions"><button class="btn primary" id="btn-add-provider" type="button"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>新增官方 API</button><button class="btn" id="btn-refresh-providers" type="button"><svg class="ico" aria-hidden="true"><use href="#i-refresh"/></svg>刷新</button></div>
-          </div>
-          <div class="card-grid" id="provider-cards"></div>
-        </section>
-
-        <section class="view" data-panel="runtimes" id="tab-runtimes">
-          <div class="page-head">
-            <div><h1 class="page-title">本地模型</h1><p class="page-desc">Ollama / LM Studio / vLLM / llama.cpp 仅允许回环地址。默认连接已有服务；可选由 Gateway 托管自有进程，断开连接不会结束外部 Runtime 进程。</p></div>
-            <div class="page-actions"><button class="btn primary" id="btn-add-runtime" type="button"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>新增本地 Runtime</button><button class="btn" id="btn-refresh-runtimes" type="button"><svg class="ico" aria-hidden="true"><use href="#i-refresh"/></svg>刷新</button></div>
-          </div>
-          <div class="card-grid" id="runtime-cards"></div>
-        </section>
-
-        <section class="view" data-panel="models" id="tab-models">
-          <div class="page-head">
-            <div><h1 class="page-title">模型目录</h1><p class="page-desc">公开模型 ID 为 <code>provider/raw-model-id</code>，显式保存来源与原始 ID 映射；Agent 只看到当前实际可用且启用的模型，stale 缓存仅用于管理诊断。</p></div>
-            <div class="page-actions"><button class="btn" id="btn-refresh-models" type="button"><svg class="ico" aria-hidden="true"><use href="#i-refresh"/></svg>同步全部模型</button></div>
-          </div>
-          <div class="filter-bar">
-            <label class="filter-field"><span>搜索</span><input id="model-search" type="search" placeholder="模型 / 来源 / 厂商"></label>
-            <label class="filter-field"><span>来源</span><select id="model-provider"><option value="">全部来源</option></select></label>
-            <label class="filter-field"><span>类型</span><select id="model-type"><option value="">全部类型</option><option value="kernel-worker">内核 Worker</option><option value="cloud-api">官方 API</option><option value="local-runtime">本地 Runtime</option></select></label>
-            <label class="filter-field"><span>协议</span><select id="model-protocol"><option value="">全部协议</option><option value="chat.completions">chat.completions</option><option value="responses">responses</option><option value="messages">messages</option></select></label>
-            <label class="filter-field"><span>可用状态</span><select id="model-status"><option value="">全部状态</option><option value="available">当前可用</option><option value="unavailable">不可用 / stale</option><option value="stale">仅数据过期</option><option value="disabled">已禁用模型</option></select></label>
-            <label class="filter-field"><span>能力</span><select id="model-capability"><option value="">能力（全部）</option><option value="reasoning:true">reasoning=true</option><option value="vision:true">vision=true</option><option value="tools:true">tools=true</option><option value="reasoning:false">reasoning=false</option><option value="vision:false">vision=false</option><option value="tools:false">tools=false</option><option value="reasoning:unknown">reasoning=unknown</option></select></label>
-          </div>
-          <div id="model-summary" class="muted small model-summary"></div>
-          <div class="model-toolbar">
-            <span id="model-bulk-info" class="muted small">未选择模型</span>
-            <div class="inline-actions">
-              <button class="btn small" type="button" id="btn-model-bulk-enable" data-model-bulk="enable">批量启用</button>
-              <button class="btn small" type="button" id="btn-model-bulk-disable" data-model-bulk="disable">批量禁用</button>
-              <button class="btn small" type="button" id="btn-export-models" data-model-export>导出筛选结果</button>
+      <div id="view-overview">
+        <section class="section" id="overview">
+          <div class="section-head">
+            <div>
+              <h2>内核</h2>
+              <p class="section-hint">全部反代内核随统一网关常驻运行；点击卡片进入对应内核的管理页面。</p>
             </div>
           </div>
-          <div class="table-wrap"><table class="data-table"><thead><tr><th><input type="checkbox" id="model-select-all" aria-label="选择当前页全部模型"></th><th>公开模型 ID</th><th>显示别名</th><th>来源实例</th><th>类型 / 厂商</th><th>原始模型 ID</th><th>协议</th><th>能力</th><th>状态 / 最近同步</th><th>元数据来源</th><th>操作</th></tr></thead><tbody id="model-rows"></tbody></table></div>
-          <div id="model-pager" class="model-pager"></div>
+          <div class="kernel-grid" id="kernel-cards"></div>
         </section>
-
-        <section class="view" data-panel="api" id="tab-api">
-          <div class="page-head"><div><h1 class="page-title">API 接入</h1><p class="page-desc">Agent 只需要 Gateway Base URL、Gateway API Key 和从 <code>/v1/models</code> 获取的模型 ID。</p></div></div>
-          <div class="api-grid">
-            <section class="card">
-              <h2>Base URL</h2>
-              <div class="copy-row"><pre id="api-base-url">http://127.0.0.1:18787/v1</pre><button class="btn small" id="btn-copy-api-base" type="button" data-copy-target="api-base-url"><svg class="ico" aria-hidden="true"><use href="#i-copy"/></svg>复制</button></div>
-              <p class="hint">管理面板：<code id="api-root-url">http://127.0.0.1:18787/</code></p>
-            </section>
-            <section class="card">
-              <h2>Gateway API Key</h2>
-              <div class="key-mask" aria-label="Gateway API Key 已配置且不在浏览器回显"><span>••••••••••••••••••••</span><span class="badge is-ok">已配置</span></div>
-              <p class="hint" id="api-key-status">密钥只存后端 <code>data/secrets.json</code> 的 <code>gatewayApiKey</code>，页面不回显、不写入浏览器存储；请直接在配置文件中取得并妥善保管。</p>
-              <p class="hint">推理 API 认证：<code>Authorization: Bearer &lt;GATEWAY_API_KEY&gt;</code> 或 <code>x-api-key</code>。管理员 Session 不能调用 <code>/v1/*</code>。</p>
-            </section>
-            <section class="card">
-              <h2>端点与模型</h2>
-              <ul class="plain-list mono"><li>GET /v1/models（仅当前实际可用且启用的模型）</li><li>POST /v1/chat/completions</li><li>POST /v1/responses</li><li>POST /v1/messages</li></ul>
-              <p class="hint"><a href="/models" data-route="models">打开模型目录</a> 查看公开模型 ID、别名、协议与可用状态。</p>
-            </section>
-            <section class="card wide">
-              <h2>OpenAI-Compatible 调用示例</h2>
-              <pre>curl http://127.0.0.1:18787/v1/chat/completions \
-  -H "Authorization: Bearer &lt;GATEWAY_API_KEY&gt;" \
-  -H "Content-Type: application/json" \
-  -d '{"model":"provider/raw-model-id","messages":[{"role":"user","content":"hi"}]}'</pre>
-              <p class="hint">Anthropic Messages 客户端可直接使用 <code>POST /v1/messages</code>（需所选 Provider 协议支持 <code>messages</code>）；Claude Code 等工具只配置 Gateway Base URL 与 Gateway API Key，不需要 Provider 密钥。</p>
-            </section>
-            <section class="card wide">
-              <h2>监听边界</h2>
-              <p class="hint">Gateway 对外只监听回环地址（默认 <code>127.0.0.1:18787</code>）。四个内核 Worker 通过 stdio IPC 运行，不监听 TCP 端口。若连接或托管本地 Runtime，Runtime 自身会在回环地址监听其端口（例如 Ollama 11434、LM Studio 1234、vLLM 8000、llama.cpp 8080），它属于 Gateway 的内部推理依赖，不是 Agent 入口。Gateway 只停止自己创建并验证 PID、可执行路径和创建时间的托管进程，外部已有 Runtime 永不被结束。</p>
-            </section>
-          </div>
-        </section>
-
-        <section class="view" data-panel="logs" id="tab-logs">
-          <div class="page-head">
-            <div><h1 class="page-title">日志与诊断</h1><p class="page-desc">只保留脱敏摘要与状态事件；不记录密码、Cookie、Session Token、CSRF Token 或 Provider 明文密钥。</p></div>
-            <div class="page-actions"><button class="btn" id="btn-refresh-logs" type="button"><svg class="ico" aria-hidden="true"><use href="#i-refresh"/></svg>刷新</button></div>
-          </div>
-          <section class="card"><h2>配置与状态文件诊断</h2><div id="logs-diagnostics" class="diagnostics-list"></div></section>
-          <div class="two-col">
-            <section class="card"><h2>最近错误</h2><div id="recent-errors" class="event-list"></div></section>
-            <section class="card"><h2>最近事件</h2><div id="event-list" class="event-list"></div></section>
-          </div>
-        </section>
-
-        <section class="view" data-panel="settings" id="tab-settings">
-          <div class="page-head"><div><h1 class="page-title">系统设置</h1><p class="page-desc">本机运行状态、默认策略、安全边界与配置诊断；敏感值不在页面显示。</p></div></div>
-          <section class="card"><h2>运行与安全</h2><div id="settings-info" class="settings-list"></div></section>
-          <section class="card"><h2>会话</h2><p class="hint">统一注销后，所有 <code>/admin/*</code>、<code>/kernels/*</code>、<code>/providers/*</code>、<code>/runtimes/*</code> 与管理 API 都需要重新登录。</p><button class="btn danger" id="btn-logout-settings" type="button">退出管理登录</button></section>
-        </section>
-
-        <section class="view" data-panel="detail" id="tab-detail">
-          <div id="detail-content"></div>
-        </section>
-
-        <section class="view" data-panel="error" id="tab-error">
-          <div id="route-error" class="card"></div>
-        </section>
-      </main>
-    </div>
-  </div>
-
-  <div class="modal hidden" id="provider-editor" role="dialog" aria-modal="true" aria-labelledby="editor-title">
-    <div class="modal-box editor-box">
-      <div class="section-head">
-        <div><h2 id="editor-title">新增模型来源</h2><p class="muted small">每个 Provider / Runtime 实例独立配置；API Key 只发送到本机 Gateway 加密保存，保存后只显示“已配置”。</p></div>
-        <button id="btn-editor-close" class="icon-btn" type="button" title="关闭编辑" aria-label="关闭编辑">✕</button>
       </div>
-      <form id="provider-form" class="editor-form">
-        <div class="form-grid">
-          <label class="field"><span>预设 <span class="req-mark">*</span></span><select id="provider-preset"></select></label>
-          <label class="field"><span>实例 ID（可选，小写字母/数字/连字符）</span><input id="provider-id" type="text" placeholder="例如 deepseek-main" autocomplete="off"></label>
-          <label class="field"><span>显示名称 <span class="req-mark">*</span></span><input id="provider-display-name" type="text" placeholder="例如 DeepSeek 官方" autocomplete="off"></label>
-          <label class="field"><span>启用（允许参与模型目录与路由）</span><select id="provider-enabled"><option value="1">启用</option><option value="0">禁用</option></select></label>
-          <label class="field"><span>自动启动 / 自动连接（Gateway 启动时）</span><select id="provider-auto-start"><option value="0">否</option><option value="1">是</option></select></label>
-          <label class="field"><span>超时（毫秒，可选）</span><input id="provider-timeout" type="number" min="1000" max="600000" value="120000"></label>
-          <label class="field"><span>流式空闲超时（毫秒，可选）</span><input id="provider-stream-idle-timeout" type="number" min="1000" max="600000" placeholder="默认同超时"></label>
-        </div>
-        <div id="provider-preset-description" class="muted small"></div>
-        <div id="provider-dynamic-fields" class="form-grid"></div>
-        <div class="form-grid">
-          <label class="field"><span>认证方式</span><select id="provider-auth-type"><option value="bearer">Authorization: Bearer</option><option value="x-api-key">x-api-key</option><option value="api-key">api-key</option><option value="header">自定义 Header</option><option value="none">无认证</option></select></label>
-          <label class="field"><span>认证 Header 名</span><input id="provider-auth-header" type="text" placeholder="Authorization / x-api-key / X-Custom-Key"></label>
-          <label class="field"><span>API Key / 认证密钥（可选；留空=保持，填写=替换）</span><input id="provider-api-key" type="password" autocomplete="new-password" placeholder="只发送到本机 Gateway，保存后不回显" aria-describedby="provider-key-hint"></label>
-          <label class="field checkbox-field" id="provider-clear-key-wrap"><span><input id="provider-clear-key" type="checkbox"> 清除已保存的密钥</span></label>
-        </div>
-        <p id="provider-key-hint" class="hint">已保存的密钥不会回显：API Key 留空表示保持现有密钥；填写表示替换；勾选“清除已保存的密钥”表示删除现有密钥（勾选时填写框禁用）。</p>
-        <div class="field"><span>协议能力</span><div id="provider-protocols" class="check-row"></div><div class="hint">可选协议只有在确认 Provider / Runtime 实际支持后才勾选；不支持时 Gateway 返回 <code>protocol_not_supported</code>。</div></div>
-        <div class="form-grid">
-          <label class="field"><span>模型发现方式</span><select id="provider-discovery-mode"><option value="api">API 拉取</option><option value="manual">手动维护</option><option value="static">静态目录</option></select></label>
-          <label class="field"><span>模型发现路径</span><input id="provider-discovery-path" type="text" placeholder="/models"></label>
-        </div>
-        <div id="provider-hosting-fields" class="hosting-box hidden">
-          <h3>Runtime 进程托管（可选）</h3>
-          <p class="hint">不启用时只连接已有 Runtime，Gateway 不会结束外部进程。启用后 Gateway 启动并监控自己创建的进程，停止前校验 PID、可执行路径与创建时间；仅允许回环地址。环境变量中的敏感值请用 envRefs 引用密钥库。</p>
-          <div class="form-grid">
-            <label class="field checkbox-field"><span><input id="provider-hosting-enabled" type="checkbox"> 由 Gateway 托管 Runtime 进程</span></label>
-            <label class="field"><span>可执行文件路径</span><input id="provider-hosting-command" type="text" placeholder="例如 ollama 或 C:\path\runtime.exe"></label>
-            <label class="field"><span>工作目录</span><input id="provider-hosting-cwd" type="text" value="."></label>
-            <label class="field"><span>就绪超时（毫秒）</span><input id="provider-hosting-ready-timeout" type="number" min="1000" max="600000" value="30000"></label>
-            <label class="field"><span>停止超时（毫秒）</span><input id="provider-hosting-stop-timeout" type="number" min="500" max="60000" value="5000"></label>
+
+      <div id="view-official" hidden>
+        <section class="section" id="official">
+          <div class="section-head">
+            <div>
+              <h2>官方 API 服务商</h2>
+              <p class="section-hint">配置官方服务商；请求时通过 provider 字段显式指定服务商。</p>
+            </div>
+            <div class="section-actions">
+              <a class="btn ghost sm" href="/" id="btn-back-kernels"><svg class="ico"><use href="#i-back"/></svg><span>返回内核</span></a>
+            </div>
           </div>
-          <div class="form-grid">
-            <label class="field"><span>启动参数（每行一个）</span><textarea id="provider-hosting-args" rows="2" placeholder="serve"></textarea></label>
-            <label class="field"><span>非敏感环境变量（每行 NAME=value）</span><textarea id="provider-hosting-env" rows="2" placeholder="OLLAMA_HOST=127.0.0.1:11434"></textarea></label>
-            <label class="field"><span>敏感环境变量引用（每行 NAME=vault:...）</span><textarea id="provider-hosting-env-refs" rows="2" placeholder="API_KEY=vault:providerKeys.runtime"></textarea></label>
+        </section>
+
+        <section class="section" id="official-providers">
+          <div class="section-head">
+            <div>
+              <h2>服务商</h2>
+              <p class="section-hint" id="official-provider-hint">添加官方服务商并配置 API Key；API Key 仅保存于 data/secrets.json，不会回显。</p>
+            </div>
+            <button class="btn primary sm" id="btn-add-provider" type="button"><span>+ 添加服务商</span></button>
           </div>
-        </div>
-        <label class="field"><span>手动模型 ID（每行一个，原始 ID 可包含 /）</span><textarea id="provider-manual-models" rows="3" placeholder="例如 deepseek-chat"></textarea></label>
-        <div class="inline-actions">
-          <button type="submit" class="btn primary" id="btn-provider-save">保存配置</button>
-          <button type="button" class="btn" id="btn-provider-reset">重置表单</button>
-          <span id="provider-form-error" class="error-text" role="alert"></span>
-        </div>
-      </form>
-    </div>
-  </div>
-
-  <div class="drawer hidden" id="log-drawer" role="dialog" aria-modal="true" aria-labelledby="log-title">
-    <div class="drawer-head">
-      <div><h3 id="log-title">实例日志</h3><p class="muted small" id="log-sub"></p></div>
-      <div class="inline-actions"><button id="btn-log-refresh" class="btn small" type="button">刷新</button><button id="btn-log-close" class="icon-btn" type="button" title="关闭日志" aria-label="关闭日志">✕</button></div>
-    </div>
-    <pre id="log-content" class="log-content" tabindex="0"></pre>
-  </div>
-
-  <div class="modal hidden" id="prompt-modal" role="dialog" aria-modal="true" aria-labelledby="prompt-title">
-    <div class="modal-box prompt-box">
-      <h3 id="prompt-title">输入</h3>
-      <label class="field"><span id="prompt-label">内容</span><input id="prompt-input" type="text" autocomplete="off"></label>
-      <div class="inline-actions"><button class="btn primary" id="prompt-ok" type="button">确定</button><button class="btn" id="prompt-cancel" type="button">取消</button></div>
-    </div>
-  </div>
-
-  <div class="modal hidden" id="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-message">
-    <div class="modal-box confirm-box">
-      <h3 id="confirm-title">请确认操作</h3>
-      <div id="confirm-message" class="confirm-message"></div>
-      <div id="confirm-error" class="error-text" role="alert" aria-live="assertive"></div>
-      <div class="inline-actions confirm-actions">
-        <button class="btn" id="confirm-cancel" type="button">取消</button>
-        <button class="btn danger-solid" id="confirm-ok" type="button">确认</button>
+          <div class="provider-list" id="provider-list"><div class="provider-empty">正在加载…</div></div>
+        </section>
       </div>
-    </div>
+    </main>
   </div>
+</div>
 
-  <div class="modal hidden" id="command-palette" role="dialog" aria-modal="true" aria-labelledby="command-palette-title">
-    <div class="modal-box command-box">
-      <h3 id="command-palette-title">命令面板</h3>
-      <label class="field"><span class="sr-only">搜索命令、实例或模型</span><input id="command-input" type="search" placeholder="搜索 Worker / Provider / Runtime / 模型 / 页面，或执行刷新（Ctrl+K）" autocomplete="off"></label>
-      <div id="command-results" class="command-results" role="listbox" aria-label="命令结果"></div>
-      <p class="hint small">Ctrl+K 打开/关闭 · ↑/↓ 选择 · Enter 执行 · Esc 关闭</p>
+<!-- 官方 API 服务商编辑弹窗 -->
+<div class="modal-backdrop" id="provider-modal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="pf-title">
+    <div class="modal-head">
+      <h3 id="pf-title">添加官方服务商</h3>
+      <button class="icon-btn" id="pf-close" type="button" aria-label="关闭">×</button>
     </div>
+    <form id="provider-form" novalidate>
+      <div class="pf-row">
+        <label class="field-label" for="pf-preset">服务商预设</label>
+        <select id="pf-preset" class="input"></select>
+        <div class="pf-help" id="pf-preset-help"></div>
+      </div>
+      <div class="pf-row">
+        <label class="field-label" for="pf-name">显示名称 <span class="req">*</span></label>
+        <input id="pf-name" class="input" type="text" maxlength="60" placeholder="例如 OpenAI 官方">
+      </div>
+      <div id="pf-dynamic"></div>
+      <div class="pf-row" id="pf-protocols"></div>
+      <div class="pf-row">
+        <label class="field-label" for="pf-apikey">API Key</label>
+        <input id="pf-apikey" class="input" type="password" autocomplete="new-password" placeholder="输入 API Key（可稍后填写）">
+        <div class="pf-help" id="pf-apikey-help">仅保存在网关 data/secrets.json，接口不会回显已保存的 Key。</div>
+      </div>
+      <div class="pf-row" id="pf-clear-key-row" hidden>
+        <label class="check"><input type="checkbox" id="pf-clear-key"> <span>清除已保存的 API Key</span></label>
+      </div>
+      <div class="pf-row">
+        <label class="field-label" for="pf-manual-models">手动模型列表（可选）</label>
+        <textarea id="pf-manual-models" class="input" rows="3" placeholder="每行一个模型 ID，例如 gpt-4o-mini"></textarea>
+        <div class="pf-help">与自动发现的模型合并展示；模型列表需手动维护的服务商（如 Azure OpenAI、火山方舟）以此为准。</div>
+      </div>
+      <div class="login-error" id="pf-error" hidden></div>
+      <div class="modal-foot">
+        <button type="button" class="btn ghost" id="pf-cancel">取消</button>
+        <button type="submit" class="btn primary" id="pf-save">保存</button>
+      </div>
+    </form>
   </div>
-
-  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
-  <script type="module" src="/js/app.js"></script>
+</div>
+<script src="/static/js/app.js" defer></script>
 </body>
 </html>

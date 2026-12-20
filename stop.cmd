@@ -1,3 +1,7 @@
 @echo off
+setlocal
+chcp 65001 >nul
 cd /d "%~dp0"
-node scripts\stop-gateway.mjs %*
+node scripts\stop.mjs %*
+if errorlevel 1 pause
+exit /b %errorlevel%

@@ -1,0 +1,290 @@
+// Live provider/model catalog for resident kernels and configured official providers.
+// Public entries expose provider + model + reasoning metadata, never ports/keys/internal paths.
+const PUBLIC_METADATA_KEYS = [
+  'reasoning', 'reasoning_efforts', 'reasoning_can_disable', 'capabilities',
+  'context_length', 'max_output_tokens', 'max_tokens', 'input', 'name',
+];
+
+function safeText(value, max = 300) {
+  return String(value ?? '').replace(/[\r\n\t\x00-\x1f]/g, ' ').slice(0, max);
+}
+
+function rawIdOf(item) {
+  if (typeof item === 'string') return item.trim();
+  if (!item || typeof item !== 'object') return '';
+  return String(item.id ?? item.model ?? item.name ?? '').trim();
+}
+
+function copyPublicMetadata(target, meta) {
+  if (!meta || typeof meta !== 'object') return target;
+  for (const key of PUBLIC_METADATA_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(meta, key)) continue;
+    const value = meta[key];
+    if (value === undefined || value === null) continue;
+    if (typeof value === 'string') target[key] = safeText(value, 200);
+    else if (typeof value === 'number' || typeof value === 'boolean') target[key] = value;
+    else if (typeof value === 'object') {
+      try { target[key] = JSON.parse(JSON.stringify(value)); } catch {}
+    }
+  }
+  return target;
+}
+
+export class GatewayRouteError extends Error {
+  constructor(status, code, message) {
+    super(message);
+    this.name = 'GatewayRouteError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export class ModelCatalog {
+  constructor({ config, manager, official = null, logger = () => {}, discoveryTimeoutMs = 8000 }) {
+    this.config = config || {};
+    this.manager = manager;
+    this.official = official;
+    this.log = typeof logger === 'function' ? logger : () => {};
+    this.discoveryTimeoutMs = Number(discoveryTimeoutMs) > 0 ? Number(discoveryTimeoutMs) : 8000;
+    this.kernels = (Array.isArray(this.config.kernels) ? this.config.kernels : [])
+      .filter((k) => k && k.kind !== 'official');
+    this._inflight = null;
+  }
+
+  _normalizeKernelModels(items) {
+    const models = [];
+    const seen = new Set();
+    for (const item of Array.isArray(items) ? items : []) {
+      const rawId = rawIdOf(item);
+      if (!rawId || seen.has(rawId)) continue;
+      seen.add(rawId);
+      models.push({ rawId, meta: item && typeof item === 'object' ? item : {} });
+      if (models.length >= 500) break;
+    }
+    return models;
+  }
+
+  // 上游目录未声明档位但实测支持的模型：只补已知事实，不猜。
+  // CodeArts /v1/models 不返回 reasoning_efforts，但它的 DeepSeek 模型收 reasoning_effort
+  // （实测 high / max 返回 200 且有 reasoning_content；none 仍会思考，所以不声明可关）。
+  _enrichKernelModels(sourceId, models) {
+    if (sourceId !== 'codearts') return models;
+    return models.map((item) => {
+      if (!/deepseek/i.test(item.rawId)) return item;
+      const meta = item.meta && typeof item.meta === 'object' ? { ...item.meta } : {};
+      const declared = Array.isArray(meta.reasoning_efforts) ? meta.reasoning_efforts.filter(Boolean) : [];
+      if (declared.length === 0) {
+        meta.reasoning = true;
+        meta.reasoning_efforts = ['high', 'max'];
+        meta.reasoning_can_disable = false;
+      }
+      meta.capabilities = { ...(meta.capabilities && typeof meta.capabilities === 'object' ? meta.capabilities : {}), reasoning: true };
+      return { ...item, meta };
+    });
+  }
+
+  async _kernelResults() {
+    if (typeof this.manager.getCatalogModels === 'function') {
+      try {
+        const list = await this.manager.getCatalogModels({ timeoutMs: this.discoveryTimeoutMs });
+        const byId = new Map((Array.isArray(list) ? list : []).map((r) => [r.id, r]));
+        return this.kernels.map((spec) => {
+          const base = {
+            kind: 'kernel',
+            sourceId: spec.id,
+            name: spec.name || spec.id,
+            protocols: Array.isArray(spec.protocols) ? [...spec.protocols] : [],
+          };
+          const r = byId.get(spec.id);
+          if (r && r.ok) {
+            return { ...base, ok: true, models: this._enrichKernelModels(spec.id, this._normalizeKernelModels(r.models)), error: null, code: null };
+          }
+          return {
+            ...base, ok: false, models: [],
+            code: r?.code || 'KERNEL_MODEL_DISCOVERY_FAILED',
+            error: safeText(r?.error || '模型清单不可用'),
+          };
+        });
+      } catch (err) {
+        return this.kernels.map((spec) => ({
+          kind: 'kernel',
+          sourceId: spec.id,
+          name: spec.name || spec.id,
+          protocols: Array.isArray(spec.protocols) ? [...spec.protocols] : [],
+          ok: false, models: [], code: 'KERNEL_MODEL_DISCOVERY_FAILED',
+          error: safeText(err?.message || err),
+        }));
+      }
+    }
+    return Promise.all(this.kernels.map(async (spec) => {
+      const base = {
+        kind: 'kernel',
+        sourceId: spec.id,
+        name: spec.name || spec.id,
+        protocols: Array.isArray(spec.protocols) ? [...spec.protocols] : [],
+      };
+      try {
+        const items = await this.manager.getLiveModels(spec.id, { timeoutMs: this.discoveryTimeoutMs });
+        return { ...base, ok: true, models: this._enrichKernelModels(spec.id, this._normalizeKernelModels(items)), error: null, code: null };
+      } catch (err) {
+        return {
+          ...base, ok: false, models: [],
+          code: err?.code || 'KERNEL_MODEL_DISCOVERY_FAILED',
+          error: safeText(err?.message || err),
+        };
+      }
+    }));
+  }
+
+  async _refreshOnce() {
+    const officialTask = this.official
+      ? this.official.listLiveModels({ timeoutMs: this.discoveryTimeoutMs }).then((list) => (Array.isArray(list) ? list : []))
+        .catch((err) => [{
+          providerId: '_official', name: '官方 API', ok: false, models: [],
+          code: 'OFFICIAL_MODEL_DISCOVERY_FAILED', error: safeText(err?.message || err),
+        }])
+      : Promise.resolve([]);
+
+    const [kernelResults, officialResults] = await Promise.all([
+      this._kernelResults(),
+      officialTask,
+    ]);
+
+    const sources = [...kernelResults];
+    for (const item of officialResults) {
+      const providerId = String(item?.providerId || '');
+      if (!providerId || providerId === '_official') continue;
+      const models = [];
+      const seen = new Set();
+      for (const raw of Array.isArray(item.models) ? item.models : []) {
+        const rawId = rawIdOf(raw);
+        if (!rawId || seen.has(rawId)) continue;
+        seen.add(rawId);
+        models.push({ rawId, meta: raw && typeof raw === 'object' ? raw : {} });
+        if (models.length >= 500) break;
+      }
+      const protocols = Array.isArray(item.protocols) ? [...item.protocols] : [];
+      sources.push({
+        kind: 'official',
+        sourceId: providerId,
+        name: item.name || providerId,
+        protocols,
+        ok: Boolean(item.ok),
+        models: item.ok ? models : [],
+        error: item.ok ? null : safeText(item.error || '模型清单不可用'),
+        code: item.code || (item.ok ? null : 'MODEL_DISCOVERY_FAILED'),
+      });
+    }
+
+    return { at: Date.now(), sources };
+  }
+
+  async refresh() {
+    if (this._inflight) return this._inflight;
+    this._inflight = this._refreshOnce().finally(() => { this._inflight = null; });
+    return this._inflight;
+  }
+
+  _buildPublic(snap) {
+    const entries = [];
+    const seen = new Set();
+    for (const source of snap.sources) {
+      if (!source.ok) continue;
+      for (const model of source.models) {
+        const key = `${source.kind}:${String(source.sourceId).toLowerCase()}\u0000${model.rawId}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const entry = {
+          id: model.rawId,
+          object: 'model',
+          created: Number(model.meta?.created) || 0,
+          owned_by: 'ai-gateway-hub',
+          provider: source.sourceId,
+        };
+        copyPublicMetadata(entry, model.meta);
+        entries.push(entry);
+      }
+    }
+    return entries;
+  }
+
+  async listPublic() {
+    const snap = await this.refresh();
+    return { object: 'list', data: this._buildPublic(snap) };
+  }
+
+  async listDetailed() {
+    const snap = await this.refresh();
+    return {
+      object: 'list',
+      generatedAt: new Date(snap.at).toISOString(),
+      data: this._buildPublic(snap),
+      sources: snap.sources.map((s) => ({
+        kind: s.kind,
+        sourceId: s.sourceId,
+        name: s.name,
+        ok: Boolean(s.ok),
+        modelCount: s.ok ? s.models.length : 0,
+        error: s.ok ? null : safeText(s.error || '不可用'),
+        code: s.code || null,
+      })),
+    };
+  }
+
+  async resolve({ provider, model, protocol, reasoningEffort } = {}) {
+    const providerId = typeof provider === 'string' ? provider.trim() : '';
+    if (!providerId) throw new GatewayRouteError(400, 'provider_required', '缺少 provider 字段');
+    const modelId = typeof model === 'string' ? model.trim() : '';
+    if (!modelId) throw new GatewayRouteError(400, 'model_required', '缺少 model 字段');
+    if (reasoningEffort !== undefined && reasoningEffort !== null && typeof reasoningEffort !== 'string') {
+      throw new GatewayRouteError(400, 'invalid_reasoning_effort', 'reasoning_effort 必须是字符串');
+    }
+    const snap = await this.refresh();
+    const providerKey = providerId.toLowerCase();
+    const source = snap.sources.find((s) => String(s.sourceId).toLowerCase() === providerKey);
+    if (!source) {
+      throw new GatewayRouteError(404, 'provider_not_found', `提供者不存在或尚未配置: ${providerId}`);
+    }
+    if (!source.ok) {
+      throw new GatewayRouteError(503, 'provider_unavailable', `提供者 ${source.sourceId} 当前不可用${source.error ? `: ${source.error}` : ''}`);
+    }
+    if (!Array.isArray(source.protocols) || !source.protocols.includes(protocol)) {
+      throw new GatewayRouteError(400, 'protocol_not_supported', `提供者 ${source.sourceId} 不支持协议 ${protocol}`);
+    }
+    const modelEntry = source.models.find((m) => m.rawId === modelId);
+    if (!modelEntry) {
+      throw new GatewayRouteError(404, 'model_not_found', `提供者 ${source.sourceId} 当前不提供模型: ${modelId}`);
+    }
+    const rawEffort = typeof reasoningEffort === 'string' ? reasoningEffort.trim() : '';
+    let normalizedEffort = null;
+    if (rawEffort) {
+      const meta = modelEntry.meta || {};
+      const efforts = Array.isArray(meta.reasoning_efforts)
+        ? meta.reasoning_efforts.map((x) => String(x)).filter(Boolean)
+        : [];
+      if (efforts.length > 0) {
+        const hit = efforts.find((x) => x.toLowerCase() === rawEffort.toLowerCase());
+        if (hit) normalizedEffort = hit;
+        else if (rawEffort.toLowerCase() === 'none' && meta.reasoning_can_disable === true) normalizedEffort = 'none';
+        else {
+          throw new GatewayRouteError(400, 'invalid_reasoning_effort', `模型 ${modelId} 不支持思考强度 ${rawEffort}，可用值: ${efforts.join(', ')}`);
+        }
+      } else if (meta.reasoning === false || meta.capabilities?.reasoning === false) {
+        if (rawEffort.toLowerCase() !== 'none') {
+          throw new GatewayRouteError(400, 'invalid_reasoning_effort', `模型 ${modelId} 不支持思考强度设置`);
+        }
+        normalizedEffort = 'none';
+      } else {
+        normalizedEffort = rawEffort;
+      }
+    }
+    return {
+      kind: source.kind,
+      sourceId: source.sourceId,
+      sourceName: source.name,
+      rawModelId: modelId,
+      protocols: source.protocols,
+      reasoningEffort: normalizedEffort,
+    };
+  }
+}
