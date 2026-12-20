@@ -11545,6 +11545,8 @@ class Handler(BaseHTTPRequestHandler):
                     "claimed": res.get("claimed") or [],
                     "next_available_at": res.get("next_available_at"),
                     "next_available_note": res.get("next_available_note"),
+                    # 上游已接受 claim 但状态未翻转：面板不能把它当成失败。
+                    "pending": bool(res.get("pending")),
                 })
             trae_tasks.invalidate_panel_cache()   # 写操作后失效面板短缓存
             return self._json(200, {"results": results,

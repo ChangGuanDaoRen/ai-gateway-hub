@@ -2512,6 +2512,9 @@ def run_checkin(account, gap=1.0, only_daily=False, claim_gap=None):
         logs.append("✓ [%s] 签到成功，到账 +%s（积分 %s）"
                     % (name, res.get("earned_credit") or 0,
                        res.get("credits") or 0))
+    elif res.get("pending"):
+        # 上游已接受 claim 但状态未翻转：既不是失败也不是到账。
+        logs.append("— [%s] %s" % (name, res.get("message") or "状态待确认"))
     else:
         logs.append("! [%s] 签到未生效：%s" % (name, res.get("message") or "未知原因"))
     _store_checkin_result(account, res, observed_at, logs)
@@ -2528,6 +2531,7 @@ def run_checkin(account, gap=1.0, only_daily=False, claim_gap=None):
         "next_available_note": "",
         "already": bool(res.get("already")),
         "checked_in": bool(res.get("checked_in")),
+        "pending": bool(res.get("pending")),
         "tasks": {"daily_checkin": bool(res.get("ok"))},
     }
 
@@ -2583,7 +2587,9 @@ def run_batch_daily_checkin(targets, gap=1.0, inter_gap=1.5, pacing=None,
         earned = int(res.get("earned_credit") or 0)
         total += earned
         ok = bool(res.get("ok"))
-        ok_all = ok_all and ok
+        pending = bool(res.get("pending"))
+        # 待确认不算失败：ok_all 只统计真正的失败。
+        ok_all = ok_all and (ok or pending)
         results.append({
             "uid": uid, "nickname": name, "ok": ok,
             "claimed": [] if res.get("already") else (["每日签到"] if ok else []),
@@ -2591,9 +2597,13 @@ def run_batch_daily_checkin(targets, gap=1.0, inter_gap=1.5, pacing=None,
             "credits": res.get("credits"),
             "already": bool(res.get("already")),
             "checked_in": bool(res.get("checked_in")),
+            "pending": pending,
             "message": res.get("message") or "",
         })
-        if not ok:
+        if pending:
+            logs.append("— [%s] %s"
+                        % (name, res.get("message") or "状态待确认"))
+        elif not ok:
             logs.append("! [%s] 签到未生效：%s"
                         % (name, res.get("message") or "未知原因"))
         elif res.get("already"):

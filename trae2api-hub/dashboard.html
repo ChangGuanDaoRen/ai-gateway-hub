@@ -7078,6 +7078,12 @@ function checkinOutcome(x){
   // 结论文案优先级：新后端 message → 旧后端 logs 结论行 → 旧 msg（余额行不当作结论）→ 兜底合成
   const legacyMsg = (x.msg && !/当前额度余额/.test(String(x.msg))) ? String(x.msg).trim() : '';
   const detail = x.message || checkinLogLine(x) || legacyMsg;
+  // 上游已接受签到但状态未翻转（pending）：不是失败也不是到账，单独归到中性一类，
+  // 否则面板会对着一个已经签到成功的账号报「失败」。
+  if(x.pending === true){
+    return { state: 'idle', name: name,
+             text: name + ': ' + (detail || '上游已接受签到，状态待确认') };
+  }
   if(x.ok === false){
     return { state: 'failed', name: name, text: name + ': ' + (x.error || detail || '失败') };
   }

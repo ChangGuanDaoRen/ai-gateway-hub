@@ -1468,9 +1468,13 @@ def checkin_status(account, realm=None, timeout=30):
     return data
 
 
-#: Upstream drops rapid same-egress claims and flips the status late; re-claim once.
-CHECKIN_CONFIRM_DELAY_SECONDS = 20.0
-CHECKIN_CONFIRM_ATTEMPTS = 2
+#: Upstream drops rapid same-egress claims and flips the status late.
+#: 2026-12-20 实测（面板路径）：claim 返回 code:0，紧接着与 20s 后查状态都还是
+#: checked_in:false；同一账号再过约 1 分钟重新 claim 后 3s 内就翻成 true。
+#: 也就是说「一个 20s 窗口」不足以确认，旧值会把成功误报成失败。窗口给到
+#: 3 次 × 25s（首尾约 50s+），并单独报出「上游已接受但状态未翻转」这一态。
+CHECKIN_CONFIRM_DELAY_SECONDS = 25.0
+CHECKIN_CONFIRM_ATTEMPTS = 3
 
 
 def claim_checkin(account, realm=None, timeout=30, confirm_delay=None, attempts=None):
@@ -1515,14 +1519,30 @@ def claim_checkin(account, realm=None, timeout=30, confirm_delay=None, attempts=
     after_credits = int(after.get("credits") or 0)
     earned = max(0, after_credits - before_credits)
     checked = after.get("checked_in")
-    ok = checked is True and (not isinstance(raw, dict) or raw.get("code") in (0, None))
+    claim_accepted = not isinstance(raw, dict) or raw.get("code") in (0, None)
+    ok = checked is True and claim_accepted
+    # 上游接受了 claim（code:0）但状态还没翻转：既不能宣称到账，也不该报失败。
+    pending = (not ok) and checked is not True and claim_accepted
+    if ok:
+        message = "签到成功（积分 %s）" % after_credits
+    elif pending:
+        message = ("上游已接受签到，状态尚未翻转（积分 %s，稍后刷新即可确认）"
+                   % after_credits)
+    else:
+        # 上游拒绝 claim 时用 claim 的 message；claim 被接受但状态没翻转时用状态接口的。
+        source_msg = (raw if not claim_accepted else after) or {}
+        reason = str(source_msg.get("message") or "").strip()
+        # 上游状态接口的 message 恒为 "success"，拿它当失败原因只会误导面板。
+        if not reason or reason.lower() == "success":
+            reason = "上游未确认签到状态"
+        message = "签到未生效：%s" % reason
     return {"ok": ok, "checked_in": checked if isinstance(checked, bool) else None,
             "observed_at": observed_at,
             "already": False, "credits": after_credits,
             "earned_credit": earned,
-            "message": (("签到成功（积分 %s）" % after_credits) if ok
-                        else (after.get("message") or (raw or {}).get("message")
-                              or "签到未生效")),
+            "pending": pending,
+            "claim_accepted": claim_accepted,
+            "message": message,
             "raw": {"claim": raw, "status": after}}
 
 
