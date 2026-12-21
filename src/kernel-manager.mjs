@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { nowIso } from './util.mjs';
+import { nowIso, readTextLimited } from './util.mjs';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const MODEL_LIST_MAX_BYTES = 4 * 1024 * 1024;
@@ -326,7 +326,14 @@ export class KernelManager extends EventEmitter {
     const st = this._states.get(spec.id);
     if (!st) throw new Error(`unknown kernel state: ${spec.id}`);
     if (this._shuttingDown) throw new Error('网关正在停止');
-    if (st.status === 'running' && !restart && await this.checkHealth(spec)) return;
+    if (st.status === 'running') {
+      if (await this.checkHealth(spec)) return;
+      // 健康检查瞬时失败不能把仍在运行的受监督子进程杀掉重启：
+      // 请求路径的 waitReady 会轮询健康，进程真退出时由 _onChildExit 接管。
+      const child = this._children.get(spec.id);
+      const alive = (child && child.exitCode === null) || (Number.isInteger(st.pid) && isPidAlive(st.pid));
+      if (alive) return;
+    }
     if (restart) this.log('INFO', `${spec.name} 正在自动重启（第 ${st.restartAttempts || 1} 次重试）…`, spec.id);
     st.nextRetryAt = null;
     st.lastError = null;
@@ -426,6 +433,10 @@ export class KernelManager extends EventEmitter {
       AIGW_INTERNAL_KEY: this.internalKey,
       AIGW_WORKER_ID: spec.id,
     };
+    // 不把网关自身的密钥/管理密码透传给内核子进程（Python/CodeArts 都能读环境变量）。
+    delete env.AIGW_API_KEY;
+    delete env.AIGW_ADMIN_PASSWORD;
+    delete env.AIGW_KERNEL_API_KEY;
     if (spec.kind === 'python') {
       const launcher = path.join(this.root, 'kernels', 'launch_kernel.py');
       const apiKey = this._kernelKeys[spec.id];
@@ -595,6 +606,7 @@ export class KernelManager extends EventEmitter {
     st.lastError = null;
     st.restartAttempts = 0;
     st.nextRetryAt = null;
+    this._clearRestartTimer(spec.id);
     this._emitState();
     this.log('INFO', `${spec.name} 内核已常驻就绪（PID ${st.pid}，127.0.0.1:${spec.port}）`, spec.id);
   }
@@ -621,7 +633,19 @@ export class KernelManager extends EventEmitter {
     if (this._isVirtual(spec)) return spec;
     const st = this._states.get(id);
     if (!st) throw new Error(`未知内核状态: ${id}`);
-    if (st.status === 'running' && await this.checkHealth(spec)) return spec;
+    if (st.status === 'running') {
+      if (await this.checkHealth(spec)) return spec;
+      // 运行中但健康检查暂时失败：轮询等待恢复，绝不因一次超时就杀进程重启。
+      const deadline = Date.now() + Math.max(0, timeoutMs);
+      while (Date.now() < deadline) {
+        if (this._shuttingDown || st.status !== 'running') break;
+        await sleep(200);
+        if (await this.checkHealth(spec)) return spec;
+      }
+      const err = new Error(`${spec.name} 当前不可用${st.lastError ? `: ${sanitizeLog(st.lastError)}` : '，健康检查未通过'}`);
+      err.code = 'PROVIDER_UNAVAILABLE';
+      throw err;
+    }
     if (this._restartTimers.has(id) && !this._startPromises.has(id)) {
       const err = new Error(`${spec.name} 当前不可用${st.lastError ? `: ${sanitizeLog(st.lastError)}` : '，正在后台重启'}`);
       err.code = 'PROVIDER_UNAVAILABLE';
@@ -819,10 +843,12 @@ export class KernelManager extends EventEmitter {
       throw new Error(`${spec.name} 模型清单读取失败: ${sanitizeLog(reason)}`);
     }
     let text;
-    try { text = await res.text(); } catch (err) {
+    try {
+      text = await readTextLimited(res, MODEL_LIST_MAX_BYTES);
+    } catch (err) {
+      if (err?.code === 'BODY_TOO_LARGE') throw new Error(`${spec.name} 模型清单响应过大`);
       throw new Error(`${spec.name} 模型清单读取中断: ${sanitizeLog(err?.message || err)}`);
     }
-    if (text.length > MODEL_LIST_MAX_BYTES) throw new Error(`${spec.name} 模型清单响应过大`);
     if (!res.ok) {
       let detail = '';
       try { const j = JSON.parse(text); detail = j?.error?.message || j?.message || ''; } catch {}

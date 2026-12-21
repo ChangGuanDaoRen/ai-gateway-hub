@@ -10,7 +10,7 @@ export function nowIso() {
 }
 
 export function sendJson(res, status, obj, extraHeaders = {}) {
-  if (res.writableEnded) return;
+  if (res.writableEnded || res.destroyed || res.headersSent) return;
   const body = Buffer.from(JSON.stringify(obj), 'utf8');
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -22,7 +22,7 @@ export function sendJson(res, status, obj, extraHeaders = {}) {
 }
 
 export function sendHtml(res, status, html, extraHeaders = {}) {
-  if (res.writableEnded) return;
+  if (res.writableEnded || res.destroyed || res.headersSent) return;
   const body = Buffer.from(html, 'utf8');
   res.writeHead(status, {
     'content-type': 'text/html; charset=utf-8',
@@ -178,7 +178,7 @@ function wrapReadError(err, fallbackCode) {
 }
 
 export function sendRedirect(res, status, location) {
-  if (res.writableEnded) return;
+  if (res.writableEnded || res.destroyed || res.headersSent) return;
   res.writeHead(status, { location, 'content-length': '0', 'cache-control': 'no-store' });
   res.end();
 }

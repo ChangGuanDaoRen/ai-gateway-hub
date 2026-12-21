@@ -316,9 +316,13 @@ h1{margin:0 0 10px;font-size:20px}p{margin:0 0 20px;color:#5d7180}a{display:inli
     }
     let payload;
     try {
-      const raw = await readBody(req, 16 * 1024);
+      const raw = await readBody(req, 16 * 1024, { timeoutMs: this.limits.bodyReadTimeoutMs });
       payload = JSON.parse(raw.toString('utf8') || '{}');
     } catch (err) {
+      if (err?.code === 'BODY_READ_TIMEOUT') {
+        sendJson(res, 408, { error: { message: '读取请求体超时', code: 'request_timeout' } });
+        return;
+      }
       sendJson(res, 400, { error: { message: '请求体不是合法的 JSON', code: 'bad_request' } });
       return;
     }
@@ -384,14 +388,16 @@ h1{margin:0 0 10px;font-size:20px}p{margin:0 0 20px;color:#5d7180}a{display:inli
 
   async _readJsonObject(req, limitBytes = 64 * 1024) {
     try {
-      const raw = await readBody(req, limitBytes);
+      const raw = await readBody(req, limitBytes, { timeoutMs: this.limits.bodyReadTimeoutMs });
       const obj = JSON.parse(raw.toString('utf8') || '{}');
       if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new Error('not object');
       return obj;
     } catch (err) {
-      const e = new Error(err?.code === 'PAYLOAD_TOO_LARGE' ? '请求体过大' : '请求体不是合法的 JSON 对象');
-      e.code = err?.code === 'PAYLOAD_TOO_LARGE' ? 'PAYLOAD_TOO_LARGE' : 'INVALID_JSON';
-      e.status = err?.code === 'PAYLOAD_TOO_LARGE' ? 413 : 400;
+      const tooLarge = err?.code === 'PAYLOAD_TOO_LARGE';
+      const timedOut = err?.code === 'BODY_READ_TIMEOUT';
+      const e = new Error(timedOut ? '读取请求体超时' : tooLarge ? '请求体过大' : '请求体不是合法的 JSON 对象');
+      e.code = timedOut ? 'BODY_READ_TIMEOUT' : tooLarge ? 'PAYLOAD_TOO_LARGE' : 'INVALID_JSON';
+      e.status = timedOut ? 408 : tooLarge ? 413 : 400;
       throw e;
     }
   }
@@ -548,6 +554,7 @@ h1{margin:0 0 10px;font-size:20px}p{margin:0 0 20px;color:#5d7180}a{display:inli
       gatewayPort: this.port,
       maxBodyBytes: this.limits.maxRequestBodyBytes,
       maxHtmlBytes: this.limits.maxAdminHtmlBytes,
+      bodyReadTimeoutMs: this.limits.bodyReadTimeoutMs,
     });
   }
 
@@ -735,10 +742,14 @@ h1{margin:0 0 10px;font-size:20px}p{margin:0 0 20px;color:#5d7180}a{display:inli
     const errorCode = String(result?.code || 'upstream_error').toLowerCase();
     this.log('WARN', `API ${upperMethod} ${pathname} provider=${safeLog(route.sourceId)} model=${safeLog(requestedModel)} status=${status} code=${safeLog(errorCode)} ${ms}ms`);
     if (!res.writableEnded && !res.destroyed) {
-      sendOpenAiError(res, status, sanitizeClientError(result?.message || '请求失败'), {
-        type: status >= 500 ? 'upstream_error' : 'invalid_request_error',
-        code: errorCode,
-      });
+      if (res.headersSent) {
+        try { res.destroy(); } catch {}
+      } else {
+        sendOpenAiError(res, status, sanitizeClientError(result?.message || '请求失败'), {
+          type: status >= 500 ? 'upstream_error' : 'invalid_request_error',
+          code: errorCode,
+        });
+      }
     }
   }
 }

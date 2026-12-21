@@ -42,6 +42,7 @@ export function extractApiKey(req) {
 export function proxyAdminPanel({
   req, res, spec, upstreamPath, query, internalKey, gatewayHost, gatewayPort,
   maxBodyBytes = 64 * 1024 * 1024, maxHtmlBytes = 24 * 1024 * 1024,
+  bodyReadTimeoutMs = 120000,
 }) {
   return new Promise((resolve) => {
     const prefix = `/admin/${spec.id}/`;
@@ -53,19 +54,22 @@ export function proxyAdminPanel({
     const finish = () => {
       if (finished) return;
       finished = true;
-      if (onClientClose) res.off('close', onClientClose);
+      if (onClientClose) {
+        res.off('close', onClientClose);
+        res.off('error', onClientClose);
+      }
       resolve();
     };
 
     const fail = (status, message, code = 'KERNEL_PROXY_ERROR') => {
-      if (!res.headersSent) sendJson(res, status, { error: { message: sanitizeClientError(message), code } });
-      else if (!res.writableEnded) res.destroy();
+      if (!res.headersSent && !res.destroyed && !res.writableEnded) sendJson(res, status, { error: { message: sanitizeClientError(message), code } });
+      else if (!res.writableEnded && !res.destroyed) res.destroy();
       try { upstream?.destroy(); } catch {}
       finish();
     };
 
     const onClientClose = () => {
-      if (!res.writableEnded) {
+      if (!res.writableEnded && !res.destroyed) {
         try { upstream?.destroy(); } catch {}
       }
       finish();
@@ -75,13 +79,16 @@ export function proxyAdminPanel({
       let body = null;
       if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
         try {
-          body = await readBody(req, maxBodyBytes);
+          body = await readBody(req, maxBodyBytes, { timeoutMs: bodyReadTimeoutMs });
         } catch (err) {
-          sendJson(res, err.code === 'PAYLOAD_TOO_LARGE' ? 413 : 400, { error: { message: err.message, code: err.code || 'bad_request' } });
+          const status = err.code === 'PAYLOAD_TOO_LARGE' ? 413 : err.code === 'BODY_READ_TIMEOUT' ? 408 : 400;
+          const message = err.code === 'BODY_READ_TIMEOUT' ? '读取请求体超时' : err.message;
+          if (!finished) sendJson(res, status, { error: { message, code: err.code || 'bad_request' } });
           finish();
           return;
         }
       }
+      if (finished || res.destroyed || res.writableEnded) { finish(); return; }
       const headers = filterRequestHeaders(req, {
         drop: ['cookie', 'authorization', 'x-api-key', 'api-key', 'x-panel-token', 'accept-encoding'],
       });
@@ -146,24 +153,26 @@ export function proxyAdminPanel({
           });
           upRes.on('end', () => {
             if (tooBig) return;
+            if (res.destroyed || res.writableEnded) { finish(); return; }
             let html = Buffer.concat(chunks, total).toString('utf8');
             html = injectAdminShim(html, prefix, { returnUrl: '/' });
             const out = Buffer.from(html, 'utf8');
             outHeaders['content-length'] = String(out.length);
-            if (!res.headersSent) res.writeHead(statusCode, outHeaders);
-            res.end(out);
+            if (!res.headersSent && !res.destroyed) res.writeHead(statusCode, outHeaders);
+            if (!res.writableEnded && !res.destroyed) res.end(out);
             finish();
           });
           upRes.on('error', (err) => {
-            if (!res.headersSent) fail(502, `读取内核响应失败: ${err.message}`);
-            else { if (!res.writableEnded) res.destroy(); finish(); }
+            if (!res.headersSent && !res.destroyed && !res.writableEnded) fail(502, `读取内核响应失败: ${err.message}`);
+            else { if (!res.writableEnded && !res.destroyed) res.destroy(); finish(); }
           });
           return;
         }
-        if (!res.headersSent) res.writeHead(statusCode, outHeaders);
+        if (res.destroyed || res.writableEnded) { try { upRes.destroy(); } catch {} finish(); return; }
+        if (!res.headersSent && !res.destroyed) res.writeHead(statusCode, outHeaders);
         res.flushHeaders?.();
-        upRes.on('error', () => { if (!res.writableEnded) res.destroy(); finish(); });
-        upRes.on('aborted', () => { if (!res.writableEnded) res.destroy(); finish(); });
+        upRes.on('error', () => { if (!res.writableEnded && !res.destroyed) res.destroy(); finish(); });
+        upRes.on('aborted', () => { if (!res.writableEnded && !res.destroyed) res.destroy(); finish(); });
         upRes.on('close', () => finish());
         upRes.on('end', () => finish());
         upRes.pipe(res);
@@ -173,6 +182,7 @@ export function proxyAdminPanel({
       else upstream.end();
     };
 
+    res.once('error', onClientClose);
     send().catch((err) => {
       fail(500, err.message || String(err), err.code || 'KERNEL_PROXY_ERROR');
     });
@@ -258,6 +268,7 @@ export function forwardKernelJson({
       settled = true;
       clearTimers();
       res.off('close', onClientClose);
+      res.off('error', onClientClose);
       try { upstream?.removeAllListeners?.('timeout'); } catch {}
       resolve(result);
     };
@@ -311,6 +322,7 @@ export function forwardKernelJson({
     });
 
     res.once('close', onClientClose);
+    res.once('error', onClientClose);
     if (Number(headerTimeoutMs) > 0) {
       headerTimer = setTimeout(() => onTimeout('header'), headerTimeoutMs);
       headerTimer.unref?.();
@@ -340,6 +352,12 @@ export function forwardKernelJson({
     upstream.on('response', (upRes) => {
       // 响应头到了：header 计时器不再需要，改由总超时 + （流式）空闲超时接管。
       if (headerTimer) { clearTimeout(headerTimer); headerTimer = null; }
+      if (res.destroyed || res.writableEnded) {
+        try { upRes.destroy(); } catch {}
+        try { upstream.destroy(); } catch {}
+        finish({ handled: true, retryable: false, status: 499, code: 'client_closed', message: 'client closed' });
+        return;
+      }
       const statusCode = upRes.statusCode || 502;
       if (statusCode >= 400) {
         const chunks = [];
@@ -364,10 +382,10 @@ export function forwardKernelJson({
             return;
           }
           const safe = sanitizeUpstreamErrorBody(text, statusCode);
-          if (!res.headersSent) {
+          if (!res.headersSent && !res.destroyed) {
             res.writeHead(statusCode, { 'content-type': safe.contentType, 'cache-control': 'no-store' });
           }
-          if (!res.writableEnded) res.end(safe.body);
+          if (!res.writableEnded && !res.destroyed) res.end(safe.body);
           finish({ handled: true, retryable: false, status: statusCode, code: 'upstream_error' });
         });
         upRes.on('error', () => {
@@ -384,7 +402,7 @@ export function forwardKernelJson({
         if (HOP_BY_HOP.has(lk)) continue;
         outHeaders[lk] = v;
       }
-      if (!res.headersSent) res.writeHead(statusCode, outHeaders);
+      if (!res.headersSent && !res.destroyed) res.writeHead(statusCode, outHeaders);
       res.flushHeaders?.();
       res.socket?.setNoDelay?.(true);
       // 判断是否流式：SSE 才启用空闲超时（非流式只有总超时）。
