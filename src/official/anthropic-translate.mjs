@@ -193,7 +193,20 @@ export function translateAnthropicResponse(json, model) {
   };
 }
 
-export async function* translateAnthropicSse(bodyIterable, model) {
+/**
+ * 把 Anthropic SSE 流转成 OpenAI 兼容 SSE。
+ *
+ * 返回的迭代器带 `sawMessageStop` 属性：调用方据此判断上游是否真的发了
+ * 终止事件。上游正常 EOF 但没有 message_stop 时消息并不完整，不能当成功。
+ */
+export function translateAnthropicSse(bodyIterable, model) {
+  const state = { sawMessageStop: false };
+  const gen = runAnthropicSse(bodyIterable, model, state);
+  Object.defineProperty(gen, 'sawMessageStop', { get: () => state.sawMessageStop });
+  return gen;
+}
+
+async function* runAnthropicSse(bodyIterable, model, state) {
   const decoder = new TextDecoder();
   let buffer = '';
   let eventName = '';
@@ -281,6 +294,7 @@ export async function* translateAnthropicSse(bodyIterable, model) {
       return;
     }
     if (type === 'message_stop') {
+      state.sawMessageStop = true;
       if (!emittedRole) { emittedRole = true; yield chunk({ role: 'assistant', content: '' }); }
       yield chunk({}, finishReason);
       if (inputTokens > 0 || outputTokens > 0) {
@@ -308,6 +322,8 @@ export async function* translateAnthropicSse(bodyIterable, model) {
         if (dataLines.length) yield* processEvent(eventName, dataLines.join('\n'));
         eventName = '';
         dataLines = [];
+        // 已经收到终止事件：不再继续消费上游，避免等待后续数据。
+        if (state.sawMessageStop) return;
         continue;
       }
       if (line.startsWith(':')) continue;
