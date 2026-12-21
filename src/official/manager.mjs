@@ -55,14 +55,30 @@ function parseModelList(json) {
   return out;
 }
 
-// 错误体读取：真正按字节限流（见 util.readTextLimited），超限时返回已读部分
-// 并标记 truncated，调用方只需展示，不需要把 20MB 错误页整个读进内存。
+// 错误体读取：按字节限流（见 util.readTextLimited）。
+//
+// 关键：不能把所有异常都吐成空字符串。
+//   - BODY_TOO_LARGE：错误页太大，降级为截断提示（展示用，不影响状态码判断）；
+//   - 读取中止/超时/网络中断：**必须向上抛**，否则「没读到」会被当成
+//     「上游返回了空体」，而空体会被 JSON.parse 成 {}，最终变成「模型目录为空」
+//     这种假成功（实测：HTTP 200 但体只写一半 → ok=true, models=[]）。
 async function readErrorBody(upstream, maxBytes = MAX_ERROR_BODY_BYTES) {
   try {
     return await readTextLimited(upstream, maxBytes);
   } catch (err) {
     if (err?.code === 'BODY_TOO_LARGE') return `[上游响应体超过 ${maxBytes} 字节，已中止读取]`;
-    return '';
+    throw err;
+  }
+}
+
+// 只读取「错误响应」的体并尽量容忍读取失败：非 2xx 时状态码本身就是结论，
+// 错误体只是补充信息，读不到不该把状态码结论也带走。
+async function readErrorDetail(upstream, maxBytes = MAX_ERROR_BODY_BYTES) {
+  try {
+    return await readTextLimited(upstream, maxBytes);
+  } catch (err) {
+    if (err?.code === 'BODY_TOO_LARGE') return `[上游响应体超过 ${maxBytes} 字节，已中止读取]`;
+    return `[错误响应体读取失败：${err?.code || 'unknown'}]`;
   }
 }
 
@@ -273,12 +289,27 @@ export class OfficialManager extends EventEmitter {
       const reason = err?.name === 'TimeoutError' ? '请求超时' : (err?.message || String(err));
       throw new OfficialError(502, 'MODEL_DISCOVERY_FAILED', `获取模型列表失败: ${reason}`);
     }
-    const text = await readErrorBody(res);
+    let text;
+    try {
+      text = await readErrorBody(res);
+    } catch (err) {
+      // 2xx 但响应体没读完（超时/中断）：必须当成发现失败，不能把残缺体
+      // 当成合法空目录。非 2xx 时状态码本身已足够，不应被读取失败盖掉。
+      if (res.ok) {
+        throw new OfficialError(502, 'MODEL_DISCOVERY_FAILED',
+          `获取模型列表失败: 响应体未完整读取（${err?.code || 'unknown'}）`);
+      }
+      text = `[错误响应体读取失败：${err?.code || 'unknown'}]`;
+    }
     if (!res.ok) {
       throw new OfficialError(502, 'MODEL_DISCOVERY_FAILED', `获取模型列表失败: HTTP ${res.status} ${upstreamErrorMessage(text, '')}`.trim());
     }
+    // 空体不算合法目录：合法的 /models 至少是一个 JSON 对象或数组。
+    if (!String(text).trim()) {
+      throw new OfficialError(502, 'MODEL_DISCOVERY_FAILED', '获取模型列表失败: 上游返回空响应体');
+    }
     let json;
-    try { json = JSON.parse(text || '{}'); } catch {
+    try { json = JSON.parse(text); } catch {
       throw new OfficialError(502, 'MODEL_DISCOVERY_FAILED', '获取模型列表失败: 上游返回的不是合法 JSON');
     }
     return parseModelList(json);
@@ -466,11 +497,33 @@ export class OfficialManager extends EventEmitter {
     sendOpenAiError(res, status, message, { type: openAiTypeForStatus(status), code: 'upstream_error' });
   }
 
-  async _forwardTranslatedAnthropicChat({ req, res, upstream, ac, body, model, provider, logCtx, armIdle }) {
+  /**
+   * 流已经开始时，失败要怎么写回客户端。
+   *
+   * 返回 OpenAI 兼容的 error 对象（调用方包成 `data: {...}` 写进 SSE），
+   * 或 null 表示「客户端自己断的，不用写」（写也写不进去）。
+   * 关键：超时不能静默 end()，否则客户端看到的是 HTTP 200 + 被截断的流。
+   */
+  async _streamFailureMessage(err, ac, timeoutInfo) {
+    const reason = timeoutInfo?.reason;
+    if (reason === 'stream_idle_timeout') {
+      return { message: `上游流式响应空闲超时（${this.streamIdleTimeoutMs}ms 无数据）`, type: 'upstream_timeout', code: 'upstream_idle_timeout' };
+    }
+    if (reason === 'total_timeout') {
+      return { message: `上游响应总时长超时（${this.inferenceTimeoutMs}ms）`, type: 'upstream_timeout', code: 'upstream_timeout' };
+    }
+    if (ac?.signal?.aborted) return null;   // 客户端主动断开或已 abort
+    if (err) {
+      return { message: sanitizeClientError(`上游流式响应中断: ${err?.message || String(err)}`), type: 'upstream_error', code: 'upstream_error' };
+    }
+    return null;
+  }
+
+  async _forwardTranslatedAnthropicChat({ req, res, upstream, ac, body, model, provider, logCtx, armIdle, timeoutInfo }) {
     const contentType = String(upstream.headers.get('content-type') || '').toLowerCase();
     const wantsStream = Boolean(body.stream);
     if (!upstream.ok) {
-      const text = await readErrorBody(upstream);
+      const text = await readErrorDetail(upstream);
       await this._sendTranslatedAnthropicError(res, upstream, text);
       logCtx.status = upstream.status;
       return;
@@ -483,6 +536,10 @@ export class OfficialManager extends EventEmitter {
         'x-accel-buffering': 'no',
       });
       logCtx.status = 200;
+      // 空闲计时必须从「开始等第一个有效事件」就启动，不能等第一个转换输出。
+      // 否则上游返回 200 + SSE 头但一直不发有效事件时，idle 永不生效，
+      // 只能等总超时（实测：idle 400ms 失效，20s 后被总超时结束）。
+      if (armIdle) armIdle();
       try {
         for await (const chunk of translateAnthropicSse(upstream.body, model)) {
           if (armIdle) armIdle();
@@ -490,18 +547,26 @@ export class OfficialManager extends EventEmitter {
           if (!ok) { ac.abort(); break; }
         }
       } catch (err) {
-        if (!ac.signal.aborted) {
-          const msg = sanitizeClientError(`上游流式响应中断: ${err?.message || String(err)}`);
-          try { await writeChunk(res, `data: ${JSON.stringify({ error: { message: msg, type: 'upstream_error', code: 'upstream_error' } })}\n\n`); } catch {}
+        const msg = await this._streamFailureMessage(err, ac, timeoutInfo);
+        if (msg) {
+          try { await writeChunk(res, `data: ${JSON.stringify({ error: msg })}\n\n`); } catch {}
         }
       } finally {
-        if (!res.writableEnded) res.end();
+        if (!res.writableEnded && !res.destroyed) res.end();
       }
       return;
     }
-    const text = await readErrorBody(upstream);
+    // 2xx 非流式响应体：读不完整必须当成失败，不能 JSON.parse 成 {} 冒充成功。
+    let text;
+    try {
+      text = await readErrorBody(upstream);
+    } catch (err) {
+      sendOpenAiError(res, 502, `上游响应体未完整读取（${err?.code || 'unknown'}）`, { type: 'api_error', code: 'incomplete_upstream_response' });
+      logCtx.status = 502;
+      return;
+    }
     let json;
-    try { json = JSON.parse(text || '{}'); } catch {
+    try { json = JSON.parse(text); } catch {
       sendOpenAiError(res, 502, '上游返回的不是合法 JSON', { type: 'api_error', code: 'invalid_upstream_response' });
       logCtx.status = 502;
       return;
@@ -535,9 +600,9 @@ export class OfficialManager extends EventEmitter {
     logCtx.status = 200;
   }
 
-  async _forwardPassthrough({ req, res, upstream, ac, logCtx, armIdle }) {
+  async _forwardPassthrough({ req, res, upstream, ac, logCtx, armIdle, timeoutInfo }) {
     if (!upstream.ok) {
-      const text = await readErrorBody(upstream);
+      const text = await readErrorDetail(upstream);
       const ct = String(upstream.headers.get('content-type') || '').toLowerCase();
       const contentType = (ct.includes('json') || ct.includes('text/')) ? upstream.headers.get('content-type') : 'application/json; charset=utf-8';
       const raw = contentType.includes('json') && !ct.includes('json')
@@ -564,11 +629,24 @@ export class OfficialManager extends EventEmitter {
         if (!ok) { ac.abort(); break; }
       }
     } catch (err) {
-      if (!ac.signal.aborted && !res.destroyed) {
+      // 超时（总时长/流空闲）不能静默结束：客户端会看到 HTTP 200 + 截断的流。
+      // 流式：写一条 OpenAI 兼容的 SSE error 事件再结束；
+      // 非流式：HTTP 头已经发出，状态码改不了，只能断开连接让客户端识别不完整。
+      const timeoutMsg = await this._streamFailureMessage(err, ac, timeoutInfo);
+      if (timeoutMsg && isStream && !res.destroyed) {
+        try { await writeChunk(res, `data: ${JSON.stringify({ error: timeoutMsg })}\n\n`); } catch {}
+        try { await writeChunk(res, 'data: [DONE]\n\n'); } catch {}
+      } else if (timeoutMsg && !isStream && !res.destroyed) {
+        // 非流式 JSON 已经开始，无法改状态码：中断连接，不伪装成完整响应。
+        try { res.destroy(); } catch {}
+        logCtx.status = 504;
+        return;
+      } else if (!ac.signal.aborted && !res.destroyed && !timeoutMsg) {
         try { res.destroy(); } catch {}
       }
     } finally {
-      if (!res.writableEnded) res.end();
+      // 已经 destroy 的响应不再 end()，避免在已断开的连接上再触发一次写入。
+      if (!res.writableEnded && !res.destroyed) res.end();
     }
   }
 
@@ -599,6 +677,10 @@ export class OfficialManager extends EventEmitter {
     }
     if (upperMethod !== 'POST') {
       return { handled: false, retryable: false, status: 405, code: 'method_not_allowed', message: `仅支持 POST ${pathname}` };
+    }
+    // 客户端已经断开就不要发上游请求（网关侧可能已检查过，这里是第二道防线）。
+    if (res.destroyed || res.writableEnded) {
+      return { handled: true, status: 499, code: 'client_closed', providerId, model: String(model || '').trim() };
     }
     const rawModel = String(model || '').trim();
     if (!rawModel) {
@@ -714,8 +796,11 @@ export class OfficialManager extends EventEmitter {
     }
 
     if (!upstream.ok) {
-      const text = await readErrorBody(upstream);
+      const text = await readErrorDetail(upstream);
       res.off('close', onClose);
+      // 非 2xx 也是完整路径：必须清掉总超时/空闲计时器，否则每次错误响应都会
+      // 留下一个挂起的 setTimeout（实测 30 次非 2xx → 30 个未清理的 timer）。
+      clearTimers();
       logCtx.status = upstream.status >= 400 ? upstream.status : 502;
       if (upstream.status === 404) {
         const message = upstreamErrorMessage(text, `上游返回 HTTP ${upstream.status}`);
@@ -740,11 +825,14 @@ export class OfficialManager extends EventEmitter {
     }
 
     let failure = null;
+    // 把「超时原因」暴露给转发函数：它们负责在流已经开始时写 SSE 错误事件，
+    // 否则超时只会静默 res.end()，客户端看到 HTTP 200 + 被截断的流。
+    const timeoutInfo = { get reason() { return timeoutReason; } };
     try {
       if (built.translateChat) {
-        await this._forwardTranslatedAnthropicChat({ req, res, upstream, ac, body, model: rawModel, provider, logCtx, armIdle });
+        await this._forwardTranslatedAnthropicChat({ req, res, upstream, ac, body, model: rawModel, provider, logCtx, armIdle, timeoutInfo });
       } else {
-        await this._forwardPassthrough({ req, res, upstream, ac, logCtx, armIdle });
+        await this._forwardPassthrough({ req, res, upstream, ac, logCtx, armIdle, timeoutInfo });
       }
     } catch (err) {
       failure = err;

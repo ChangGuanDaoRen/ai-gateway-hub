@@ -95,7 +95,13 @@ export function readBody(req, limitBytes, { timeoutMs = 0 } = {}) {
  *
  * 与 `await res.text()` 的区别：后者会先把整个响应体读进内存再截断，
  * maxBytes 只约束返回值、不约束内存峰值。这里边读边累计，超限立刻取消读取
- * 并抛 BODY_TOO_LARGE，调用方拿到的错误可以映射成明确的上游响应体超限。
+ * 并抛 BODY_TOO_LARGE。
+ *
+ * 错误分类（调用方靠 code 区分，不要一律当空字符串）：
+ *   BODY_TOO_LARGE   超过上限，调用方可降级为截断提示；
+ *   BODY_READ_ABORTED 读取被中止（AbortError/超时/连接断开），**必须向上抛**，
+ *                    否则会把「没读到」误认为「上游返回了空体」；
+ *   BODY_READ_FAILED 其他读取错误（网络中断等）。
  *
  * Content-Length 只做预判（快速失败），不作为唯一依据：分块传输没有它，
  * 且声明值可能与实际不符。
@@ -114,8 +120,13 @@ export async function readTextLimited(response, maxBytes = 2 * 1024 * 1024) {
   const body = response?.body;
   if (!body || typeof body.getReader !== 'function') {
     // 没有可读流（极少见）：退化为整体读取，但仍做上限判断。
-    let text = '';
-    try { text = await response.text(); } catch { return ''; }
+    // 注意：这里不再把读取异常吞成空字符串——调用方需要知道「没读到」。
+    let text;
+    try {
+      text = await response.text();
+    } catch (err) {
+      throw wrapReadError(err, 'BODY_READ_FAILED');
+    }
     const bytes = Buffer.byteLength(text, 'utf8');
     if (bytes > limit) {
       const err = new Error(`upstream response body ${bytes} bytes, limit ${limit}`);
@@ -144,10 +155,26 @@ export async function readTextLimited(response, maxBytes = 2 * 1024 * 1024) {
       }
       chunks.push(buf);
     }
+  } catch (err) {
+    if (err?.code === 'BODY_TOO_LARGE') throw err;
+    // 读到一半被中断：区分「主动中止/超时」与「网络错误」，但两者都不能当成空体。
+    throw wrapReadError(err, 'BODY_READ_ABORTED');
   } finally {
     try { reader.releaseLock(); } catch {}
   }
   return Buffer.concat(chunks, total).toString('utf8');
+}
+
+function wrapReadError(err, fallbackCode) {
+  const name = String(err?.name || '');
+  const code = name === 'AbortError' ? 'BODY_READ_ABORTED'
+    : name === 'TimeoutError' ? 'BODY_READ_TIMEOUT'
+      : (err?.code === 'ECONNRESET' || err?.code === 'ECONNABORTED') ? 'BODY_READ_ABORTED'
+        : fallbackCode;
+  const wrapped = new Error(`upstream response body read failed: ${err?.message || String(err)}`);
+  wrapped.code = code;
+  wrapped.cause = err;
+  return wrapped;
 }
 
 export function sendRedirect(res, status, location) {
