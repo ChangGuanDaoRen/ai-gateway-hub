@@ -76,7 +76,7 @@ function loadOrCreateSecrets(secretsFile) {
     }
   }
   let changed = false;
-  if (!secrets || typeof secrets !== 'object') { secrets = {}; changed = true; }
+  if (!secrets || typeof secrets !== 'object' || Array.isArray(secrets)) { secrets = {}; changed = true; }
   // 凭据策略（按用户明确要求：不自动更换已有凭据）：
   //   - 缺字段时仍补默认值，保证能启动；
   //   - 已有值绝不覆盖，避免把在用配置（pi/my-agent 里配的 sk-local）打成 401；
@@ -250,9 +250,10 @@ async function main() {
     if (stopping) return;
     stopping = true;
     console.error(`[gateway] 正在退出 (${signal})…`);
-    try { await gateway.stop(); } catch (err) { console.error(`[gateway] 关闭监听失败: ${err.message}`); }
+    let stopFailed = false;
+    try { await gateway.stop(); } catch (err) { stopFailed = true; console.error(`[gateway] 关闭监听失败: ${err.message}`); }
     let result = null;
-    try { result = await manager.shutdown(); } catch (err) { console.error(`[gateway] 停止内核失败: ${err.message}`); }
+    try { result = await manager.shutdown(); } catch (err) { stopFailed = true; console.error(`[gateway] 停止内核失败: ${err.message}`); }
     lock.release();
     // 退出码要反映真实停止结果：全部停止才 0，有内核停不下来就非 0，
     // 否则外部脚本/服务管理器会把「进程泄漏」当成正常退出。
@@ -261,6 +262,10 @@ async function main() {
         console.error(`[gateway] 内核 ${f.name}(${f.id}) 未停止：${f.error}${f.portInUse ? `；端口 ${f.port} 仍被 pid=${f.pid ?? '?'} 占用` : ''}`);
       }
       console.error(`[gateway] 停止未全部成功：成功 ${result.stopped.length}，失败 ${result.failed.length}`);
+      process.exit(1);
+    }
+    if (stopFailed) {
+      console.error('[gateway] 停止过程中出现异常，以非 0 退出码结束。');
       process.exit(1);
     }
     process.exit(0);

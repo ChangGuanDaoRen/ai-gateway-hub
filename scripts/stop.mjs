@@ -9,6 +9,11 @@ import { execFileSync, spawnSync } from 'node:child_process';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const lockFile = path.resolve(ROOT, process.argv[2] || 'data/gateway/gateway.lock');
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function isPidAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
 function readConfiguredPort() {
   try {
     const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'config', 'gateway.json'), 'utf8'));
@@ -28,6 +33,11 @@ const pid = info && Number(info.pid);
 if (!Number.isInteger(pid) || pid <= 0) {
   console.error('锁文件内容无法识别，已中止（不会结束任何进程）。');
   process.exit(1);
+}
+if (!isPidAlive(pid)) {
+  try { fs.unlinkSync(lockFile); } catch {}
+  console.log(`网关未在运行（PID ${pid} 已退出），已清理失效锁文件。`);
+  process.exit(0);
 }
 let cmd = '';
 try {
@@ -56,8 +66,14 @@ if (!verifiedByPath && !verifiedByHealth) {
 
 console.log(`正在停止 AI Gateway Hub 网关（PID ${pid}）…`);
 spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'inherit' });
+const deadline = Date.now() + 3000;
+while (Date.now() < deadline && isPidAlive(pid)) await sleep(100);
+if (isPidAlive(pid)) {
+  console.error(`停止失败：PID ${pid} 仍在运行，锁文件已保留。`);
+  process.exit(1);
+}
 try {
   const cur = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
   if (cur && Number(cur.pid) === pid) fs.unlinkSync(lockFile);
 } catch {}
-console.log('已发送停止指令。');
+console.log('网关已停止。');

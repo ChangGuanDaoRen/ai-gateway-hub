@@ -85,8 +85,9 @@
       headers['X-AIGW-CSRF'] = state.csrf || '';
       if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
     }
+    var timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 15000;
     var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    var timer = controller ? setTimeout(function () { controller.abort(); }, 15000) : null;
+    var timer = controller ? setTimeout(function () { controller.abort(); }, timeoutMs) : null;
     return fetch(path, {
       method: method,
       credentials: 'same-origin',
@@ -349,7 +350,9 @@
     renderOfficialView();
     var actionPath = action === 'refresh' ? 'refresh-models' : action;
     var path = '/api/gateway/official/providers/' + encodeURIComponent(id) + (action === 'delete' ? '' : '/' + actionPath);
-    var opts = action === 'delete' ? { method: 'DELETE' } : { method: 'POST' };
+    var opts = action === 'delete'
+      ? { method: 'DELETE' }
+      : { method: 'POST', timeoutMs: action === 'test' || action === 'refresh' ? 35000 : 15000 };
     api(path, opts).then(function (data) {
       delete state.providerBusy[id];
       if (data && Array.isArray(data.providers)) state.official = data;
@@ -506,7 +509,7 @@
     var path = pf.mode === 'edit'
       ? '/api/gateway/official/providers/' + encodeURIComponent(pf.providerId)
       : '/api/gateway/official/providers';
-    api(path, { method: pf.mode === 'edit' ? 'PUT' : 'POST', body: payload }).then(function (data) {
+    api(path, { method: pf.mode === 'edit' ? 'PUT' : 'POST', body: payload, timeoutMs: 30000 }).then(function (data) {
       if (data && Array.isArray(data.providers)) state.official = data;
       closeProviderModal();
       renderOfficialView();
