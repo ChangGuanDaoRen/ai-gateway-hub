@@ -40,7 +40,7 @@ export class GatewayRouteError extends Error {
 }
 
 export class ModelCatalog {
-  constructor({ config, manager, official = null, logger = () => {}, discoveryTimeoutMs = 8000, cacheTtlMs = 60000, staleTtlMs = 300000 }) {
+  constructor({ config, manager, official = null, logger = () => {}, discoveryTimeoutMs = 8000, cacheTtlMs = 60000, staleTtlMs = 300000, failureRetryMs = 3000 }) {
     this.config = config || {};
     this.manager = manager;
     this.official = official;
@@ -53,24 +53,53 @@ export class ModelCatalog {
     // 旧快照并在后台刷新；两者都超时才同步等一次发现（冷启动同此路径）。
     this.cacheTtlMs = Number.isFinite(Number(cacheTtlMs)) && Number(cacheTtlMs) >= 0 ? Number(cacheTtlMs) : 60000;
     this.staleTtlMs = Number.isFinite(Number(staleTtlMs)) && Number(staleTtlMs) >= 0 ? Number(staleTtlMs) : 300000;
+    // 目录里有「不可用」来源时的重试间隔：失败不能按正常 TTL 粘 60 秒。
+    // 内核重启期间目录会短暂发现失败，若按 cacheTtlMs 缓存，重启后整整一分钟
+    // 的请求都会拿到 provider_unavailable，而内核其实几秒后就绪了。
+    this.failureRetryMs = Number.isFinite(Number(failureRetryMs)) && Number(failureRetryMs) >= 0 ? Number(failureRetryMs) : 3000;
     this._snap = null;
     this._snapAt = 0;
     this._inflight = null;
+    this._inflightRev = null;
     this._background = null;
+    // 缓存版本号：invalidate() 递增。刷新开始时记下版本，完成时若版本已变，
+    // 说明中途发生过增删改，旧结果不能写回（否则删掉的服务商会复活）。
+    this._revision = 0;
+    // 每个 source 最后一次成功发现的结果：刷新失败时用它顶替，避免一次抖动
+    // 就把一个本来能推理的 provider 判成 provider_unavailable。
+    this._lastGood = new Map();
+  }
+
+  _sourceKey(source) {
+    return `${source.kind}:${String(source.sourceId).toLowerCase()}`;
   }
 
   _isFresh() {
-    return Boolean(this._snap) && (Date.now() - this._snapAt) < this.cacheTtlMs;
+    if (!this._snap) return false;
+    const age = Date.now() - this._snapAt;
+    // 快照里有仍不可用的来源：只按 failureRetryMs 认「新鲜」，让请求能尽快
+    // 重新发现（内核重启、上游抖动恢复后立刻可用），而不是等满 cacheTtlMs。
+    const hasFailure = Array.isArray(this._snap.sources) && this._snap.sources.some((s) => !s.ok);
+    return age < (hasFailure ? Math.min(this.cacheTtlMs, this.failureRetryMs) : this.cacheTtlMs);
   }
 
   _isStaleUsable() {
     return Boolean(this._snap) && (Date.now() - this._snapAt) < (this.cacheTtlMs + this.staleTtlMs);
   }
 
-  /** 缓存失效：服务商增删改、模型清单强制刷新时调用。 */
+  /**
+   * 缓存失效：服务商增删改、模型清单强制刷新时调用。
+   *
+   * 递增版本号而不是只清快照：如果此时正有一个慢刷新在跑，它完成后会带着
+   * 旧的服务商列表写回缓存（实测：删除服务商后旧数据复活）。版本不匹配的结果
+   * 直接丢弃，并基于最新状态重新拉一次。
+   */
   invalidate() {
+    this._revision += 1;
     this._snap = null;
     this._snapAt = 0;
+    this._inflight = null;
+    this._inflightRev = null;
   }
 
   _normalizeKernelModels(items) {
@@ -245,15 +274,71 @@ export class ModelCatalog {
 
   /** singleflight：同一时刻只跑一次发现，其余调用复用同一个 Promise。 */
   _refreshShared() {
-    if (this._inflight) return this._inflight;
-    this._inflight = this._refreshOnce()
+    if (this._inflight && this._inflightRev === this._revision) return this._inflight;
+    const rev = this._revision;
+    const p = this._refreshOnce()
       .then((snap) => {
-        this._snap = snap;
-        this._snapAt = snap.at;
-        return snap;
+        // 版本变了说明中途有增删改：这份结果基于旧列表，不能写回缓存。
+        // 重新拉一次（此时 _inflight 已清空，会走新的一轮）。
+        if (rev !== this._revision) return this._refreshShared();
+        this._snap = this._applyLastGood(snap);
+        this._snapAt = Date.now();
+        return this._snap;
       })
-      .finally(() => { this._inflight = null; });
-    return this._inflight;
+      .finally(() => {
+        if (this._inflight === p) { this._inflight = null; this._inflightRev = null; }
+      });
+    this._inflight = p;
+    this._inflightRev = rev;
+    return p;
+  }
+
+  /**
+   * 把「本次发现失败但以前成功过」的 source 用上一次的模型目录顶上。
+   *
+   * 目的：上游 /models 临时抖动不该让一个实际能推理的 provider 变成
+   * provider_unavailable（实测：先成功再 503，第二次路由直接失败）。
+   * 保留 stale 标记与失败原因，让面板能看出这是旧数据。
+   */
+  _applyLastGood(snap) {
+    const seen = new Set();
+    const sources = snap.sources.map((source) => {
+      const key = this._sourceKey(source);
+      seen.add(key);
+      if (source.ok) {
+        this._lastGood.set(key, { models: source.models, at: snap.at, protocols: source.protocols, name: source.name });
+        return { ...source, stale: false };
+      }
+      const prev = this._lastGood.get(key);
+      // 手动模型优先：即使没有历史目录，官方服务商的手动模型也能路由。
+      const manualModels = Array.isArray(source.models) ? source.models : [];
+      if (manualModels.length) {
+        return { ...source, stale: false };
+      }
+      if (!prev) return { ...source, stale: false };
+      const age = Date.now() - prev.at;
+      if (age > this.cacheTtlMs + this.staleTtlMs) {
+        // 旧数据过期太久：不再使用，避免无限期拿过期目录骗人。
+        this._lastGood.delete(key);
+        return { ...source, stale: false };
+      }
+      return {
+        ...source,
+        ok: true,
+        models: prev.models,
+        protocols: prev.protocols?.length ? prev.protocols : source.protocols,
+        stale: true,
+        discoveryFailed: true,
+        lastSuccessAt: prev.at,
+        error: source.error,
+        code: source.code,
+      };
+    });
+    // 已删除的 provider 不保留旧目录。
+    for (const key of [...this._lastGood.keys()]) {
+      if (!seen.has(key)) this._lastGood.delete(key);
+    }
+    return { ...snap, sources };
   }
 
   _buildPublic(snap) {
@@ -320,11 +405,21 @@ export class ModelCatalog {
     if (reasoningEffort !== undefined && reasoningEffort !== null && typeof reasoningEffort !== 'string') {
       throw new GatewayRouteError(400, 'invalid_reasoning_effort', 'reasoning_effort 必须是字符串');
     }
-    const snap = await this.refresh();
-    const providerKey = providerId.toLowerCase();
-    const source = snap.sources.find((s) => String(s.sourceId).toLowerCase() === providerKey);
+    let snap = await this.refresh();
+    let providerKey = providerId.toLowerCase();
+    let source = snap.sources.find((s) => String(s.sourceId).toLowerCase() === providerKey);
     if (!source) {
       throw new GatewayRouteError(404, 'provider_not_found', `提供者不存在或尚未配置: ${providerId}`);
+    }
+    // 目录里这个来源不可用：可能是内核刚重启还没就绪。先强制重新发现一次再下结论，
+    // 否则「重启期间缓存下来的失败」会让请求在恢复后仍然拿到 503。
+    // 只重试一次，不做循环；真正的等待就绪由 gateway 侧的 waitReady 负责。
+    if (!source.ok && !source.manualOnly) {
+      snap = await this.refresh({ force: true });
+      source = snap.sources.find((s) => String(s.sourceId).toLowerCase() === providerKey);
+      if (!source) {
+        throw new GatewayRouteError(404, 'provider_not_found', `提供者不存在或尚未配置: ${providerId}`);
+      }
     }
     if (!source.ok) {
       // 模型发现失败 ≠ 推理不可用：官方服务商的手动模型仍然可以路由。

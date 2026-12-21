@@ -221,6 +221,7 @@ async function main() {
     discoveryTimeoutMs: config.security?.modelDiscoveryTimeoutMs || 8000,
     cacheTtlMs: config.security?.modelCacheTtlMs ?? 60000,
     staleTtlMs: config.security?.modelCacheStaleTtlMs ?? 300000,
+    failureRetryMs: config.security?.modelCacheFailureRetryMs ?? 3000,
     logger: (level, message) => manager.log(level, message),
   });
   // 服务商增/删/改、模型清单刷新都会改变目录内容，缓存必须跟着失效，

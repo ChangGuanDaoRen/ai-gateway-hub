@@ -12,9 +12,13 @@
     "modelDiscoveryTimeoutMs": 8000,
     "modelCacheTtlMs": 60000,
     "modelCacheStaleTtlMs": 300000,
+    "modelCacheFailureRetryMs": 3000,
     "bodyReadTimeoutMs": 120000,
     "maxConcurrentInference": 32,
-    "maxSseClients": 16
+    "maxSseClients": 16,
+    "kernelHeaderTimeoutMs": 120000,
+    "kernelInferenceTimeoutMs": 300000,
+    "kernelStreamIdleTimeoutMs": 120000
   },
   "kernels": [
     {
