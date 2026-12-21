@@ -1,5 +1,7 @@
 // Live provider/model catalog for resident kernels and configured official providers.
 // Public entries expose provider + model + reasoning metadata, never ports/keys/internal paths.
+import { sanitizeClientError } from './util.mjs';
+
 const PUBLIC_METADATA_KEYS = [
   'reasoning', 'reasoning_efforts', 'reasoning_can_disable', 'capabilities',
   'context_length', 'max_output_tokens', 'max_tokens', 'input', 'name',
@@ -7,6 +9,10 @@ const PUBLIC_METADATA_KEYS = [
 
 function safeText(value, max = 300) {
   return String(value ?? '').replace(/[\r\n\t\x00-\x1f]/g, ' ').slice(0, max);
+}
+
+function safeError(value, fallback = '模型清单不可用') {
+  return sanitizeClientError(safeText(value || fallback), fallback);
 }
 
 function rawIdOf(item) {
@@ -89,7 +95,7 @@ export class ModelCatalog {
     const age = Date.now() - this._snapAt;
     // 快照里有仍不可用的来源：只按 failureRetryMs 认「新鲜」，让请求能尽快
     // 重新发现（内核重启、上游抖动恢复后立刻可用），而不是等满 cacheTtlMs。
-    const hasFailure = Array.isArray(this._snap.sources) && this._snap.sources.some((s) => !s.ok);
+    const hasFailure = Array.isArray(this._snap.sources) && this._snap.sources.some((s) => !s.ok || s.stale);
     return age < (hasFailure ? Math.min(this.cacheTtlMs, this.failureRetryMs) : this.cacheTtlMs);
   }
 
@@ -179,7 +185,7 @@ export class ModelCatalog {
           return {
             ...base, ok: false, models: [],
             code: r?.code || 'KERNEL_MODEL_DISCOVERY_FAILED',
-            error: safeText(r?.error || '模型清单不可用'),
+            error: safeError(r?.error),
           };
         });
       } catch (err) {
@@ -189,7 +195,7 @@ export class ModelCatalog {
           name: spec.name || spec.id,
           protocols: Array.isArray(spec.protocols) ? [...spec.protocols] : [],
           ok: false, models: [], code: 'KERNEL_MODEL_DISCOVERY_FAILED',
-          error: safeText(err?.message || err),
+          error: safeError(err?.message || err),
         }));
       }
     }
@@ -207,7 +213,7 @@ export class ModelCatalog {
         return {
           ...base, ok: false, models: [],
           code: err?.code || 'KERNEL_MODEL_DISCOVERY_FAILED',
-          error: safeText(err?.message || err),
+          error: safeError(err?.message || err),
         };
       }
     }));
@@ -216,10 +222,26 @@ export class ModelCatalog {
   async _refreshOnce() {
     const officialTask = this.official
       ? this.official.listLiveModels({ timeoutMs: this.discoveryTimeoutMs }).then((list) => (Array.isArray(list) ? list : []))
-        .catch((err) => [{
-          providerId: '_official', name: '官方 API', ok: false, models: [],
-          code: 'OFFICIAL_MODEL_DISCOVERY_FAILED', error: safeText(err?.message || err),
-        }])
+        .catch((err) => {
+          // 官方模块整体失败不能当成「没有官方服务商」按成功缓存：保留上一份
+          // 快照里的官方源并标失败，让 _applyLastGood 用 lastGood 顶替并触发重试。
+          const error = safeError(err?.message || err, '官方模型清单不可用');
+          const prev = Array.isArray(this._snap?.sources) ? this._snap.sources.filter((s) => s.kind === 'official') : [];
+          return prev.map((s) => {
+            const keepManual = Boolean(s.manualOnly && Array.isArray(s.models) && s.models.length);
+            return {
+              providerId: s.sourceId,
+              name: s.name,
+              protocols: s.protocols,
+              configFingerprint: s.configFingerprint,
+              ok: false,
+              manualOnly: keepManual,
+              models: keepManual ? s.models.map((m) => ({ id: m.rawId })) : [],
+              code: 'OFFICIAL_MODEL_DISCOVERY_FAILED',
+              error,
+            };
+          });
+        })
       : Promise.resolve([]);
 
     const [kernelResults, officialResults] = await Promise.all([
@@ -251,7 +273,7 @@ export class ModelCatalog {
         // 「模型清单发现失败」与「推理不可用」是两件事，不能一错两罚。
         models,
         manualOnly: item.ok ? false : Boolean(item.manualOnly),
-        error: item.ok ? null : safeText(item.error || '模型清单不可用'),
+        error: item.ok ? null : safeError(item.error),
         code: item.code || (item.ok ? null : 'MODEL_DISCOVERY_FAILED'),
         // 配置指纹：同一 ID 的配置变了（如改 baseUrl），旧目录必须作废。
         configFingerprint: item.configFingerprint || null,
@@ -338,7 +360,7 @@ export class ModelCatalog {
         ...source,
         ok: true,
         models: prev.models,
-        protocols: prev.protocols?.length ? prev.protocols : source.protocols,
+        protocols: Array.isArray(source.protocols) && source.protocols.length ? source.protocols : (prev.protocols || []),
         stale: true,
         discoveryFailed: true,
         lastSuccessAt: prev.at,
@@ -403,7 +425,7 @@ export class ModelCatalog {
         // 「模型清单拉不下来」误读成「服务商挂了」。
         discoveryFailed: !s.ok,
         manualOnly: Boolean(s.manualOnly),
-        error: s.ok ? null : safeText(s.error || '不可用'),
+        error: s.ok ? null : safeError(s.error, '不可用'),
         code: s.code || null,
       })),
     };

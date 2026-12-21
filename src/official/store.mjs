@@ -2,7 +2,7 @@
 // and provider keys (data/secrets.json → providerKeys.<id>).
 import fs from 'node:fs';
 import path from 'node:path';
-import { getPreset } from './presets.mjs';
+import { getPreset, validateBaseUrl } from './presets.mjs';
 
 function atomicWrite(file, content, mode = 0o644) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -68,22 +68,35 @@ export class OfficialStore {
     }
     const providers = [];
     const seen = new Set();
+    const invalid = [];
     if (raw && Array.isArray(raw.providers)) {
       for (const p of raw.providers) {
         if (!p || typeof p !== 'object') continue;
         const id = typeof p.id === 'string' ? p.id.trim().toLowerCase() : '';
         if (!/^[a-z0-9][a-z0-9_-]{0,39}$/.test(id) || seen.has(id)) continue;
         const preset = getPreset(p.presetId);
-        if (!preset || typeof p.baseUrl !== 'string' || !p.baseUrl) continue;
+        if (!preset) {
+          invalid.push(`${id || '(无 ID)'}: 未知预设 ${String(p.presetId ?? '')}`);
+          continue;
+        }
+        let baseUrl;
+        try {
+          baseUrl = validateBaseUrl(p.baseUrl, { label: 'Base URL', required: true });
+        } catch (err) {
+          invalid.push(`${id}: ${err.message}`);
+          continue;
+        }
+        const allowed = [...preset.protocols, ...(preset.optionalProtocols || [])];
+        const filtered = Array.isArray(p.protocols) && p.protocols.length
+          ? p.protocols.filter((x) => allowed.includes(x))
+          : [];
         seen.add(id);
         providers.push({
           id,
           name: String(p.name || preset.displayName).slice(0, 60),
           presetId: preset.id,
-          baseUrl: p.baseUrl,
-          protocols: Array.isArray(p.protocols) && p.protocols.length
-            ? p.protocols.filter((x) => [...preset.protocols, ...(preset.optionalProtocols || [])].includes(x))
-            : [...preset.protocols],
+          baseUrl,
+          protocols: filtered.length ? filtered : [...preset.protocols],
           ...(preset.id === 'dashscope' ? { region: p.region === 'intl' ? 'intl' : 'cn', workspaceId: String(p.workspaceId || '').slice(0, 128) } : {}),
           ...(preset.id === 'azure-openai' ? {
             endpoint: String(p.endpoint || p.baseUrl || ''),
@@ -98,6 +111,10 @@ export class OfficialStore {
           updatedAt: p.updatedAt || new Date().toISOString(),
         });
       }
+    }
+    if (invalid.length) {
+      const msg = `已跳过 ${invalid.length} 个非法服务商配置：${invalid.join('；')}`;
+      this.loadWarning = this.loadWarning ? `${this.loadWarning}；${msg}` : msg;
     }
     this._data = { version: 2, providers };
   }

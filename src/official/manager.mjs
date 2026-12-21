@@ -24,6 +24,7 @@ function discoveryFingerprint(provider, preset) {
     String(preset?.modelDiscovery?.mode || ''),
     String(preset?.modelDiscovery?.path || ''),
     Array.isArray(provider.protocols) ? [...provider.protocols].sort().join(',') : '',
+    Array.isArray(provider.manualModels) ? [...provider.manualModels].sort().join(',') : '',
   ];
   return crypto.createHash('sha256').update(parts.join('\u0000')).digest('hex').slice(0, 16);
 }
@@ -199,9 +200,17 @@ export class OfficialManager extends EventEmitter {
     this.reservedIds = new Set((Array.isArray(reservedIds) ? reservedIds : []).map((x) => String(x).toLowerCase()));
     this._revision = 0;
     this._logFn = null;
+    this._pendingLoadWarning = this.store.loadWarning || null;
   }
 
-  setLog(fn) { this._logFn = typeof fn === 'function' ? fn : null; }
+  setLog(fn) {
+    this._logFn = typeof fn === 'function' ? fn : null;
+    if (this._logFn && this._pendingLoadWarning) {
+      const warning = this._pendingLoadWarning;
+      this._pendingLoadWarning = null;
+      try { this._logFn('WARN', warning); } catch {}
+    }
+  }
 
   _log(level, message) {
     const entry = { level: String(level || 'INFO'), message: String(message), ts: nowIso() };
@@ -407,8 +416,10 @@ export class OfficialManager extends EventEmitter {
         const ids = await this._discoverModels(provider, key, timeoutMs);
         // Manual models are merged with the discovered list (dedupe); otherwise
         // models the admin added by hand could be listed in state but never
-        // resolved or returned by /v1/models.
-        const merged = [...new Set([...effectiveModels(provider), ...ids])];
+        // resolved or returned by /v1/models. 只合并 manualModels，不能把
+        // provider.models 里的历史发现结果并回来，否则上游已删除的模型永远不消失。
+        const manual = Array.isArray(provider.manualModels) ? provider.manualModels : [];
+        const merged = [...new Set([...manual, ...ids])];
         return { ...base, ok: true, models: merged.map((id) => ({ id })) };
       } catch (err) {
         // 模型发现失败 ≠ 推理不可用：管理员手动配置的模型（以及上一次成功
@@ -458,6 +469,7 @@ export class OfficialManager extends EventEmitter {
     const key = this.store.getKey(id);
     if (!key) throw new OfficialError(400, 'PROVIDER_WITHOUT_KEY', '该服务商尚未配置 API Key');
     const preset = getPreset(provider.presetId);
+    if (!preset) throw new OfficialError(400, 'INVALID_PROVIDER', `未知的服务商预设: ${provider.presetId}`);
     const url = this._modelsApiUrl(provider, preset);
     const headers = {
       accept: 'application/json',
@@ -585,15 +597,23 @@ export class OfficialManager extends EventEmitter {
   }
 
   async _forwardTranslatedAnthropicChat({ req, res, upstream, ac, body, model, provider, logCtx, armIdle, timeoutInfo }) {
+    if (res.destroyed || res.writableEnded) {
+      logCtx.status = 499;
+      return;
+    }
     const contentType = String(upstream.headers.get('content-type') || '').toLowerCase();
     const wantsStream = Boolean(body.stream);
     if (!upstream.ok) {
       const text = await readErrorDetail(upstream);
-      await this._sendTranslatedAnthropicError(res, upstream, text);
+      if (!res.destroyed && !res.writableEnded) await this._sendTranslatedAnthropicError(res, upstream, text);
       logCtx.status = upstream.status;
       return;
     }
     if (wantsStream && contentType.includes('text/event-stream') && upstream.body) {
+      if (res.destroyed || res.writableEnded) {
+        logCtx.status = 499;
+        return;
+      }
       res.writeHead(200, {
         'content-type': 'text/event-stream; charset=utf-8',
         'cache-control': 'no-cache, no-transform',
@@ -659,6 +679,10 @@ export class OfficialManager extends EventEmitter {
       return;
     }
     if (wantsStream) {
+      if (res.destroyed || res.writableEnded) {
+        logCtx.status = 499;
+        return;
+      }
       res.writeHead(200, {
         'content-type': 'text/event-stream; charset=utf-8',
         'cache-control': 'no-cache, no-transform',
@@ -688,8 +712,16 @@ export class OfficialManager extends EventEmitter {
   }
 
   async _forwardPassthrough({ req, res, upstream, ac, logCtx, armIdle, timeoutInfo }) {
+    if (res.destroyed || res.writableEnded) {
+      logCtx.status = 499;
+      return;
+    }
     if (!upstream.ok) {
       const text = await readErrorDetail(upstream);
+      if (res.destroyed || res.writableEnded) {
+        logCtx.status = 499;
+        return;
+      }
       const ct = String(upstream.headers.get('content-type') || '').toLowerCase();
       const contentType = (ct.includes('json') || ct.includes('text/')) ? upstream.headers.get('content-type') : 'application/json; charset=utf-8';
       const raw = contentType.includes('json') && !ct.includes('json')
@@ -705,9 +737,13 @@ export class OfficialManager extends EventEmitter {
     if (ct) headers['content-type'] = ct;
     const isStream = Boolean(ct && ct.toLowerCase().includes('text/event-stream'));
     if (isStream) headers['x-accel-buffering'] = 'no';
+    if (res.destroyed || res.writableEnded) {
+      logCtx.status = 499;
+      return;
+    }
     res.writeHead(upstream.status, headers);
     logCtx.status = upstream.status;
-    if (!upstream.body) { res.end(); return; }
+    if (!upstream.body) { if (!res.writableEnded && !res.destroyed) res.end(); return; }
     if (isStream && armIdle) armIdle();
     try {
       for await (const chunk of upstream.body) {
@@ -891,6 +927,11 @@ export class OfficialManager extends EventEmitter {
       // 非 2xx 也是完整路径：必须清掉总超时/空闲计时器，否则每次错误响应都会
       // 留下一个挂起的 setTimeout（实测 30 次非 2xx → 30 个未清理的 timer）。
       clearTimers();
+      if (res.destroyed || res.writableEnded) {
+        logCtx.status = 499;
+        finishLog(provider, rawModel, 'client closed');
+        return { handled: true, status: 499, code: 'client_closed', providerId, model: rawModel };
+      }
       logCtx.status = upstream.status >= 400 ? upstream.status : 502;
       if (upstream.status === 404) {
         const message = upstreamErrorMessage(text, `上游返回 HTTP ${upstream.status}`);

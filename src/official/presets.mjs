@@ -217,7 +217,7 @@ export const PROVIDER_PRESETS = Object.freeze({
 
 export function getPreset(id) {
   if (typeof id !== 'string' || !id) return null;
-  return PROVIDER_PRESETS[id] || null;
+  return Object.prototype.hasOwnProperty.call(PROVIDER_PRESETS, id) ? PROVIDER_PRESETS[id] : null;
 }
 
 export function listPresets() {
