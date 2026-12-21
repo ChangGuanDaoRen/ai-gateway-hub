@@ -509,6 +509,18 @@ export class KernelManager extends EventEmitter {
         throw err;
       }
     }
+    // 端口检查是 await：检查通过到这里之间可能已经收到停止指令。
+    // 不在这里再查一次，stopAll() 之后仍会拉起新进程（实测：启动中 stopAll
+    // 立即报成功，但启动任务继续 spawn）。
+    if (this._shuttingDown || this._stopping.has(spec.id)) {
+      const err = new Error(`${spec.name} 启动被取消（网关正在关闭）`);
+      err.code = 'START_CANCELLED';
+      st.status = 'stopped';
+      st.pid = null;
+      st.startedAt = null;
+      this._emitState();
+      throw err;
+    }
     const { command, args, env, cwd } = this.buildCommand(spec);
     this.log('INFO', `启动 ${spec.name} 内核（端口 ${spec.port}）…`, spec.id);
     this._lineBuffers.set(spec.id, '');
@@ -634,6 +646,12 @@ export class KernelManager extends EventEmitter {
     this._clearRestartTimer(spec.id);
     const st = this._states.get(spec.id);
     if (!st) return;
+    // 先把「正在进行的启动」等完：否则在 spawn 之前（还没有 pid、没有 child）
+    // 直接按「已停止」返回，而启动任务随后仍会创建子进程。
+    this._stopping.add(spec.id);
+    const pendingStart = this._startPromises?.get?.(spec.id);
+    if (pendingStart) { try { await pendingStart; } catch {} }
+    this._stopping.delete(spec.id);
     const child = this._children.get(spec.id) || null;
     const pid = st.pid || (child ? child.pid : null);
     if (!child && !pid) {
@@ -706,6 +724,12 @@ export class KernelManager extends EventEmitter {
     for (const id of [...this._restartTimers.keys()]) this._clearRestartTimer(id);
     this._stopAllPromise = (async () => {
       this.log('INFO', '正在停止全部常驻反代内核…');
+      // 先等所有进行中的启动 settled：它们可能在 spawn 之前就返回，
+      // 让下面的停止看起来「没有子进程要停」而提前报成功。
+      const pendingStarts = this._startPromises ? [...this._startPromises.values()] : [];
+      if (pendingStarts.length) {
+        await Promise.allSettled(pendingStarts);
+      }
       const results = await Promise.allSettled(this.physicalKernels.map((spec) => this._stopResident(spec)));
       const stopped = [];
       const failed = [];
@@ -731,6 +755,24 @@ export class KernelManager extends EventEmitter {
           this.log('ERROR', `停止 ${spec.name} 失败: ${reason}${pidAlive ? `（端口 ${spec.port} 仍被 pid=${pidAlive} 占用）` : ''}`);
         } else {
           stopped.push(spec.id);
+        }
+      }
+      // 最终复查：上面的判定可能和「刚 spaw 出来还没上报端口」的进程擦肩而过。
+      // 再等一拍后核验一次，避免遗留子进程被报成已停止。
+      if (failed.length === 0) {
+        await sleep(150);
+        for (const spec of this.physicalKernels) {
+          const pidAlive = this.findPidOnPort(spec.port);
+          const st = this._states.get(spec.id);
+          if (pidAlive || (st && st.status !== 'stopped')) {
+            failed.push({
+              id: spec.id, name: spec.name,
+              error: st?.lastError || '最终复查发现仍在运行',
+              pid: st?.pid ?? pidAlive ?? null,
+              port: spec.port, portInUse: Boolean(pidAlive),
+            });
+            this.log('ERROR', `最终复查：${spec.name} 仍在运行（端口 ${spec.port}${pidAlive ? `, pid=${pidAlive}` : ''}）`);
+          }
         }
       }
       if (this.officialSpec) {
