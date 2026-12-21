@@ -70,8 +70,18 @@ export class ModelCatalog {
     this._lastGood = new Map();
   }
 
+  /**
+   * lastGood 的缓存键。
+   *
+   * 不能只用 `kind:sourceId`：服务商 ID 相同但配置（尤其 baseUrl）变了，
+   * 旧目录必须作废，否则 /v1/models 会继续暴露旧地址的模型，而请求实际
+   * 打到新地址上 404。同理，删除后用相同 ID 重建也不能继承旧目录。
+   *
+   * 官方源用配置指纹参与键；内核源没有「配置」概念，仍按 id。
+   */
   _sourceKey(source) {
-    return `${source.kind}:${String(source.sourceId).toLowerCase()}`;
+    const base = `${source.kind}:${String(source.sourceId).toLowerCase()}`;
+    return source.configFingerprint ? `${base}\u0000${source.configFingerprint}` : base;
   }
 
   _isFresh() {
@@ -243,6 +253,8 @@ export class ModelCatalog {
         manualOnly: item.ok ? false : Boolean(item.manualOnly),
         error: item.ok ? null : safeText(item.error || '模型清单不可用'),
         code: item.code || (item.ok ? null : 'MODEL_DISCOVERY_FAILED'),
+        // 配置指纹：同一 ID 的配置变了（如改 baseUrl），旧目录必须作废。
+        configFingerprint: item.configFingerprint || null,
       });
     }
 
