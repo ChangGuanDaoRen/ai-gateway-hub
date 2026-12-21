@@ -1670,7 +1670,16 @@ SYSTEM_PROMPT = DEFAULT_SYSTEM_PROMPT
 
 
 def account_credit_view(account):
-    """Normalize plan + check-in credits + quota for dashboard/API."""
+    """Normalize plan + credits + quota for dashboard/API.
+
+    `remain` / `limit` / `used` 用的是上游 entitlement 的**实时总积分**
+    （balance_summary / credit_category_summaries 的 total_balance 与
+    total_quota），其中已经包含签到奖励、每月登录赠送等所有权益包。
+
+    旧实现用 usage_summary.total_amount - consumed_amount 自己算，
+    漏掉了签到奖励等独立小包：签到后 checkin 字段有值但 remain 不动，
+    面板看起来像「签到没到账」。
+    """
     ent = getattr(account, "entitlement", None) or {}
     usage = ent.get("ent_usage") if isinstance(ent.get("ent_usage"), dict) else {}
     packs = usage.get("user_entitlement_pack_list") or []
@@ -1681,21 +1690,62 @@ def account_credit_view(account):
                 pack = item
                 break
     plan = str(pack.get("display_desc") or "")
-    quota = pack.get("quota") if isinstance(pack.get("quota"), dict) else {}
-    used = pack.get("usage") if isinstance(pack.get("usage"), dict) else {}
-    summary = usage.get("usage_summary") if isinstance(usage.get("usage_summary"), dict) else {}
+
+    # 实时总积分：优先取上游直接给出的汇总值，它已包含签到/赠送等全部权益包。
+    total_balance = None
+    total_quota = None
     try:
-        if summary.get("total_amount") is not None:
-            limit = float(summary.get("total_amount") or 0)
-            consumed = float(summary.get("consumed_amount") or 0)
-        else:
-            limit = int(quota.get("advanced_model_request_limit") or 0)
-            consumed = int(used.get("advanced_model_request_usage") or 0)
+        if usage.get("total_balance") is not None:
+            total_balance = float(usage.get("total_balance"))
+        if usage.get("total_quota") is not None:
+            total_quota = float(usage.get("total_quota"))
     except (TypeError, ValueError):
-        limit, consumed = 0, 0
-    remain = max(0, limit - consumed)
-    if isinstance(remain, float):
-        remain = round(remain, 2)
+        pass
+    if total_balance is None:
+        for item in (usage.get("balance_summary") or []):
+            if isinstance(item, dict) and item.get("total_balance") is not None:
+                total_balance = float(item.get("total_balance"))
+                if item.get("total_quota") is not None:
+                    total_quota = float(item.get("total_quota"))
+                break
+    if total_balance is None:
+        # 再退一层：credit_category_summaries 的 remaining/quota 也是全量口径。
+        for item in (usage.get("credit_category_summaries") or []):
+            if isinstance(item, dict) and item.get("remaining_credits") is not None:
+                total_balance = float(item.get("remaining_credits"))
+                if item.get("quota_credits") is not None:
+                    total_quota = float(item.get("quota_credits"))
+                break
+
+    if total_balance is not None:
+        remain = max(0.0, total_balance)
+        limit = total_quota if total_quota is not None else remain
+        used = max(0.0, limit - remain)
+        if isinstance(remain, float):
+            remain = round(remain, 2)
+        if isinstance(limit, float):
+            limit = round(limit, 2)
+        if isinstance(used, float):
+            used = round(used, 2)
+    else:
+        # 上游没给汇总值（如国际版或接口降级）：退回旧的按 usage 推算。
+        quota = pack.get("quota") if isinstance(pack.get("quota"), dict) else {}
+        used_map = pack.get("usage") if isinstance(pack.get("usage"), dict) else {}
+        summary = usage.get("usage_summary") if isinstance(usage.get("usage_summary"), dict) else {}
+        try:
+            if summary.get("total_amount") is not None:
+                limit = float(summary.get("total_amount") or 0)
+                consumed = float(summary.get("consumed_amount") or 0)
+            else:
+                limit = int(quota.get("advanced_model_request_limit") or 0)
+                consumed = int(used_map.get("advanced_model_request_usage") or 0)
+        except (TypeError, ValueError):
+            limit, consumed = 0, 0
+        remain = max(0, limit - consumed)
+        used = consumed
+        if isinstance(remain, float):
+            remain = round(remain, 2)
+
     checkin = trae_accounts._checkin_cache(account)
     try:
         checkin_credits = int(checkin.get("credits") or 0)
@@ -1708,7 +1758,7 @@ def account_credit_view(account):
         "plan": plan,
         "remain": remain,
         "limit": limit,
-        "used": consumed,
+        "used": used,
         "total": limit,
         "updated_at": getattr(account, "usage_updated_at", 0) or 0,
         "source": "entitlement+checkin",
