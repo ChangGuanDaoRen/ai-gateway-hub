@@ -120,6 +120,21 @@ class SoloTransport(_TransportFixture, unittest.TestCase):
             P.trae_solo_chat(ACCOUNT, {"model": "Seed-Code", "messages": MESSAGES})
         self.assert_request(SEED, AGENT)
 
+    def test_device_id_header_is_stable_numeric_at_most_15_digits(self):
+        # 上游对 16 位及以上/含字母的 X-Device-Id 返回 4011（伪装成限流）。
+        account = SimpleNamespace(
+            realm="cn", uid="2899835133626436", token="fixture-token",
+            extra={"device_id": "6575784700193941", "machine_id": "fixture-machine"})
+        devices = []
+        for _ in range(2):
+            P.trae_solo_chat(account, {"model": "glm-5.3", "messages": MESSAGES})
+            headers = {k.lower(): v for k, v in self.requests[-1].header_items()}
+            devices.append(headers["x-device-id"])
+        self.assertEqual(len(set(devices)), 1)
+        self.assertTrue(devices[0].isdigit())
+        self.assertLessEqual(len(devices[0]), 15)
+        self.assertNotEqual(devices[0], "6575784700193941")
+
 
 class SoloHTTP(_TransportFixture, unittest.TestCase):
     def setUp(self):

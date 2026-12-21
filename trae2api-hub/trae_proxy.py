@@ -6353,11 +6353,15 @@ def _open_solo_chat(account, body_bytes, timeout):
     extra = getattr(account, "extra", None) or {}
     try:
         import trae_fingerprint as _fp
-        _fallback_dev = _fp.trae_device_id(uid)
         _fallback_mid = _fp.trae_machine_id(uid)
     except Exception:
-        _fallback_dev, _fallback_mid = uid, ""
-    dev = str(extra.get("device_id") or os.environ.get("TRAE_DEVICE_ID") or _fallback_dev).strip()
+        _fp = None
+        _fallback_mid = ""
+    _raw_dev = str(extra.get("device_id") or os.environ.get("TRAE_DEVICE_ID") or uid).strip()
+    if _fp is not None and hasattr(_fp, "trae_data_device_id"):
+        dev = _fp.trae_data_device_id(uid, _raw_dev)
+    else:
+        dev = _raw_dev
     mid = str(extra.get("machine_id") or os.environ.get("TRAE_MACHINE_ID") or _fallback_mid).strip()
     headers = {
         "Accept": "text/event-stream",

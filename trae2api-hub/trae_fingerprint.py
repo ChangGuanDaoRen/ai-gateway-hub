@@ -281,6 +281,22 @@ def trae_device_id(uid: str) -> str:
     return str(10 ** 18 + digest % (9 * 10 ** 18))
 
 
+def trae_data_device_id(uid: str, candidate: str = "") -> str:
+    """数据面 X-Device-Id：纯数字且不超过 15 位。
+
+    实测上游对 16 位及以上的纯数字、含字母的设备号会返回 4011（伪装成限流），
+    与账号额度无关；15 位及以内的纯数字可正常出字。登录流程里的 device_id
+    仍是 16 位（登录协议要求），这里只在出站请求头做稳定归一化：
+    candidate 已符合形态就沿用，否则由 uid 稳定派生 15 位纯数字。
+    """
+    raw = str(candidate or "").strip()
+    if raw.isdigit() and 1 <= len(raw) <= 15:
+        return raw
+    seed = "trae-data-device:%s" % (str(uid or "").strip() or "anonymous")
+    digest = int(hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24], 16)
+    return str(10 ** 14 + digest % (9 * 10 ** 14))
+
+
 @functools.lru_cache(maxsize=1)
 def _win_hardware_brand() -> str:
     """Windows: 厂商 + 机型（官方样例 'TX Gaming FX608JMR_FX608JMR'）。"""
