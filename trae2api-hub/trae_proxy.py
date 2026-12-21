@@ -1847,12 +1847,15 @@ def account_refreshable(account):
     return True
 
 
-def _refreshable_accounts(accounts):
+def _refreshable_accounts(accounts, explicit=False):
     """从账号集合里挑出**可以安全打上游**的号（#25 遗留其二）。
 
-    判据与 pick/count_ready 的准入一致：enabled 且有凭证。禁用号 / 坏凭证号
-    打上游不但没有意义，还可能被上游回一个**空账本**，把本地账本再零化一次
-    （本仓那个 enabled=False 的 intl 号正是这个形态）。
+    默认判据与 pick/count_ready 的准入一致：enabled 且有凭证。禁用号打上游
+    没有意义（也不会被调度），批量刷新时一律跳过。
+
+    `explicit=True` 表示调用方**显式指定了 uid**（用户手动点了某个号的刷新）：
+    此时允许刷新禁用号——用户就是想看这个号的真实余额，跳过它反而是错的。
+    凭证仍然是硬门槛：没有 access_token 连请求都发不出去。
 
     返回 (targets, skipped)：skipped 是 [{"uid", "reason"}]，调用方**必须**把它
     放进响应里 —— 否则「少刷新了几个号」会变成静默行为，排查时看不见。
@@ -1861,7 +1864,7 @@ def _refreshable_accounts(accounts):
     for a in accounts or []:
         if a is None:
             continue
-        if not a.enabled:
+        if not a.enabled and not explicit:
             skipped.append({"uid": a.uid, "reason": "disabled"})
             continue
         if not a.access_token:
@@ -11443,8 +11446,9 @@ class Handler(BaseHTTPRequestHandler):
                 targets = [a for a in POOL.accounts if a.realm == realm]
             else:
                 targets = list(POOL.accounts)
-            # #25：与 GET 同一条守卫（显式 uid 指向禁用号时也会落到 skipped）
-            targets, skipped = _refreshable_accounts(targets)
+            # 显式 uid（用户手动点某个号的刷新）允许刷新禁用号：
+            # 用户要看的就是这个号的真实余额。批量刷新仍只跑启用号。
+            targets, skipped = _refreshable_accounts(targets, explicit=bool(uid))
             results = []
             for account in targets:
                 res = account_fetch_credits(account)

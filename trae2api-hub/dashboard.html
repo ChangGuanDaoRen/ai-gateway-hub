@@ -7512,6 +7512,7 @@ function accountRow(a){
     +     '<button class="sec mini" onclick="toggleAccount(&quot;' + uidAttr + '&quot;,' + (!a.enabled) + ', this)">' + (a.enabled ? '停用' : '启用') + '</button>'
     +     '<button class="sec mini" onclick="testAccount(&quot;' + uidAttr + '&quot;, this)">测试</button>'
     +     '<button class="sec mini" onclick="refreshOne(&quot;' + uidAttr + '&quot;, this)">刷新</button>'
+    +     '<button class="sec mini" onclick="fetchCredits(this, &quot;' + uidAttr + '&quot;)">刷积分</button>'
     +     '<button class="sec mini" onclick="editAccountNote(&quot;' + uidAttr + '&quot;, this)">备注</button>'
     +   '</div>'
     +   '<div style="display:flex;gap:4px;justify-content:center">'
@@ -7737,20 +7738,37 @@ async function loadAccounts(){
   }catch(e){ toast('账号加载失败: ' + e.message); }
 }
 
-async function fetchCredits(btn){
+// fetchCredits(btn)            → 批量刷新当前视图（只跑启用号）
+// fetchCredits(btn, uid)       → 刷新指定账号；禁用号也允许（手动点击时
+//                                用户要看的就是这个号的真实余额）
+async function fetchCredits(btn, uid){
+  const label = btn ? btn.textContent : '';
   if(btn){ btn.disabled = true; btn.textContent = '刷新中...'; }
   const currentView = (window.VIEW_REALM || "intl");
   const viewName = currentView === 'cn' ? '国内版' : '国际版';
   try{
-    const r = await postJSON('/accounts/credits', {realm: currentView});
+    const body = uid ? {uid} : {realm: currentView};
+    const r = await postJSON('/accounts/credits', body);
     await loadAccounts();
     refresh();
     const count = (r.results || []).length;
-    toast('已成功刷新当前' + viewName + ' ' + count + ' 个账号的积分', 'ok');
+    const skipped = (r.skipped || []).length;
+    if(uid){
+      if(count){
+        toast('已刷新该账号积分', 'ok');
+      }else{
+        const why = (r.skipped || [])[0];
+        const reason = why && why.reason === 'no_credential' ? '该账号缺少凭证，无法查询' : '未能刷新该账号';
+        toast(reason, 'bad');
+      }
+    }else{
+      toast('已成功刷新当前' + viewName + ' ' + count + ' 个账号的积分'
+            + (skipped ? '（跳过 ' + skipped + ' 个禁用/无凭证号）' : ''), 'ok');
+    }
   }catch(e){
     toast('刷新积分失败: ' + e.message, 'bad');
   }finally{
-    if(btn){ btn.disabled = false; btn.textContent = '刷新积分'; }
+    if(btn){ btn.disabled = false; btn.textContent = label || '刷新积分'; }
   }
 }
 // queryCredits 别名已删除：fetchCredits 只有一个名字，避免两个名字指同一动作。
