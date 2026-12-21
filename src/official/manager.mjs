@@ -8,6 +8,25 @@ import {
 import { OfficialStore, effectiveModels } from './store.mjs';
 import { translateChatRequestToAnthropic, translateAnthropicResponse, translateAnthropicSse, applyReasoningEffortToAnthropic } from './anthropic-translate.mjs';
 import { sendJson, sendOpenAiError, sanitizeClientError, readTextLimited } from '../util.mjs';
+import crypto from 'node:crypto';
+
+/**
+ * 计算影响「模型发现结果」的配置指纹。
+ *
+ * 只包含决定「去哪儿问、问哪个清单」的字段：presetId、baseUrl、协议、
+ * 以及模型发现模式。**不含 API Key**，也不含 name/models 这类不影响发现
+ * 结果的字段——换 Key 或改备注不该让目录失效。
+ */
+function discoveryFingerprint(provider, preset) {
+  const parts = [
+    String(provider.presetId || ''),
+    String(provider.baseUrl || ''),
+    String(preset?.modelDiscovery?.mode || ''),
+    String(preset?.modelDiscovery?.path || ''),
+    Array.isArray(provider.protocols) ? [...provider.protocols].sort().join(',') : '',
+  ];
+  return crypto.createHash('sha256').update(parts.join('\u0000')).digest('hex').slice(0, 16);
+}
 
 const DISCOVERY_TIMEOUT_MS = 15000;
 const TEST_TIMEOUT_MS = 15000;
@@ -82,21 +101,63 @@ async function readErrorDetail(upstream, maxBytes = MAX_ERROR_BODY_BYTES) {
   }
 }
 
-async function writeChunk(res, chunk) {
+/**
+ * 往客户端写一块数据，带背压等待，且**可被取消**。
+ *
+ * 背压等待必须能被超时/取消打断：客户端保持 TCP 连接却不读响应时，
+ * res.write() 会一直返回 false，且永远不会 drain。若这里无限等，
+ * 总超时回调虽然 abort 了上游，执行流仍卡在 await 上，tryInference()
+ * 永远不返回，网关并发名额也就永远不释放（实测：6 秒仍未返回）。
+ *
+ * 返回：true 写入成功；false 连接已不可写（已结束/被销毁/等待被取消）。
+ */
+async function writeChunk(res, chunk, signal = null) {
   if (res.destroyed || res.writableEnded) return false;
+  if (signal?.aborted) return false;
   if (res.write(chunk)) return true;
   await new Promise((resolve) => {
+    let settled = false;
     const done = () => {
+      if (settled) return;
+      settled = true;
       res.off('drain', done);
       res.off('close', done);
       res.off('error', done);
+      signal?.removeEventListener?.('abort', done);
       resolve();
     };
     res.on('drain', done);
     res.on('close', done);
     res.on('error', done);
+    // 取消信号也要能解除等待，否则 abort 后仍挂在 drain 上。
+    signal?.addEventListener?.('abort', done, { once: true });
   });
   return !res.destroyed && !res.writableEnded;
+}
+
+/**
+ * 在上游原始响应体与转换器之间插入一个可观察层：每收到一个原始数据块就回调。
+ *
+ * 用途：空闲超时必须由「上游是否还在发数据」驱动，而不是「转换器是否产出」。
+ * 否则上游持续发注释心跳、或把 SSE 事件拆成多个网络块时，转换器暂时不产出，
+ * 会被误判成空闲超时。
+ */
+async function* observeChunks(iterable, onChunk) {
+  for await (const raw of iterable) {
+    try { onChunk(raw); } catch {}
+    yield raw;
+  }
+}
+
+/**
+ * 尝试把一条 SSE 错误事件写给客户端。
+ *
+ * 背压时不能反复重试（那会再次永久挂起）：先看能不能立即写，不能就直接
+ * 放弃并让调用方终止连接。错误事件是尽力而为，可靠性靠「结束连接」保证。
+ */
+function tryWriteErrorEvent(res, payload) {
+  if (res.destroyed || res.writableEnded) return false;
+  try { return res.write(payload); } catch { return false; }
 }
 
 function upstreamErrorMessage(text, fallback) {
@@ -327,6 +388,10 @@ export class OfficialManager extends EventEmitter {
         name: provider.name,
         presetId: provider.presetId,
         protocols,
+        // 配置指纹：只由影响「模型发现」的字段算出，不含 API Key 等凭据。
+        // 目录缓存用它区分「同一份配置的上游抖动」与「配置已改变」，
+        // 避免改 baseUrl 后仍复用旧地址的模型列表。
+        configFingerprint: discoveryFingerprint(provider, preset),
       };
       if (!preset) {
         return { ...base, ok: false, code: 'INVALID_PROVIDER', error: '未知的服务商预设', models: [] };
@@ -540,16 +605,38 @@ export class OfficialManager extends EventEmitter {
       // 否则上游返回 200 + SSE 头但一直不发有效事件时，idle 永不生效，
       // 只能等总超时（实测：idle 400ms 失效，20s 后被总超时结束）。
       if (armIdle) armIdle();
+      // 关键：空闲计时必须由**上游原始数据到达**驱动，不能只看转换输出。
+      // Anthropic 会发注释心跳（`:` 开头），转换器会忽略；被拆成多个网络
+      // 数据块的 SSE 事件也要等凑齐才产出。若只按转换输出重置，上游明明在
+      // 发数据，仍会被判空闲超时（实测：心跳每 100ms，idle 500ms 仍误杀）。
+      const observedBody = observeChunks(upstream.body, () => { if (armIdle) armIdle(); });
+      const translated = translateAnthropicSse(observedBody, model);
       try {
-        for await (const chunk of translateAnthropicSse(upstream.body, model)) {
-          if (armIdle) armIdle();
-          const ok = await writeChunk(res, chunk);
+        for await (const chunk of translated) {
+          const ok = await writeChunk(res, chunk, ac.signal);
           if (!ok) { ac.abort(); break; }
+        }
+        // 转换器正常结束：检查是否真的收到过终止事件。上游 HTTP EOF 但没发
+        // message_stop 时消息并不完整，不能当成功（实测：客户端收到半截内容，
+        // 既无 error 也无 [DONE]，tryInference 还记成 200）。
+        if (!translated.sawMessageStop && !ac.signal.aborted && !res.destroyed) {
+          const msg = {
+            message: '上游 Anthropic 流未收到 message_stop 就结束，响应不完整',
+            type: 'upstream_error',
+            code: 'incomplete_upstream_stream',
+          };
+          tryWriteErrorEvent(res, `data: ${JSON.stringify({ error: msg })}\n\n`);
+          tryWriteErrorEvent(res, 'data: [DONE]\n\n');
+          logCtx.status = 502;
         }
       } catch (err) {
         const msg = await this._streamFailureMessage(err, ac, timeoutInfo);
         if (msg) {
-          try { await writeChunk(res, `data: ${JSON.stringify({ error: msg })}\n\n`); } catch {}
+          // 背压时不要反复尝试写（会再次挂住）：能立即写就写，写完补 [DONE]，
+          // 写不进去就直接终止连接，让客户端知道流不完整。
+          const wrote = tryWriteErrorEvent(res, `data: ${JSON.stringify({ error: msg })}\n\n`);
+          if (wrote) tryWriteErrorEvent(res, 'data: [DONE]\n\n');
+          else { try { res.destroy(); } catch {} }
         }
       } finally {
         if (!res.writableEnded && !res.destroyed) res.end();
@@ -625,7 +712,8 @@ export class OfficialManager extends EventEmitter {
     try {
       for await (const chunk of upstream.body) {
         if (isStream && armIdle) armIdle();
-        const ok = await writeChunk(res, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        // 传 ac.signal：客户端不读导致背压时，总超时/取消能解除 drain 等待。
+        const ok = await writeChunk(res, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk), ac.signal);
         if (!ok) { ac.abort(); break; }
       }
     } catch (err) {
@@ -634,8 +722,10 @@ export class OfficialManager extends EventEmitter {
       // 非流式：HTTP 头已经发出，状态码改不了，只能断开连接让客户端识别不完整。
       const timeoutMsg = await this._streamFailureMessage(err, ac, timeoutInfo);
       if (timeoutMsg && isStream && !res.destroyed) {
-        try { await writeChunk(res, `data: ${JSON.stringify({ error: timeoutMsg })}\n\n`); } catch {}
-        try { await writeChunk(res, 'data: [DONE]\n\n'); } catch {}
+        // 背压时不能反复 await 写（会再次永久挂住）：能立即写就写，写不进去就断开。
+        const wrote = tryWriteErrorEvent(res, `data: ${JSON.stringify({ error: timeoutMsg })}\n\n`);
+        if (wrote) tryWriteErrorEvent(res, 'data: [DONE]\n\n');
+        else { try { res.destroy(); } catch {} }
       } else if (timeoutMsg && !isStream && !res.destroyed) {
         // 非流式 JSON 已经开始，无法改状态码：中断连接，不伪装成完整响应。
         try { res.destroy(); } catch {}
