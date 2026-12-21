@@ -59,6 +59,10 @@ export class Gateway {
       bodyReadTimeoutMs: Number(config.security?.bodyReadTimeoutMs) > 0 ? Number(config.security.bodyReadTimeoutMs) : 120000,
       // 同时进行的推理请求上限：避免上游慢时无限堆叠。
       maxConcurrentInference: Number(config.security?.maxConcurrentInference) > 0 ? Number(config.security.maxConcurrentInference) : 32,
+      // 内核推理超时：与官方 API 侧同一套语义（等待头 / 总时长 / SSE 空闲）。
+      kernelHeaderTimeoutMs: Number(config.security?.kernelHeaderTimeoutMs) > 0 ? Number(config.security.kernelHeaderTimeoutMs) : 120000,
+      kernelTotalTimeoutMs: Number(config.security?.kernelInferenceTimeoutMs) > 0 ? Number(config.security.kernelInferenceTimeoutMs) : 300000,
+      kernelStreamIdleTimeoutMs: Number(config.security?.kernelStreamIdleTimeoutMs) > 0 ? Number(config.security.kernelStreamIdleTimeoutMs) : 120000,
     };
     // SSE 长连接上限：独立于推理并发，两者资源模型不同。
     this.maxSseClients = Number(config.security?.maxSseClients) > 0 ? Number(config.security.maxSseClients) : 16;
@@ -642,6 +646,13 @@ h1{margin:0 0 10px;font-size:20px}p{margin:0 0 20px;color:#5d7180}a{display:inli
       return;
     }
 
+    // resolve() 是异步的（目录发现可能几百毫秒到几秒）：客户端可能在这期间
+    // 已经断开。此时不能再往上游发请求，也不能占并发名额。
+    if (res.destroyed || res.writableEnded) {
+      this.log('INFO', `API ${upperMethod} ${pathname} provider=${safeLog(route.sourceId)} 客户端在路由解析期间断开，未发上游请求`);
+      return;
+    }
+
     const upstreamPayload = { ...payload };
     delete upstreamPayload.provider;
     upstreamPayload.model = route.rawModelId;
@@ -678,6 +689,9 @@ h1{margin:0 0 10px;font-size:20px}p{margin:0 0 20px;color:#5d7180}a{display:inli
             query,
             method: upperMethod,
             body: Buffer.from(JSON.stringify(upstreamPayload), 'utf8'),
+            headerTimeoutMs: this.limits.kernelHeaderTimeoutMs,
+            totalTimeoutMs: this.limits.kernelTotalTimeoutMs,
+            streamIdleTimeoutMs: this.limits.kernelStreamIdleTimeoutMs,
           });
         } catch (err) {
           // Never echo internal paths/ports/keys from kernel start errors to API callers.

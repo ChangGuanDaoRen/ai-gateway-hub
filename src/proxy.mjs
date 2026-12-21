@@ -6,6 +6,14 @@ import { injectAdminShim, rewriteSetCookie, rewriteLocation } from './shim.mjs';
 import { createInternalAuthHeader, INTERNAL_AUTH_HEADER } from './security.mjs';
 import { filterRequestHeaders, readBody, sendJson, HOP_BY_HOP, timingEqual, sanitizeClientError } from './util.mjs';
 
+// 内核推理超时默认值（可被 config.security.* 覆盖）：
+//   等待响应头 120s：内核正常几秒内就会回响应头，长时间不回说明卡住了；
+//   总时长    300s：与官方 API 侧保持一致；
+//   SSE 空闲  120s：只在「两块数据之间长时间无输出」时触发，正常持续输出不受影响。
+const DEFAULT_KERNEL_HEADER_TIMEOUT_MS = 120000;
+const DEFAULT_KERNEL_TOTAL_TIMEOUT_MS = 300000;
+const DEFAULT_KERNEL_STREAM_IDLE_TIMEOUT_MS = 120000;
+
 function stripGatewayCookies(cookie) {
   if (typeof cookie !== 'string') return '';
   return cookie.split(';').map((s) => s.trim())
@@ -206,6 +214,11 @@ function sanitizeUpstreamErrorBody(text, status) {
 
 export function forwardKernelJson({
   req, res, spec, kernelKey, upstreamPath, query, method = 'POST', body,
+  // 内核推理超时：等待响应头、总时长、SSE 空闲。与官方 API 侧保持同一套语义，
+  // 否则四个物理内核没有任何超时保护（实测：内核永不响应时请求永久挂住）。
+  headerTimeoutMs = DEFAULT_KERNEL_HEADER_TIMEOUT_MS,
+  totalTimeoutMs = DEFAULT_KERNEL_TOTAL_TIMEOUT_MS,
+  streamIdleTimeoutMs = DEFAULT_KERNEL_STREAM_IDLE_TIMEOUT_MS,
 }) {
   return new Promise((resolve) => {
     const upperMethod = String(method || req.method || 'POST').toUpperCase();
@@ -221,14 +234,75 @@ export function forwardKernelJson({
     headers['accept-encoding'] = 'identity';
 
     let settled = false;
+    let headerTimer = null;
+    let totalTimer = null;
+    let idleTimer = null;
+    let upstream = null;
+    let clientClosed = false;
+    // 超时原因：'header' | 'total' | 'idle'。用它区分「上游没回」与「客户端断开」。
+    let timeoutReason = null;
+
+    const clearTimers = () => {
+      if (headerTimer) { clearTimeout(headerTimer); headerTimer = null; }
+      if (totalTimer) { clearTimeout(totalTimer); totalTimer = null; }
+      if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+    };
+    const armIdle = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => onTimeout('idle'), streamIdleTimeoutMs);
+      idleTimer.unref?.();
+    };
+
     const finish = (result) => {
       if (settled) return;
       settled = true;
+      clearTimers();
       res.off('close', onClientClose);
+      try { upstream?.removeAllListeners?.('timeout'); } catch {}
       resolve(result);
     };
 
-    const upstream = http.request({
+    // 超时的统一出口：按「响应头是否已发 / 是否流式」决定怎么写回客户端，
+    // 绝不在超时后静默 res.end() 让客户端以为响应完整。
+    const onTimeout = (reason) => {
+      if (settled) return;
+      timeoutReason = timeoutReason || reason;
+      const code = reason === 'idle' ? 'kernel_stream_idle_timeout'
+        : reason === 'header' ? 'kernel_header_timeout' : 'kernel_timeout';
+      const ms = reason === 'idle' ? streamIdleTimeoutMs : reason === 'header' ? headerTimeoutMs : totalTimeoutMs;
+      const label = reason === 'idle' ? '流式空闲' : reason === 'header' ? '等待响应头' : '总时长';
+      try { upstream?.destroy(); } catch {}
+      if (!res.headersSent) {
+        finish({
+          handled: false, retryable: true, status: 504, code,
+          message: `内核响应超时（${label} ${ms}ms）`,
+        });
+        return;
+      }
+      if (isStreaming && !res.writableEnded && !res.destroyed) {
+        // 流式：写一条 OpenAI 兼容的 error 事件，再结束流。
+        try {
+          res.write(`data: ${JSON.stringify({ error: { message: `内核响应超时（${label} ${ms}ms）`, type: 'upstream_timeout', code } })}\n\n`);
+          res.write('data: [DONE]\n\n');
+        } catch {}
+        try { res.end(); } catch {}
+      } else if (!res.writableEnded && !res.destroyed) {
+        // 非流式且头已发：状态码改不了，断开连接让客户端识别为不完整响应。
+        try { res.destroy(); } catch {}
+      }
+      finish({ handled: true, retryable: false, status: 504, code, message: `内核响应超时（${label} ${ms}ms）` });
+    };
+
+    let isStreaming = false;
+
+    const onClientClose = () => {
+      if (settled) return;
+      clientClosed = true;
+      try { upstream?.destroy(); } catch {}
+      finish({ handled: true, retryable: false, status: 499, code: 'client_closed', message: 'client closed' });
+    };
+
+    upstream = http.request({
       host: '127.0.0.1',
       port: spec.port,
       method: upperMethod,
@@ -236,14 +310,19 @@ export function forwardKernelJson({
       headers,
     });
 
-    const onClientClose = () => {
-      if (!res.writableEnded) upstream.destroy();
-      finish({ handled: true, retryable: false, status: 499, code: 'client_closed', message: 'client closed' });
-    };
     res.once('close', onClientClose);
+    if (Number(headerTimeoutMs) > 0) {
+      headerTimer = setTimeout(() => onTimeout('header'), headerTimeoutMs);
+      headerTimer.unref?.();
+    }
+    if (Number(totalTimeoutMs) > 0) {
+      totalTimer = setTimeout(() => onTimeout('total'), totalTimeoutMs);
+      totalTimer.unref?.();
+    }
 
     upstream.on('error', (err) => {
-      if (res.destroyed || res.writableEnded) {
+      if (settled) return;
+      if (clientClosed || res.destroyed || res.writableEnded) {
         finish({ handled: true, retryable: false, status: 499, code: 'client_closed', message: 'client closed' });
         return;
       }
@@ -259,6 +338,8 @@ export function forwardKernelJson({
     });
 
     upstream.on('response', (upRes) => {
+      // 响应头到了：header 计时器不再需要，改由总超时 + （流式）空闲超时接管。
+      if (headerTimer) { clearTimeout(headerTimer); headerTimer = null; }
       const statusCode = upRes.statusCode || 502;
       if (statusCode >= 400) {
         const chunks = [];
@@ -306,6 +387,10 @@ export function forwardKernelJson({
       if (!res.headersSent) res.writeHead(statusCode, outHeaders);
       res.flushHeaders?.();
       res.socket?.setNoDelay?.(true);
+      // 判断是否流式：SSE 才启用空闲超时（非流式只有总超时）。
+      const respCt = String(upRes.headers['content-type'] || '').toLowerCase();
+      isStreaming = respCt.includes('text/event-stream');
+      if (isStreaming) armIdle();
       let ended = false;
       const done = (error) => {
         if (ended) return;
@@ -320,6 +405,9 @@ export function forwardKernelJson({
       upRes.on('error', (err) => done(err));
       upRes.on('aborted', () => done(new Error('upstream aborted')));
       upRes.on('end', () => done());
+      if (isStreaming) {
+        upRes.on('data', () => { if (!settled) armIdle(); });
+      }
       upRes.pipe(res);
     });
 
