@@ -54,8 +54,17 @@ export class Gateway {
     this.limits = {
       maxRequestBodyBytes: config.security?.maxRequestBodyBytes || 64 * 1024 * 1024,
       maxAdminHtmlBytes: config.security?.maxAdminHtmlBytes || 24 * 1024 * 1024,
+      // 请求体读取总时长：requestTimeout 在慢请求体上不可靠（实测声明了
+      // Content-Length 却不发字节的连接不会被断开），所以自己计时。
+      bodyReadTimeoutMs: Number(config.security?.bodyReadTimeoutMs) > 0 ? Number(config.security.bodyReadTimeoutMs) : 120000,
+      // 同时进行的推理请求上限：避免上游慢时无限堆叠。
+      maxConcurrentInference: Number(config.security?.maxConcurrentInference) > 0 ? Number(config.security.maxConcurrentInference) : 32,
     };
+    // SSE 长连接上限：独立于推理并发，两者资源模型不同。
+    this.maxSseClients = Number(config.security?.maxSseClients) > 0 ? Number(config.security.maxSseClients) : 16;
+    this._inflightInference = 0;
     this._sseClients = new Set();
+    this._sseMeta = new Map();
     this._onState = (snap) => this.broadcast('state', snap);
     this._onOp = (op) => this.broadcast('op', op);
     this._onLog = (entry) => this.broadcast('log', entry);
@@ -95,10 +104,12 @@ export class Gateway {
     this.manager.off('op', this._onOp);
     this.manager.off('log', this._onLog);
     if (this.official && typeof this.official.off === 'function') this.official.off('state', this._onOfficialState);
-    for (const res of this._sseClients) {
+    for (const res of [...this._sseClients]) {
       try { res.end(); } catch {}
+      this._dropSseClient(res);
     }
     this._sseClients.clear();
+    this._sseMeta.clear();
     if (this.server) {
       await new Promise((resolve) => {
         this.server.close(() => resolve());
@@ -117,8 +128,20 @@ export class Gateway {
     if (this._sseClients.size === 0) return;
     const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
     for (const res of this._sseClients) {
-      try { res.write(payload); } catch { this._sseClients.delete(res); }
+      // 写失败要走完整 cleanup（清心跳定时器 + 移出集合），
+      // 只 delete 会把定时器和 res 一起留在内存里。
+      try { res.write(payload); } catch { this._dropSseClient(res); }
     }
+  }
+
+  /** 统一清理入口，幂等：断连、写失败、stop() 都走这里。 */
+  _dropSseClient(res) {
+    const entry = this._sseMeta.get(res);
+    if (entry) {
+      if (entry.ping) clearInterval(entry.ping);
+      this._sseMeta.delete(res);
+    }
+    this._sseClients.delete(res);
   }
 
   _handleFatal(req, res, err) {
@@ -444,6 +467,11 @@ h1{margin:0 0 10px;font-size:20px}p{margin:0 0 20px;color:#5d7180}a{display:inli
   }
 
   _handleSse(req, res) {
+    // 上限：SSE 是长连接，无上限时异常客户端可以占满进程。
+    if (this._sseClients.size >= this.maxSseClients) {
+      sendJson(res, 503, { error: { message: '状态推送连接数已达上限，请稍后重试', code: 'SSE_LIMIT_REACHED' } });
+      return;
+    }
     res.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-cache, no-transform',
@@ -453,13 +481,16 @@ h1{margin:0 0 10px;font-size:20px}p{margin:0 0 20px;color:#5d7180}a{display:inli
     res.write(`event: state\ndata: ${JSON.stringify(this._statusPayload(req))}\n\n`);
     this._sseClients.add(res);
     const ping = setInterval(() => {
-      try { res.write(': ping\n\n'); } catch {}
+      try { res.write(': ping\n\n'); } catch { this._dropSseClient(res); }
     }, 15000);
-    const cleanup = () => {
-      clearInterval(ping);
-      this._sseClients.delete(res);
-    };
+    ping.unref?.();
+    this._sseMeta.set(res, { ping, startedAt: Date.now() });
+    // req 'close' 与 res 'close' 都挂：只挂 req 时，keep-alive 连接下
+    // 响应已结束但 req 不一定立刻 close，清理会滞后。cleanup 幂等，多调无副作用。
+    const cleanup = () => this._dropSseClient(res);
     req.on('close', cleanup);
+    req.on('aborted', cleanup);
+    res.on('close', cleanup);
     res.on('error', cleanup);
   }
 
@@ -560,11 +591,15 @@ h1{margin:0 0 10px;font-size:20px}p{margin:0 0 20px;color:#5d7180}a{display:inli
 
     let rawBody;
     try {
-      rawBody = await readBody(req, this.limits.maxRequestBodyBytes);
+      rawBody = await readBody(req, this.limits.maxRequestBodyBytes, { timeoutMs: this.limits.bodyReadTimeoutMs });
     } catch (err) {
-      sendOpenAiError(res, err?.code === 'PAYLOAD_TOO_LARGE' ? 413 : 400, err?.code === 'PAYLOAD_TOO_LARGE' ? '请求体过大' : '读取请求体失败', {
-        type: 'invalid_request_error', code: err?.code === 'PAYLOAD_TOO_LARGE' ? 'payload_too_large' : 'invalid_request',
-      });
+      const timedOut = err?.code === 'BODY_READ_TIMEOUT';
+      const tooLarge = err?.code === 'PAYLOAD_TOO_LARGE';
+      sendOpenAiError(res, tooLarge ? 413 : timedOut ? 408 : 400,
+        tooLarge ? '请求体过大' : timedOut ? '读取请求体超时' : '读取请求体失败', {
+          type: 'invalid_request_error',
+          code: tooLarge ? 'payload_too_large' : timedOut ? 'request_timeout' : 'invalid_request',
+        });
       return;
     }
     let payload;
@@ -613,6 +648,20 @@ h1{margin:0 0 10px;font-size:20px}p{margin:0 0 20px;color:#5d7180}a{display:inli
     if (route.reasoningEffort) upstreamPayload.reasoning_effort = route.reasoningEffort;
     else delete upstreamPayload.reasoning_effort;
 
+    // 并发推理上限：超过上限直接返回 503，不排队、不把上游拖得更慢。
+    if (this._inflightInference >= this.limits.maxConcurrentInference) {
+      sendOpenAiError(res, 503, `网关并发推理已达上限（${this.limits.maxConcurrentInference}），请稍后重试`, {
+        type: 'service_unavailable', code: 'too_many_concurrent_requests',
+      }, { 'retry-after': '1' });
+      return;
+    }
+    this._inflightInference += 1;
+    let released = false;
+    const releaseSlot = () => { if (!released) { released = true; this._inflightInference -= 1; } };
+    // 无论正常结束、出错还是客户端断开，都要归还名额；
+    // 同时挂 res close，避免连接被对端掐断时名额永久泄漏。
+    res.once('close', releaseSlot);
+
     const started = Date.now();
     let result = null;
     if (route.kind === 'kernel') {
@@ -660,6 +709,7 @@ h1{margin:0 0 10px;font-size:20px}p{margin:0 0 20px;color:#5d7180}a{display:inli
       result = { handled: false, status: 500, code: 'invalid_route', message: '无效的内部路由' };
     }
 
+    releaseSlot();
     const ms = Date.now() - started;
     if (result?.handled) {
       const status = Number(result.status) || 200;

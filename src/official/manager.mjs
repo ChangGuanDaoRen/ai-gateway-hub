@@ -7,11 +7,15 @@ import {
 } from './presets.mjs';
 import { OfficialStore, effectiveModels } from './store.mjs';
 import { translateChatRequestToAnthropic, translateAnthropicResponse, translateAnthropicSse, applyReasoningEffortToAnthropic } from './anthropic-translate.mjs';
-import { sendJson, sendOpenAiError, sanitizeClientError } from '../util.mjs';
+import { sendJson, sendOpenAiError, sanitizeClientError, readTextLimited } from '../util.mjs';
 
 const DISCOVERY_TIMEOUT_MS = 15000;
 const TEST_TIMEOUT_MS = 15000;
 const MAX_ERROR_BODY_BYTES = 2 * 1024 * 1024;
+// 推理总超时：上游永久不响应时不能无限占用连接。
+const INFERENCE_TIMEOUT_MS = 300000;
+// 流式空闲超时：只在「两数据块之间长时间没动静」时触发，正常持续输出不受影响。
+const STREAM_IDLE_TIMEOUT_MS = 120000;
 
 function nowIso() { return new Date().toISOString(); }
 
@@ -51,12 +55,13 @@ function parseModelList(json) {
   return out;
 }
 
-async function readTextLimited(upstream, maxBytes = MAX_ERROR_BODY_BYTES) {
+// 错误体读取：真正按字节限流（见 util.readTextLimited），超限时返回已读部分
+// 并标记 truncated，调用方只需展示，不需要把 20MB 错误页整个读进内存。
+async function readErrorBody(upstream, maxBytes = MAX_ERROR_BODY_BYTES) {
   try {
-    const text = await upstream.text();
-    if (text.length > maxBytes) return text.slice(0, maxBytes);
-    return text;
-  } catch {
+    return await readTextLimited(upstream, maxBytes);
+  } catch (err) {
+    if (err?.code === 'BODY_TOO_LARGE') return `[上游响应体超过 ${maxBytes} 字节，已中止读取]`;
     return '';
   }
 }
@@ -97,11 +102,16 @@ function openAiTypeForStatus(status) {
 }
 
 export class OfficialManager extends EventEmitter {
-  constructor({ root, secretsFile, stateFile, maxRequestBodyBytes, logger = console, reservedIds = [] } = {}) {
+  constructor({ root, secretsFile, stateFile, maxRequestBodyBytes, logger = console, reservedIds = [], inferenceTimeoutMs, streamIdleTimeoutMs } = {}) {
     super();
     this.root = root;
     this.logger = logger;
     this.maxRequestBodyBytes = Number(maxRequestBodyBytes) > 0 ? Number(maxRequestBodyBytes) : 64 * 1024 * 1024;
+    // 推理超时（集中配置，不散落在各方法里）：
+    //   inferenceTimeoutMs  总超时（从发起到上游响应体读完/流结束）
+    //   streamIdleTimeoutMs 流式响应两数据块之间的空闲上限；正常持续输出不会被误杀
+    this.inferenceTimeoutMs = Number(inferenceTimeoutMs) > 0 ? Number(inferenceTimeoutMs) : INFERENCE_TIMEOUT_MS;
+    this.streamIdleTimeoutMs = Number(streamIdleTimeoutMs) > 0 ? Number(streamIdleTimeoutMs) : STREAM_IDLE_TIMEOUT_MS;
     this.store = new OfficialStore({
       stateFile: stateFile || path.join(root, 'data', 'gateway', 'official.json'),
       secretsFile: secretsFile || path.join(root, 'data', 'secrets.json'),
@@ -263,7 +273,7 @@ export class OfficialManager extends EventEmitter {
       const reason = err?.name === 'TimeoutError' ? '请求超时' : (err?.message || String(err));
       throw new OfficialError(502, 'MODEL_DISCOVERY_FAILED', `获取模型列表失败: ${reason}`);
     }
-    const text = await readTextLimited(res);
+    const text = await readErrorBody(res);
     if (!res.ok) {
       throw new OfficialError(502, 'MODEL_DISCOVERY_FAILED', `获取模型列表失败: HTTP ${res.status} ${upstreamErrorMessage(text, '')}`.trim());
     }
@@ -305,12 +315,17 @@ export class OfficialManager extends EventEmitter {
         const merged = [...new Set([...effectiveModels(provider), ...ids])];
         return { ...base, ok: true, models: merged.map((id) => ({ id })) };
       } catch (err) {
+        // 模型发现失败 ≠ 推理不可用：管理员手动配置的模型（以及上一次成功
+        // 发现得到的缓存）依然可以路由。两件事分开报：ok=false 表示发现失败，
+        // manualOnly=true 表示仍有可用模型。
+        const manual = effectiveModels(provider);
         return {
           ...base,
           ok: false,
+          manualOnly: manual.length > 0,
           code: err?.code || 'MODEL_DISCOVERY_FAILED',
           error: String(err?.message || err).slice(0, 300),
-          models: [],
+          models: manual.map((id) => ({ id })),
         };
       }
     });
@@ -359,7 +374,13 @@ export class OfficialManager extends EventEmitter {
     try {
       const res = await fetch(url, { method: 'GET', headers, signal: AbortSignal.timeout(TEST_TIMEOUT_MS), redirect: 'error' });
       const status = res.status;
-      const text = await readTextLimited(res, 64 * 1024);
+      let text = '';
+      try {
+        text = await readTextLimited(res, 64 * 1024);
+      } catch (err) {
+        // 连接测试只需要状态码和一点点错误详情；响应体过大不影响「服务可达」的判断。
+        if (err?.code !== 'BODY_TOO_LARGE') throw err;
+      }
       const latencyMs = Date.now() - started;
       const manual = preset?.modelDiscovery?.mode === 'manual';
       if (status >= 200 && status < 300) {
@@ -445,11 +466,11 @@ export class OfficialManager extends EventEmitter {
     sendOpenAiError(res, status, message, { type: openAiTypeForStatus(status), code: 'upstream_error' });
   }
 
-  async _forwardTranslatedAnthropicChat({ req, res, upstream, ac, body, model, provider, logCtx }) {
+  async _forwardTranslatedAnthropicChat({ req, res, upstream, ac, body, model, provider, logCtx, armIdle }) {
     const contentType = String(upstream.headers.get('content-type') || '').toLowerCase();
     const wantsStream = Boolean(body.stream);
     if (!upstream.ok) {
-      const text = await readTextLimited(upstream);
+      const text = await readErrorBody(upstream);
       await this._sendTranslatedAnthropicError(res, upstream, text);
       logCtx.status = upstream.status;
       return;
@@ -464,6 +485,7 @@ export class OfficialManager extends EventEmitter {
       logCtx.status = 200;
       try {
         for await (const chunk of translateAnthropicSse(upstream.body, model)) {
+          if (armIdle) armIdle();
           const ok = await writeChunk(res, chunk);
           if (!ok) { ac.abort(); break; }
         }
@@ -477,7 +499,7 @@ export class OfficialManager extends EventEmitter {
       }
       return;
     }
-    const text = await readTextLimited(upstream);
+    const text = await readErrorBody(upstream);
     let json;
     try { json = JSON.parse(text || '{}'); } catch {
       sendOpenAiError(res, 502, '上游返回的不是合法 JSON', { type: 'api_error', code: 'invalid_upstream_response' });
@@ -513,9 +535,9 @@ export class OfficialManager extends EventEmitter {
     logCtx.status = 200;
   }
 
-  async _forwardPassthrough({ req, res, upstream, ac, logCtx }) {
+  async _forwardPassthrough({ req, res, upstream, ac, logCtx, armIdle }) {
     if (!upstream.ok) {
-      const text = await readTextLimited(upstream);
+      const text = await readErrorBody(upstream);
       const ct = String(upstream.headers.get('content-type') || '').toLowerCase();
       const contentType = (ct.includes('json') || ct.includes('text/')) ? upstream.headers.get('content-type') : 'application/json; charset=utf-8';
       const raw = contentType.includes('json') && !ct.includes('json')
@@ -529,12 +551,15 @@ export class OfficialManager extends EventEmitter {
     const headers = { 'cache-control': 'no-cache' };
     const ct = upstream.headers.get('content-type');
     if (ct) headers['content-type'] = ct;
-    if (ct && ct.toLowerCase().includes('text/event-stream')) headers['x-accel-buffering'] = 'no';
+    const isStream = Boolean(ct && ct.toLowerCase().includes('text/event-stream'));
+    if (isStream) headers['x-accel-buffering'] = 'no';
     res.writeHead(upstream.status, headers);
     logCtx.status = upstream.status;
     if (!upstream.body) { res.end(); return; }
+    if (isStream && armIdle) armIdle();
     try {
       for await (const chunk of upstream.body) {
+        if (isStream && armIdle) armIdle();
         const ok = await writeChunk(res, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
         if (!ok) { ac.abort(); break; }
       }
@@ -600,9 +625,16 @@ export class OfficialManager extends EventEmitter {
     try {
       built = this._buildUpstreamRequest({ protocol, provider, preset, body, model: rawModel, query });
     } catch (err) {
+      const isTranslate = err?.code === 'PROTOCOL_TRANSLATION_ERROR';
       const status = err instanceof OfficialError ? err.status : 400;
-      const code = err?.code || 'bad_request';
+      const code = isTranslate ? 'protocol_translation_error' : (err?.code || 'bad_request');
       finishLog(provider, rawModel, 'build request failed');
+      // 转换失败是客户端请求的问题（非法工具参数），必须明确告知，
+      // 不能静默降级成空对象继续跑。
+      if (isTranslate && !res.headersSent) {
+        sendOpenAiError(res, status, err.message, { type: 'invalid_request_error', code });
+        return { handled: true, status, code, providerId, model: rawModel };
+      }
       return { handled: false, retryable: false, status, code, message: err?.message || String(err), providerId, model: rawModel };
     }
 
@@ -618,8 +650,29 @@ export class OfficialManager extends EventEmitter {
     }
 
     const ac = new AbortController();
-    const onClose = () => { if (!res.writableEnded) ac.abort(); };
+    let clientClosed = false;
+    const onClose = () => { if (!res.writableEnded) { clientClosed = true; ac.abort(); } };
     res.on('close', onClose);
+
+    // 网关侧超时（与客户端断开分开记录）：
+    //   totalTimer  请求总时长上限，到点无论上游在干什么都 abort
+    //   idleTimer   流式空闲上限，每收到一块就重置；只在流式且有数据时生效
+    let timeoutReason = null;
+    const clearTimers = () => {
+      if (totalTimer) { clearTimeout(totalTimer); totalTimer = null; }
+      if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+    };
+    const abortWith = (reason) => {
+      if (!timeoutReason) timeoutReason = reason;
+      try { ac.abort(); } catch {}
+    };
+    let totalTimer = setTimeout(() => abortWith('total_timeout'), this.inferenceTimeoutMs);
+    let idleTimer = null;
+    // 空闲计时器只在流式转发阶段启动：非流式请求只有总超时。
+    const armIdle = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => abortWith('stream_idle_timeout'), this.streamIdleTimeoutMs);
+    };
 
     let upstream;
     try {
@@ -631,7 +684,20 @@ export class OfficialManager extends EventEmitter {
         redirect: 'error',
       });
     } catch (err) {
+      clearTimers();
       res.off('close', onClose);
+      if (timeoutReason) {
+        // 上游还没回应就超时：明确区分「等响应超时」与「客户端主动断开」。
+        const code = timeoutReason === 'stream_idle_timeout' ? 'upstream_idle_timeout' : 'upstream_timeout';
+        logCtx.status = 504;
+        finishLog(provider, rawModel, `gateway ${code}`);
+        if (!res.headersSent) {
+          sendOpenAiError(res, 504, `官方服务商响应超时（${timeoutReason === 'stream_idle_timeout' ? '流式空闲' : '总时长'} ${timeoutReason === 'stream_idle_timeout' ? this.streamIdleTimeoutMs : this.inferenceTimeoutMs}ms）`, { type: 'upstream_timeout', code });
+        } else if (!res.destroyed) {
+          try { res.destroy(); } catch {}
+        }
+        return { handled: true, status: 504, code, providerId, model: rawModel };
+      }
       if (ac.signal.aborted || res.destroyed) {
         logCtx.status = 499;
         finishLog(provider, rawModel, 'client closed');
@@ -648,7 +714,7 @@ export class OfficialManager extends EventEmitter {
     }
 
     if (!upstream.ok) {
-      const text = await readTextLimited(upstream);
+      const text = await readErrorBody(upstream);
       res.off('close', onClose);
       logCtx.status = upstream.status >= 400 ? upstream.status : 502;
       if (upstream.status === 404) {
@@ -676,9 +742,9 @@ export class OfficialManager extends EventEmitter {
     let failure = null;
     try {
       if (built.translateChat) {
-        await this._forwardTranslatedAnthropicChat({ req, res, upstream, ac, body, model: rawModel, provider, logCtx });
+        await this._forwardTranslatedAnthropicChat({ req, res, upstream, ac, body, model: rawModel, provider, logCtx, armIdle });
       } else {
-        await this._forwardPassthrough({ req, res, upstream, ac, logCtx });
+        await this._forwardPassthrough({ req, res, upstream, ac, logCtx, armIdle });
       }
     } catch (err) {
       failure = err;
@@ -689,7 +755,20 @@ export class OfficialManager extends EventEmitter {
         try { res.destroy(); } catch {}
       }
     } finally {
+      clearTimers();
       res.off('close', onClose);
+      if (timeoutReason) {
+        const code = timeoutReason === 'stream_idle_timeout' ? 'upstream_idle_timeout' : 'upstream_timeout';
+        if (!logCtx.status || logCtx.status === 200) logCtx.status = 504;
+        finishLog(provider, rawModel, `gateway ${code}`);
+        return { handled: true, status: 504, code, providerId, model: rawModel };
+      }
+      // 客户端主动断开优先于 200：流已经开始但没写完，对调用方而言是 499。
+      if (clientClosed) {
+        logCtx.status = 499;
+        finishLog(provider, rawModel, 'client closed');
+        return { handled: true, status: 499, code: 'client_closed', providerId, model: rawModel };
+      }
       if (ac.signal.aborted && !logCtx.status) logCtx.status = 499;
     }
     if (res.destroyed && ac.signal.aborted && logCtx.status === 0) logCtx.status = 499;

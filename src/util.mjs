@@ -39,17 +39,21 @@ export function sendOpenAiError(res, status, message, { type = 'invalid_request_
   sendJson(res, status, { error }, extraHeaders);
 }
 
-export function readBody(req, limitBytes) {
+export function readBody(req, limitBytes, { timeoutMs = 0 } = {}) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
     let done = false;
-    const fail = (err) => {
+    let timer = null;
+    const finish = (fn, arg) => {
       if (done) return;
       done = true;
-      reject(err);
+      if (timer) { clearTimeout(timer); timer = null; }
+      req.off?.('data', onData);
+      fn(arg);
     };
-    req.on('data', (chunk) => {
+    const fail = (err) => finish(reject, err);
+    const onData = (chunk) => {
       if (done) return;
       total += chunk.length;
       if (total > limitBytes) {
@@ -60,18 +64,90 @@ export function readBody(req, limitBytes) {
         return;
       }
       chunks.push(chunk);
-    });
-    req.on('end', () => {
-      if (done) return;
-      done = true;
-      resolve(Buffer.concat(chunks, total));
-    });
+    };
+    // 慢请求体自我保护：server.requestTimeout 对「已声明 Content-Length 但
+    // 不发字节」的连接实测不生效，所以网关自己计时。超时后中断连接，
+    // 不让一个卡住的客户端永久占着套接字。
+    if (Number(timeoutMs) > 0) {
+      timer = setTimeout(() => {
+        const err = new Error(`request body read timeout after ${timeoutMs}ms`);
+        err.code = 'BODY_READ_TIMEOUT';
+        fail(err);
+        // 不立即 destroy：调用方还要把 408 写回去，直接断连客户端什么都收不到。
+        // 给一个宽限窗口，写不完再强制断开，避免卡死连接被永久占用。
+        const grace = setTimeout(() => { try { req.destroy?.(); } catch {} }, 5000);
+        grace.unref?.();
+      }, Number(timeoutMs));
+      timer.unref?.();
+    }
+    req.on('data', onData);
+    req.on('end', () => finish(resolve, Buffer.concat(chunks, total)));
     req.on('error', (err) => {
       const wrapped = new Error(`failed to read request body: ${err.message}`);
       wrapped.code = 'REQUEST_ABORTED';
       fail(wrapped);
     });
   });
+}
+
+/**
+ * 流式读取上游响应体，按**实际字节数**限流。
+ *
+ * 与 `await res.text()` 的区别：后者会先把整个响应体读进内存再截断，
+ * maxBytes 只约束返回值、不约束内存峰值。这里边读边累计，超限立刻取消读取
+ * 并抛 BODY_TOO_LARGE，调用方拿到的错误可以映射成明确的上游响应体超限。
+ *
+ * Content-Length 只做预判（快速失败），不作为唯一依据：分块传输没有它，
+ * 且声明值可能与实际不符。
+ */
+export async function readTextLimited(response, maxBytes = 2 * 1024 * 1024) {
+  const limit = Number(maxBytes) > 0 ? Number(maxBytes) : 2 * 1024 * 1024;
+  const declared = Number(response?.headers?.get?.('content-length'));
+  if (Number.isFinite(declared) && declared > limit) {
+    try { await response.body?.cancel?.(); } catch {}
+    const err = new Error(`upstream response body declared ${declared} bytes, limit ${limit}`);
+    err.code = 'BODY_TOO_LARGE';
+    err.limit = limit;
+    err.declared = declared;
+    throw err;
+  }
+  const body = response?.body;
+  if (!body || typeof body.getReader !== 'function') {
+    // 没有可读流（极少见）：退化为整体读取，但仍做上限判断。
+    let text = '';
+    try { text = await response.text(); } catch { return ''; }
+    const bytes = Buffer.byteLength(text, 'utf8');
+    if (bytes > limit) {
+      const err = new Error(`upstream response body ${bytes} bytes, limit ${limit}`);
+      err.code = 'BODY_TOO_LARGE';
+      err.limit = limit;
+      throw err;
+    }
+    return text;
+  }
+  const reader = body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const buf = Buffer.from(value);
+      total += buf.length;
+      if (total > limit) {
+        const err = new Error(`upstream response body exceeds ${limit} bytes`);
+        err.code = 'BODY_TOO_LARGE';
+        err.limit = limit;
+        err.received = total;
+        try { await reader.cancel(); } catch {}
+        throw err;
+      }
+      chunks.push(buf);
+    }
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+  return Buffer.concat(chunks, total).toString('utf8');
 }
 
 export function sendRedirect(res, status, location) {

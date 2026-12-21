@@ -86,8 +86,31 @@ export function translateChatRequestToAnthropic(request, model, reasoningEffort)
       if (typeof textContent === 'string' && textContent) blocks.push({ type: 'text', text: textContent });
       else if (Array.isArray(textContent)) blocks.push(...textContent);
       for (const tc of msg.tool_calls) {
+        // 非法 arguments 不能静默当成 {}：那会把一个坏的工具调用变成一个
+        // 「参数为空」的合法调用，上游会按空参数执行，错得很隐蔽。
+        // 这里保留原始字符串以便调用方定位，并显式抛转换错误。
+        const rawArgs = tc.function?.arguments;
         let input = {};
-        try { input = tc.function?.arguments ? JSON.parse(tc.function.arguments) : {}; } catch { input = {}; }
+        if (rawArgs === undefined || rawArgs === null || rawArgs === '') {
+          input = {};
+        } else if (typeof rawArgs === 'object') {
+          input = rawArgs;
+        } else {
+          try {
+            input = JSON.parse(String(rawArgs));
+          } catch {
+            const err = new Error(`工具调用 ${tc.function?.name || tc.id || '?'} 的 arguments 不是合法 JSON`);
+            err.code = 'PROTOCOL_TRANSLATION_ERROR';
+            err.toolName = tc.function?.name || null;
+            err.toolCallId = tc.id || null;
+            throw err;
+          }
+          if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+            const err = new Error(`工具调用 ${tc.function?.name || tc.id || '?'} 的 arguments 不是 JSON 对象`);
+            err.code = 'PROTOCOL_TRANSLATION_ERROR';
+            throw err;
+          }
+        }
         blocks.push({
           type: 'tool_use',
           id: tc.id || `toolu_${Math.random().toString(36).slice(2)}`,

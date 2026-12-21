@@ -40,7 +40,7 @@ export class GatewayRouteError extends Error {
 }
 
 export class ModelCatalog {
-  constructor({ config, manager, official = null, logger = () => {}, discoveryTimeoutMs = 8000 }) {
+  constructor({ config, manager, official = null, logger = () => {}, discoveryTimeoutMs = 8000, cacheTtlMs = 60000, staleTtlMs = 300000 }) {
     this.config = config || {};
     this.manager = manager;
     this.official = official;
@@ -48,7 +48,29 @@ export class ModelCatalog {
     this.discoveryTimeoutMs = Number(discoveryTimeoutMs) > 0 ? Number(discoveryTimeoutMs) : 8000;
     this.kernels = (Array.isArray(this.config.kernels) ? this.config.kernels : [])
       .filter((k) => k && k.kind !== 'official');
+    // 目录缓存：推理请求优先用缓存校验 provider/model，不再每次请求都去问所有上游。
+    // cacheTtlMs 内直接命中；超过后进入 stale-while-revalidate，staleTtlMs 内先返回
+    // 旧快照并在后台刷新；两者都超时才同步等一次发现（冷启动同此路径）。
+    this.cacheTtlMs = Number.isFinite(Number(cacheTtlMs)) && Number(cacheTtlMs) >= 0 ? Number(cacheTtlMs) : 60000;
+    this.staleTtlMs = Number.isFinite(Number(staleTtlMs)) && Number(staleTtlMs) >= 0 ? Number(staleTtlMs) : 300000;
+    this._snap = null;
+    this._snapAt = 0;
     this._inflight = null;
+    this._background = null;
+  }
+
+  _isFresh() {
+    return Boolean(this._snap) && (Date.now() - this._snapAt) < this.cacheTtlMs;
+  }
+
+  _isStaleUsable() {
+    return Boolean(this._snap) && (Date.now() - this._snapAt) < (this.cacheTtlMs + this.staleTtlMs);
+  }
+
+  /** 缓存失效：服务商增删改、模型清单强制刷新时调用。 */
+  invalidate() {
+    this._snap = null;
+    this._snapAt = 0;
   }
 
   _normalizeKernelModels(items) {
@@ -186,7 +208,10 @@ export class ModelCatalog {
         name: item.name || providerId,
         protocols,
         ok: Boolean(item.ok),
-        models: item.ok ? models : [],
+        // 发现失败时上游仍会把管理员配置的手动模型带回来，这些模型能正常路由：
+        // 「模型清单发现失败」与「推理不可用」是两件事，不能一错两罚。
+        models,
+        manualOnly: item.ok ? false : Boolean(item.manualOnly),
         error: item.ok ? null : safeText(item.error || '模型清单不可用'),
         code: item.code || (item.ok ? null : 'MODEL_DISCOVERY_FAILED'),
       });
@@ -195,9 +220,39 @@ export class ModelCatalog {
     return { at: Date.now(), sources };
   }
 
-  async refresh() {
+  /**
+   * 取当前目录快照。
+   *
+   * 缓存命中 → 直接返回（不发任何上游请求）。
+   * 缓存过期但仍在 stale 窗口 → 先返回旧快照，后台刷新一次（不阻塞推理）。
+   * 无缓存或超过 stale 窗口 → 同步发现一次（冷启动路径）。
+   */
+  async refresh({ force = false } = {}) {
+    if (!force && this._isFresh()) return this._snap;
+    if (!force && this._isStaleUsable()) {
+      this._revalidateInBackground();
+      return this._snap;
+    }
+    return this._refreshShared();
+  }
+
+  _revalidateInBackground() {
+    if (this._inflight || this._background) return;
+    this._background = this._refreshShared()
+      .catch((err) => { this.log('WARN', `模型目录后台刷新失败: ${safeText(err?.message || err)}`); })
+      .finally(() => { this._background = null; });
+  }
+
+  /** singleflight：同一时刻只跑一次发现，其余调用复用同一个 Promise。 */
+  _refreshShared() {
     if (this._inflight) return this._inflight;
-    this._inflight = this._refreshOnce().finally(() => { this._inflight = null; });
+    this._inflight = this._refreshOnce()
+      .then((snap) => {
+        this._snap = snap;
+        this._snapAt = snap.at;
+        return snap;
+      })
+      .finally(() => { this._inflight = null; });
     return this._inflight;
   }
 
@@ -205,7 +260,8 @@ export class ModelCatalog {
     const entries = [];
     const seen = new Set();
     for (const source of snap.sources) {
-      if (!source.ok) continue;
+      // 发现失败但保留了手动模型的服务商：仍然列出这些模型（它们真能路由）。
+      if (!source.ok && !(source.manualOnly && source.models.length)) continue;
       for (const model of source.models) {
         const key = `${source.kind}:${String(source.sourceId).toLowerCase()}\u0000${model.rawId}`;
         if (seen.has(key)) continue;
@@ -229,6 +285,11 @@ export class ModelCatalog {
     return { object: 'list', data: this._buildPublic(snap) };
   }
 
+  /** 强制重新发现（管理面板刷新按钮用）。 */
+  async refreshNow() {
+    return this.refresh({ force: true });
+  }
+
   async listDetailed() {
     const snap = await this.refresh();
     return {
@@ -240,7 +301,11 @@ export class ModelCatalog {
         sourceId: s.sourceId,
         name: s.name,
         ok: Boolean(s.ok),
-        modelCount: s.ok ? s.models.length : 0,
+        modelCount: s.models.length,
+        // 发现失败但仍可用（只有手动模型）时把两件事分开报，避免面板把
+        // 「模型清单拉不下来」误读成「服务商挂了」。
+        discoveryFailed: !s.ok,
+        manualOnly: Boolean(s.manualOnly),
         error: s.ok ? null : safeText(s.error || '不可用'),
         code: s.code || null,
       })),
@@ -262,7 +327,11 @@ export class ModelCatalog {
       throw new GatewayRouteError(404, 'provider_not_found', `提供者不存在或尚未配置: ${providerId}`);
     }
     if (!source.ok) {
-      throw new GatewayRouteError(503, 'provider_unavailable', `提供者 ${source.sourceId} 当前不可用${source.error ? `: ${source.error}` : ''}`);
+      // 模型发现失败 ≠ 推理不可用：官方服务商的手动模型仍然可以路由。
+      // 内核没有这个区分（进程不可用就是真的不可用），所以只有官方源会走到这里。
+      if (!source.manualOnly) {
+        throw new GatewayRouteError(503, 'provider_unavailable', `提供者 ${source.sourceId} 当前不可用${source.error ? `: ${source.error}` : ''}`);
+      }
     }
     if (!Array.isArray(source.protocols) || !source.protocols.includes(protocol)) {
       throw new GatewayRouteError(400, 'protocol_not_supported', `提供者 ${source.sourceId} 不支持协议 ${protocol}`);

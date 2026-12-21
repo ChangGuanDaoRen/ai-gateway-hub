@@ -9,7 +9,12 @@
     "maxRequestBodyBytes": 67108864,
     "maxAdminHtmlBytes": 25165824,
     "kernelStartTimeoutMs": 45000,
-    "modelDiscoveryTimeoutMs": 8000
+    "modelDiscoveryTimeoutMs": 8000,
+    "modelCacheTtlMs": 60000,
+    "modelCacheStaleTtlMs": 300000,
+    "bodyReadTimeoutMs": 120000,
+    "maxConcurrentInference": 32,
+    "maxSseClients": 16
   },
   "kernels": [
     {

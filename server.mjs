@@ -38,6 +38,12 @@ function loadConfig(configPath) {
   if (!fs.existsSync(full)) throw new Error(`网关配置不存在: ${full}`);
   const cfg = JSON.parse(fs.readFileSync(full, 'utf8'));
   cfg.gateway = { host: '127.0.0.1', port: 18787, ...(cfg.gateway || {}) };
+  // 网关端口显式校验：否则非法值要到 listen() 才报一个 Node 内部错误，
+  // 用户看不出是配置错了。
+  const gwPort = cfg.gateway.port;
+  if (!Number.isInteger(gwPort) || gwPort < 1 || gwPort > 65535) {
+    throw new Error(`网关端口非法: ${JSON.stringify(gwPort)}（必须是 1-65535 的整数）`);
+  }
   cfg.security = { ...(cfg.security || {}) };
   if (!Array.isArray(cfg.kernels) || cfg.kernels.length === 0) throw new Error('配置中缺少 kernels 列表');
   const ids = new Set();
@@ -71,6 +77,10 @@ function loadOrCreateSecrets(secretsFile) {
   }
   let changed = false;
   if (!secrets || typeof secrets !== 'object') { secrets = {}; changed = true; }
+  // 凭据策略（按用户明确要求：不自动更换已有凭据）：
+  //   - 缺字段时仍补默认值，保证能启动；
+  //   - 已有值绝不覆盖，避免把在用配置（pi/my-agent 里配的 sk-local）打成 401；
+  //   - 默认值仍在用时在启动日志里明确告警，并给出修改方式。
   if (!secrets.gatewayApiKey) {
     secrets.gatewayApiKey = 'sk-local';
     changed = true;
@@ -86,8 +96,18 @@ function loadOrCreateSecrets(secretsFile) {
   if (changed) {
     fs.writeFileSync(full, JSON.stringify(secrets, null, 2), { encoding: 'utf8', mode: 0o600 });
   }
+  // 尽量收紧密钥文件权限。Windows 上 POSIX 位不生效（实测写 0o600 读回 666），
+  // 这里只做能做的部分，不做虚假承诺。
+  try { fs.chmodSync(full, 0o600); } catch {}
   if (process.env.AIGW_ADMIN_PASSWORD) secrets.adminPassword = process.env.AIGW_ADMIN_PASSWORD;
   if (process.env.AIGW_API_KEY) secrets.gatewayApiKey = process.env.AIGW_API_KEY;
+  // 默认凭据告警（不打印任何完整密钥值）。
+  if (secrets.adminPassword === 'admin') {
+    console.error('[gateway] 警告：管理密码仍为默认值 admin。改法：编辑 data/secrets.json 的 adminPassword，或设 AIGW_ADMIN_PASSWORD 后重启。');
+  }
+  if (secrets.gatewayApiKey === 'sk-local') {
+    console.error('[gateway] 提示：网关 API Key 仍为默认值 sk-local。改法：编辑 data/secrets.json 的 gatewayApiKey，或设 AIGW_API_KEY（已接入的客户端需同步修改）。');
+  }
   return secrets;
 }
 
@@ -199,8 +219,14 @@ async function main() {
     manager,
     official,
     discoveryTimeoutMs: config.security?.modelDiscoveryTimeoutMs || 8000,
+    cacheTtlMs: config.security?.modelCacheTtlMs ?? 60000,
+    staleTtlMs: config.security?.modelCacheStaleTtlMs ?? 300000,
     logger: (level, message) => manager.log(level, message),
   });
+  // 服务商增/删/改、模型清单刷新都会改变目录内容，缓存必须跟着失效，
+  // 否则刚加的服务商要等 TTL 到期才能路由。
+  const invalidateCatalog = () => { try { catalog.invalidate(); } catch {} };
+  official.on('state', invalidateCatalog);
 
   const adminAuth = new AdminAuth({
     password: secrets.adminPassword,
@@ -224,8 +250,18 @@ async function main() {
     stopping = true;
     console.error(`[gateway] 正在退出 (${signal})…`);
     try { await gateway.stop(); } catch (err) { console.error(`[gateway] 关闭监听失败: ${err.message}`); }
-    try { await manager.shutdown(); } catch (err) { console.error(`[gateway] 停止内核失败: ${err.message}`); }
+    let result = null;
+    try { result = await manager.shutdown(); } catch (err) { console.error(`[gateway] 停止内核失败: ${err.message}`); }
     lock.release();
+    // 退出码要反映真实停止结果：全部停止才 0，有内核停不下来就非 0，
+    // 否则外部脚本/服务管理器会把「进程泄漏」当成正常退出。
+    if (result && !result.ok) {
+      for (const f of result.failed) {
+        console.error(`[gateway] 内核 ${f.name}(${f.id}) 未停止：${f.error}${f.portInUse ? `；端口 ${f.port} 仍被 pid=${f.pid ?? '?'} 占用` : ''}`);
+      }
+      console.error(`[gateway] 停止未全部成功：成功 ${result.stopped.length}，失败 ${result.failed.length}`);
+      process.exit(1);
+    }
     process.exit(0);
   };
   process.on('SIGINT', () => shutdown('SIGINT'));

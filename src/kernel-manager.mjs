@@ -397,12 +397,23 @@ export class KernelManager extends EventEmitter {
     fs.mkdirSync(path.dirname(runtimePath), { recursive: true });
     const cfg = { ...base };
     cfg.listen = `127.0.0.1:${spec.port}`;
-    cfg.api_key = String(base.api_key || '').trim() || this._kernelKeys.codearts;
+    // 认证 Key 唯一来源是 _kernelKeys：网关转发（kernelApiKey）和模型发现都用它，
+    // 运行时配置必须用同一个值，否则内核会用 base.api_key 校验、网关用另一个发，
+    // 两边不一致时所有转发都 401。用户自定义的 base.api_key 不再生效，
+    // 但要记一条迁移日志，不静默丢弃。
+    const effectiveKey = this._kernelKeys[spec.id];
+    const legacyKey = String(base.api_key || '').trim();
+    if (legacyKey && legacyKey !== effectiveKey) {
+      this.log('WARN', `CodeArts 配置里的 api_key 与网关内部 Key 不一致，已改用网关 Key（旧值不再生效）；如需自定义请改 data/secrets.json 的 workerKeys.codearts`);
+    }
+    cfg.api_key = effectiveKey;
     cfg.auth_dir = cfg.auth_dir || 'data/codearts/auths';
     cfg.state_file = cfg.state_file || 'data/codearts/data/state.json';
     fs.mkdirSync(path.resolve(this.root, cfg.auth_dir), { recursive: true });
     fs.mkdirSync(path.dirname(path.resolve(this.root, cfg.state_file)), { recursive: true });
-    fs.writeFileSync(runtimePath, JSON.stringify(cfg, null, 2), 'utf8');
+    // 运行时配置含 API Key：尽量收紧权限（Windows 下 POSIX 位无效，靠目录 ACL）。
+    fs.writeFileSync(runtimePath, JSON.stringify(cfg, null, 2), { encoding: 'utf8', mode: 0o600 });
+    try { fs.chmodSync(runtimePath, 0o600); } catch {}
     return runtimePath;
   }
 
@@ -417,14 +428,18 @@ export class KernelManager extends EventEmitter {
     };
     if (spec.kind === 'python') {
       const launcher = path.join(this.root, 'kernels', 'launch_kernel.py');
+      const apiKey = this._kernelKeys[spec.id];
       const args = [
         '-X', 'utf8', '-u', launcher,
         '--kernel', spec.id,
         '--app-dir', path.join(this.root, spec.appDir),
         '--data-dir', path.join(this.root, spec.dataDir),
         '--port', String(spec.port),
-        '--api-key', this._kernelKeys[spec.id],
+        // 不再用 --api-key：进程命令行在任务管理器 / Get-CimInstance / ps 里
+        // 对同用户进程完全可见，等于把内核密钥公开。改用环境变量传递，
+        // 环境变量默认只有同用户/管理员可读。
       ];
+      if (apiKey) env.AIGW_KERNEL_API_KEY = apiKey;
       const command = process.env.AIGW_PYTHON || 'python';
       return { command, args, env, cwd: this.root };
     }
@@ -677,6 +692,14 @@ export class KernelManager extends EventEmitter {
     return this.snapshot();
   }
 
+  /**
+   * 停止全部内核，并逐一核验最终状态。
+   *
+   * 不能用 Promise.allSettled 吞掉结果：某内核停不下来时调用方（server.mjs）
+   * 必须能拿到失败清单，据此决定退出码，而不是一律 process.exit(0) 谎报成功。
+   * 返回值：
+   *   { ok, stopped: [id], failed: [{ id, name, error, pid, port, portInUse }] }
+   */
   async stopAll() {
     if (this._stopAllPromise) return this._stopAllPromise;
     this._shuttingDown = true;
@@ -684,25 +707,54 @@ export class KernelManager extends EventEmitter {
     this._stopAllPromise = (async () => {
       this.log('INFO', '正在停止全部常驻反代内核…');
       const results = await Promise.allSettled(this.physicalKernels.map((spec) => this._stopResident(spec)));
+      const stopped = [];
+      const failed = [];
       for (let i = 0; i < results.length; i++) {
+        const spec = this.physicalKernels[i];
         const r = results[i];
-        if (r.status === 'rejected') this.log('ERROR', `停止 ${this.physicalKernels[i].name} 失败: ${sanitizeLog(r.reason?.message || r.reason)}`);
+        const st = this._states.get(spec.id);
+        // 不看 Promise 结果，看**最终状态**：_stopResident 可能「成功返回」
+        // 但状态仍不是 stopped（并发重启、端口被外部抢走等）。
+        const alive = st && st.status !== 'stopped';
+        const pidAlive = this.findPidOnPort(spec.port);
+        if (r.status === 'rejected' || alive || pidAlive) {
+          const reason = r.status === 'rejected' ? sanitizeLog(r.reason?.message || r.reason) : (st?.lastError || '未确认停止');
+          const entry = {
+            id: spec.id,
+            name: spec.name,
+            error: reason,
+            pid: st?.pid ?? null,
+            port: spec.port,
+            portInUse: Boolean(pidAlive),
+          };
+          failed.push(entry);
+          this.log('ERROR', `停止 ${spec.name} 失败: ${reason}${pidAlive ? `（端口 ${spec.port} 仍被 pid=${pidAlive} 占用）` : ''}`);
+        } else {
+          stopped.push(spec.id);
+        }
       }
       if (this.officialSpec) {
         const st = this._states.get(this.officialSpec.id);
         if (st) { st.status = 'stopped'; st.startedAt = null; }
+        stopped.push(this.officialSpec.id);
       }
       this._emitState();
+      if (failed.length) {
+        this.log('ERROR', `内核停止未全部完成：成功 ${stopped.length}，失败 ${failed.length}`);
+      } else {
+        this.log('INFO', `全部内核已停止（${stopped.length} 个）`);
+      }
+      return { ok: failed.length === 0, stopped, failed };
     })();
     try {
-      await this._stopAllPromise;
+      return await this._stopAllPromise;
     } finally {
       this._stopAllPromise = null;
     }
   }
 
   async shutdown() {
-    await this.stopAll();
+    return this.stopAll();
   }
 
   // ---- model discovery ---------------------------------------------------

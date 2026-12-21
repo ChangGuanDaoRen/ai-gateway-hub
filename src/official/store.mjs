@@ -9,6 +9,10 @@ function atomicWrite(file, content, mode = 0o644) {
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tmp, content, { encoding: 'utf8', mode });
   try {
+    // 覆盖前留一份上一版：写坏了还能回滚（仅在目标已存在时）。
+    if (fs.existsSync(file)) {
+      try { fs.copyFileSync(file, `${file}.bak`); } catch {}
+    }
     fs.renameSync(tmp, file);
   } catch {
     // Windows rename can fail when the destination is held open; fall back to copy+unlink.
@@ -46,7 +50,21 @@ export class OfficialStore {
   load() {
     let raw = null;
     if (fs.existsSync(this.stateFile)) {
-      try { raw = JSON.parse(fs.readFileSync(this.stateFile, 'utf8')); } catch { raw = null; }
+      try {
+        raw = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
+      } catch (err) {
+        // 损坏的配置不能静默变成空服务商列表：下一次 upsert 会把原文件覆盖掉，
+        // 用户的服务商配置就真没了。先把原文件备份一份再继续（继续是为了
+        // 网关还能启动、用户能在面板里重建），并记一条错误日志。
+        raw = null;
+        try {
+          const backup = `${this.stateFile}.corrupt-${Date.now()}`;
+          fs.copyFileSync(this.stateFile, backup);
+          this.loadWarning = `服务商配置文件损坏，已备份为 ${path.basename(backup)}：${err.message}`;
+        } catch (backupErr) {
+          this.loadWarning = `服务商配置文件损坏且备份失败：${err.message}；备份错误：${backupErr.message}`;
+        }
+      }
     }
     const providers = [];
     const seen = new Set();
