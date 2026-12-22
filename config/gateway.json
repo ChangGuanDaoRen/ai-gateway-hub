@@ -16,8 +16,8 @@
     "bodyReadTimeoutMs": 120000,
     "maxConcurrentInference": 32,
     "maxSseClients": 16,
-    "kernelHeaderTimeoutMs": 120000,
-    "kernelInferenceTimeoutMs": 300000,
+    "kernelHeaderTimeoutMs": 300000,
+    "kernelInferenceTimeoutMs": 600000,
     "kernelStreamIdleTimeoutMs": 120000
   },
   "kernels": [

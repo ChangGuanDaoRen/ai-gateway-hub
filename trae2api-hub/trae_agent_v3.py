@@ -1136,13 +1136,15 @@ def build_task_body(account, payload, model_key, *, effort=None, uploader=None,
         if not isinstance(image_id, str) or not image_id.strip():
             raise RuntimeError("image upload returned an empty image_id")
         image_ids.append(image_id.strip())
-    # user_input text + only this turn's images; older images are text-only.
-    user_messages = [{"type": "text", "text_content": prompt}]
-    query_items = [{"type": "text", "data": {"content": prompt}}]
-    for image_id in image_ids:
-        user_messages.append({"type": "image", "image_id": image_id})
-        query_items.append({"type": "image", "data": {"image_id": image_id}})
-    query = json.dumps(query_items, ensure_ascii=False)
+    # The CN endpoint renders the current turn from
+    # render_context.variables.input, so the transcript must not be copied into
+    # query / user_input.query / user_input.messages / raw_input as well.
+    # A 200k-token conversation used to be sent ~5 times (4 MB -> 5.4 MB after
+    # encryption) and slow uplinks could not finish the upload before the
+    # connection or header timeouts fired.  Current-turn images still travel in
+    # user_input.messages; older images are text-only.
+    user_messages = [{"type": "image", "image_id": image_id}
+                     for image_id in image_ids]
     tool_servers, tool_names, _ = _tool_specs(payload)
     system_prompt = system_prompt or ""
     raw_rules = []
@@ -1158,6 +1160,11 @@ def build_task_body(account, payload, model_key, *, effort=None, uploader=None,
         scope=session_scope)
     variables = _render_variables(uid, device_id, model_key, prompt,
                                   system_prompt, now=now)
+    # `input` carries the rendered prompt; `raw_input` was an identical copy.
+    variables["raw_input"] = ""
+    user_input = {"id": uuid.uuid4().hex[:24]}
+    if user_messages:
+        user_input["messages"] = user_messages
     body = {
         "agent_id": None,
         "tunnel_id": None,
@@ -1180,14 +1187,7 @@ def build_task_body(account, payload, model_key, *, effort=None, uploader=None,
         "session_type": "side_chat",
         "permission_profile_id": "auto_approval",
         "extra": {"auth_token": token, "user_scope": "marscode"},
-        # The current clients put the structured parts in user_input.query;
-        # older builds read a top-level query string.  Keep both copies.
-        "query": query,
-        "user_input": {
-            "id": uuid.uuid4().hex[:24],
-            "messages": user_messages,
-            "query": query,
-        },
+        "user_input": user_input,
         "history_id_list": [],
         "missing_history": None,
         "available_tool_list": [],
