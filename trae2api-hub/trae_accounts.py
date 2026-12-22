@@ -1064,6 +1064,9 @@ class Account(object):
             self.weight = 1.0
         if self.weight <= 0:
             self.weight = 1.0
+        # issue #69 备注：纯展示字段。此前只存在于内存（/accounts/note 写
+        # acc.note），to_dict 不带它，save() 一落盘就丢，面板回读永远空。
+        self.note = str(data.get("note") or "")[:120]
 
         self.source = str(data.get("source") or "desktop")
         self.added_at = normalize_epoch(data.get("added_at") or data.get("addedAt")) \
@@ -1115,6 +1118,7 @@ class Account(object):
             "checkin_when_disabled": bool(self.checkin_when_disabled),
             "disabled_models": list(self.disabled_models),
             "weight": self.weight,
+            "note": self.note,
             "proxy": self.proxy_own,
             "last_error": self.last_error,
             "source": self.source,
@@ -1328,6 +1332,8 @@ class Account(object):
             return self.plan
         if key == "enabled":
             return self.enabled
+        if key == "note":
+            return self.note
         if key == "weight":
             return self.weight
         if key == "userRegion":
@@ -1790,6 +1796,7 @@ class Account(object):
             "checkinWhenDisabled": bool(self.checkin_when_disabled),
             "status": self.status(now=now),
             "weight": self.weight,
+            "note": self.note,
             "disabledModels": list(self.disabled_models),
             "token": token_info,
             "refreshToken": refresh_info,
