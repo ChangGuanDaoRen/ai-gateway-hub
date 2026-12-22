@@ -113,7 +113,8 @@ class OAuthHTTP(unittest.TestCase):
         payload = saved.to_desktop_dict()
         self.assertTrue(payload.get("privateKeyPEM"))
         auth = C.auth_headers(payload, "cn")
-        self.assertEqual(auth["X-Device-Id"], saved.extra["device_id"])
+        self.assertEqual(auth["X-Device-Id"],
+                         C.trae_fingerprint.trae_data_device_id(saved.uid, saved.extra["device_id"]))
         self.assertEqual(auth["X-Machine-Id"], saved.extra["machine_id"])
         serialized = json.dumps(view)
         for secret in ("TEST-OAUTH-ACCESS-SECRET", "TEST-OAUTH-REFRESH-SECRET", "PRIVATE KEY", "CodeVerifier"):

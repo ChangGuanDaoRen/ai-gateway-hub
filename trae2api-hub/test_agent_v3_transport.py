@@ -120,6 +120,24 @@ class AgentV3TransportTest(unittest.TestCase):
         self.assertIn("[Image #1]", variables["input"])
         self.assertEqual(variables["raw_input"], "")
 
+    def test_device_identity_normalizes_16_digit_device_id(self):
+        import trae_fingerprint as fp
+        account = {"uid": "2635952341396200", "token": "fixture",
+                   "device_id": "4026392994217010"}
+        uid, dev, _mid = P.trae_agent_v3._device_identity(account)
+        self.assertEqual(uid, "2635952341396200")
+        self.assertTrue(dev.isdigit())
+        self.assertLessEqual(len(dev), 15)
+        self.assertEqual(dev, fp.trae_data_device_id("2635952341396200", "4026392994217010"))
+        self.assertEqual(P.trae_agent_v3.build_headers(account)["X-Device-Id"], dev)
+        body = P.trae_agent_v3.build_task_body(
+            account, {"messages": [{"role": "user", "content": "hi"}]},
+            "deepseek-v4.1-flash-1214", effort="high")
+        self.assertEqual(body["device_id"], dev)
+        # 已 ≤15 位纯数字的设备号原样保留
+        self.assertEqual(P.trae_agent_v3._device_identity(
+            {"uid": "u1", "device_id": "123456789012345"})[1], "123456789012345")
+
     def test_transient_solo_error_classification(self):
         aborted = urllib.error.URLError(
             ConnectionAbortedError(10053, "aborted"))

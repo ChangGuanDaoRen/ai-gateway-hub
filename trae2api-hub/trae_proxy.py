@@ -6264,7 +6264,8 @@ def trae_auth_headers(account, realm, sse=True, extra=None):
     uid = str(getattr(account, "uid", "") or "")
     if TRAE_DEVICE_HEADERS and uid:
         try:
-            headers["X-Device-Id"] = uid
+            _norm = getattr(trae_fingerprint, "trae_data_device_id", None)
+            headers["X-Device-Id"] = _norm(uid, uid) if _norm else uid
             headers["X-Machine-Id"] = trae_fingerprint.derive_id(uid, "machine")
             headers["X-Device-Type"] = "windows"
         except Exception:

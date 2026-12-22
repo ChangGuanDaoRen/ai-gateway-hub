@@ -139,6 +139,18 @@ class SoloTransport(_TransportFixture, unittest.TestCase):
         self.assertLessEqual(len(devices[0]), 15)
         self.assertNotEqual(devices[0], "6575784700193941")
 
+    def test_auth_headers_device_id_normalized_at_most_15_digits(self):
+        # 签到等数据面请求（auth_headers）同样归一到 ≤15 位纯数字设备号。
+        import trae_client as C
+        account = {"uid": "2899835133626436", "token": "fixture-token",
+                   "device_id": "6575784700193941", "machine_id": "fixture-machine"}
+        headers = C.auth_headers(account, "cn")
+        self.assertEqual(headers["X-Device-Id"], "542172677391491")
+        self.assertLessEqual(len(headers["X-Device-Id"]), 15)
+        kept = C.auth_headers({"uid": "2899835133626436", "token": "t",
+                               "device_id": "123456789012345"}, "cn")
+        self.assertEqual(kept["X-Device-Id"], "123456789012345")
+
 
 class SoloHTTP(_TransportFixture, unittest.TestCase):
     def setUp(self):

@@ -595,8 +595,13 @@ def auth_headers(account, realm=None):
     headers.update(trae_fingerprint.trae_device_headers(_uid(account)))
     # Browser OAuth binds the token to this session device; do not replace it
     # with the UID-derived legacy identity after account persistence/restart.
-    if account.get("device_id"):
-        headers["X-Device-Id"] = str(account["device_id"])
+    # 出站 X-Device-Id 统一归一成 ≤15 位纯数字（trae_data_device_id）：16 位
+    # 及以上/含字母会被上游判异常（聊天 4011、签到 9074）；所有数据面请求同一套。
+    _norm_uid = _uid(account)
+    _raw_dev = str(account.get("device_id") or headers.get("X-Device-Id") or "")
+    _norm_dev = getattr(trae_fingerprint, "trae_data_device_id", None)
+    if _norm_dev is not None:
+        headers["X-Device-Id"] = _norm_dev(_norm_uid, _raw_dev)
     if account.get("machine_id"):
         headers["X-Machine-Id"] = str(account["machine_id"])
     headers["X-Request-Id"] = trae_fingerprint.trae_request_id()

@@ -406,8 +406,12 @@ def _device_identity(account):
     a = _as_map(account)
     uid = _uid_of(a)
     extra = a.get("extra") if isinstance(a.get("extra"), dict) else {}
-    dev = (a.get("device_id") or extra.get("device_id")
-           or os.environ.get("TRAE_DEVICE_ID") or fp.trae_device_id(uid)).strip()
+    raw_dev = (a.get("device_id") or extra.get("device_id")
+               or os.environ.get("TRAE_DEVICE_ID") or fp.trae_device_id(uid)).strip()
+    # 数据面设备号归一化成 ≤15 位纯数字：16 位及以上/含字母会被上游当异常回 4011。
+    # 与旧 SOLO 通道 _open_solo_chat 的 trae_data_device_id 保持一致（8a3ae70）。
+    dev = (fp.trae_data_device_id(uid, raw_dev)
+           if hasattr(fp, "trae_data_device_id") else raw_dev)
     mid = (a.get("machine_id") or extra.get("machine_id")
            or os.environ.get("TRAE_MACHINE_ID") or fp.trae_machine_id(uid)).strip()
     return uid, str(dev), str(mid)
