@@ -10,6 +10,9 @@ from unittest.mock import patch
 
 import trae_proxy as proxy
 
+import os
+os.environ["TRAE_AGENT_V3_DISABLE"] = "1"
+
 
 class SoloStreamingTest(unittest.TestCase):
     def setUp(self):

@@ -14,6 +14,10 @@ from unittest import mock
 
 import trae_proxy as P
 
+# These fixtures pin the legacy llm_utils_chat SOLO transport; production now
+# prefers agent-v3 create_agent_task (covered separately).
+os.environ["TRAE_AGENT_V3_DISABLE"] = "1"
+
 
 AGENT = "solo_agent_remote"
 WORK = "solo_work_lite"

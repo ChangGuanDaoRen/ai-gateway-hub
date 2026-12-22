@@ -70,6 +70,11 @@ import trae_pricing
 import trae_cache
 import trae_stats
 
+try:                                        # pragma: no cover - 环境相关
+    import trae_agent_v3
+except Exception:                           # ImportError / 语法错误都回落
+    trae_agent_v3 = None
+
 I18N_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "i18n")
 I18N_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,31}\.json$")
 START_TIME = time.time()
@@ -149,6 +154,143 @@ def _routed_solo_key(model):
 def solo_function_for(model):
     """Select the SOLO function for a canonical upstream model key."""
     return "solo_agent_remote" if model in SOLO_AGENT_ONLY else "solo_work_lite"
+
+
+# Models whose primary CN transport is agent-v3 POST /api/agent/v3/create_agent_task.
+# The old SOLO llm_utils_chat path is kept as fallback and used when
+# TRAE_AGENT_V3_DISABLE=1.
+AGENT_V3_MODELS = {"deepseek-v4.1-flash-1214"}
+
+
+def _agent_v3_enabled(model):
+    """Whether a CN SOLO model should use the agent-v3 create_agent_task path."""
+    if trae_agent_v3 is None:
+        return False
+    if os.environ.get("TRAE_AGENT_V3_DISABLE", "").strip().lower() in ("1", "true", "yes", "on"):
+        return False
+    name = str(model or "").strip()
+    if not name:
+        return False
+    key = _routed_solo_key(name) or name.removesuffix("-solo")
+    return key in SOLO_AGENT_MODELS or key in AGENT_V3_MODELS
+
+
+def _agent_v3_effort(payload, model_key):
+    """Normalized Trae-native reasoning level for the agent-v3 task body."""
+    try:
+        meta = catalog_meta_for(model_key, "cn") or {}
+    except Exception:
+        meta = {}
+    native = native_effort_options(meta)
+    if not native and model_key in AGENT_V3_MODELS:
+        native = ["light", "high", "extra_high"]
+    requested = requested_effort(payload)
+    if requested:
+        value, _note = normalize_reasoning_effort(requested, meta)
+        if value == "none":
+            return None
+        if value and (not native or value in native):
+            return value
+        if model_key in AGENT_V3_MODELS and not native_effort_options(meta):
+            mapped = {"low": "light", "medium": "high", "high": "high",
+                      "xhigh": "extra_high", "max": "extra_high"}.get(
+                          str(value or requested).strip().lower())
+            if mapped:
+                return mapped
+    cfg = _thinking_config(meta)
+    default_native = str(cfg.get("default_level") or "").strip()
+    if default_native and (not native or default_native in native):
+        return default_native
+    if native:
+        return native[1] if len(native) > 1 else native[0]
+    return "high"
+
+
+def _build_agent_v3_body(account, payload, model_key, session_scope="",
+                         explicit_session=None):
+    """Build the create_agent_task body, uploading current-turn images as account."""
+    return trae_agent_v3.build_task_body(
+        _account_view(account), payload, model_key,
+        effort=_agent_v3_effort(payload, model_key),
+        session_scope=session_scope, explicit_session=explicit_session)
+
+
+def _open_agent_v3_task(account, body_bytes, timeout=180):
+    """Open one agent-v3 task stream (timeout is keyword-only upstream)."""
+    return trae_agent_v3.open_task(_account_view(account), body_bytes, timeout=timeout)
+
+
+def _agent_v3_delta_stream(resp, allowed_names=None):
+    """Map agent-v3 SSE onto the gateway's SOLO-style delta tuples/errors."""
+    try:
+        for item in trae_agent_v3.iter_deltas(resp, allowed_names=allowed_names):
+            yield item
+    except trae_agent_v3.AgentV3RemoteError as exc:
+        terminal = _terminal_provider_code(exc.code)
+        if terminal is not None:
+            raise terminal from exc
+        status, detail, _kind = trae_error_status(exc.code, exc.message)
+        raise UpstreamStatus(status, detail) from exc
+    except trae_agent_v3.AgentV3EmptyResponse as exc:
+        raise UpstreamStatus(502, "agent-v3 upstream: %s" % str(exc)[:300]) from exc
+
+
+def _trae_agent_v3_chat(account, payload, model_key, timeout=180,
+                        session_scope="", explicit_session=None):
+    """Buffered agent-v3 turn for non-stream callers and /v1/agent/chat."""
+    trae_accounts.ensure_personal_account(account)
+    body_obj = _build_agent_v3_body(account, payload, model_key,
+                                    session_scope=session_scope,
+                                    explicit_session=explicit_session)
+    body_bytes = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+    try:
+        resp = _open_agent_v3_task(account, body_bytes, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        code = int(exc.code)
+        try:
+            raw = exc.read(64 * 1024)
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+        detail = raw[:800].decode("utf-8", "replace")
+        obj = _trae_json_or_none(raw)
+        if obj is not None:
+            terminal = _terminal_provider_from_payload(obj)
+            if terminal is not None:
+                raise terminal from exc
+            biz = obj.get("code")
+            if biz not in (None, 0, "0"):
+                st, msg, _kind = trae_error_status(biz, obj.get("message") or detail)
+                raise UpstreamStatus(st, msg) from exc
+        if code in (400, 422):
+            raise UpstreamStatus(code, detail or ("agent-v3 HTTP %s" % code)) from exc
+        raise RuntimeError("agent-v3 HTTP %s: %s" % (code, detail[:800])) from exc
+    text, reasoning, calls, usage, finish = [], [], [], None, "stop"
+    allowed_names = _tool_names_from_payload(payload)
+    try:
+        for delta, reason, counts in _agent_v3_delta_stream(resp, allowed_names=allowed_names):
+            if delta:
+                if "content" in delta:
+                    text.append(delta["content"])
+                if "reasoning_content" in delta:
+                    reasoning.append(delta["reasoning_content"])
+                if "tool_calls" in delta:
+                    calls = delta["tool_calls"]
+            if counts is not None:
+                usage = counts
+            if reason:
+                finish = reason
+    finally:
+        try:
+            resp.close()
+        except Exception:
+            pass
+    usage_out = trae_usage_to_openai(usage) if usage else {}
+    return {"content": "".join(text), "reasoning": "".join(reasoning),
+            "tool_calls": calls, "finish_reason": finish,
+            "usage": usage_out, "model": model_key}
 
 
 CURRENT_REALM = os.environ.get("TRAE_PROXY_DEFAULT_REALM", "cn")
@@ -6502,6 +6644,13 @@ def trae_solo_chat(account, payload, timeout=180):
     model = _routed_solo_key(name) or name.removesuffix("-solo")
     # Validate the account before processing the request, including empty requests.
     trae_accounts.ensure_personal_account(account)
+    if _agent_v3_enabled(model):
+        try:
+            return _trae_agent_v3_chat(account, payload, model, timeout=timeout)
+        except TerminalProviderError:
+            raise
+        except UpstreamStatus as exc:
+            raise RuntimeError(exc.detail) from exc
     body = json.dumps(_solo_body(payload, model), ensure_ascii=False).encode("utf-8")
     try:
         resp = _open_solo_chat(account, body, timeout)
@@ -7988,30 +8137,40 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
                 usage_ctx["realm_reason"] = auto_realm_reason(model, realm)
     # Both transports share account selection, quota guards and the lifetime of the slot.
     model_key = solo_model or trae_catalog.resolve_upstream_key(model, realm=realm)
+    agent_v3 = bool(solo_model) and _agent_v3_enabled(model_key)
     if solo_model:
         enforce_model_context(payload, model, realm)
         if model_key != model:
             enforce_model_context(payload, model_key, realm)
-        body_obj = _solo_body(payload, model_key)
+        if agent_v3:
+            body_obj = None
+            body_bytes = b""
+        else:
+            body_obj = _solo_body(payload, model_key)
+            body_bytes = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
     else:
         body_obj = build_trae_body(payload, None, model_key, realm=realm)
-    body_bytes = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+        body_bytes = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
     if usage_ctx is not None:
         usage_ctx["effort_requested"] = requested_effort(payload)
-        _params = body_obj.get("parameters") or {}
-        # Built-in Trae models receive reasoning_effort_level; external ones
-        # reasoning_effort. Reading only the latter left the usage log empty.
-        usage_ctx["effort"] = (_params.get("reasoning_effort_level")
-                            or _params.get("reasoning_effort"))
+        if agent_v3:
+            usage_ctx["effort"] = _agent_v3_effort(payload, model_key)
+        else:
+            _params = body_obj.get("parameters") or {}
+            # Built-in Trae models receive reasoning_effort_level; external ones
+            # reasoning_effort. Reading only the latter left the usage log empty.
+            usage_ctx["effort"] = (_params.get("reasoning_effort_level")
+                                or _params.get("reasoning_effort"))
         usage_ctx["realm"] = realm
         usage_ctx["model_key"] = model_key
 
     session_scope = session_scope or (usage_ctx or {}).get("session_scope")
+    _affinity_messages = payload.get("messages") if agent_v3 else body_obj.get("messages")
     if not session_key:
-        session_key = derive_affinity_key(body_obj.get("messages"))
+        session_key = derive_affinity_key(_affinity_messages)
         if session_key and AFFINITY_DEBUG:
             log("affinity: derived %s for %d msgs"
-                % (session_key, len(body_obj.get("messages") or [])))
+                % (session_key, len(_affinity_messages or [])))
     if session_key and session_scope:
         # Affinity is per caller: two API keys that happen to use the same
         # conversation id (or the same prompt prefix) must not be able to pin
@@ -8071,7 +8230,16 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
         while True:
             terminal = None
             try:
-                if solo_model:
+                if solo_model and agent_v3:
+                    try:
+                        a3_obj = _build_agent_v3_body(
+                            account, payload, model_key,
+                            session_scope=session_scope or "")
+                    except trae_agent_v3.AgentV3Error as exc:
+                        raise UpstreamStatus(400, str(exc)) from exc
+                    body_bytes = json.dumps(a3_obj, ensure_ascii=False).encode("utf-8")
+                    resp = _open_agent_v3_task(account, body_bytes, timeout=180)
+                elif solo_model:
                     resp = _open_solo_chat(account, body_bytes, timeout=180)
                 elif _trae_client is not None and hasattr(_trae_client, "open_chat"):
                     resp = trae_open_chat(account, realm, body_obj, timeout=600)
@@ -8105,6 +8273,8 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
                     pass
                 exc_obj = exc
                 code = int(exc.code)
+            except UpstreamStatus:
+                raise
             except Exception as exc:
                 exc_obj = exc
                 if isinstance(exc, getattr(_trae_client, "UpstreamError", ())):
@@ -8412,10 +8582,18 @@ def iter_inner_sse(resp, holder=None, allowed_names=None):
 
     if holder.get("solo_model"):
         try:
-            for delta, finish, usage in _solo_deltas(resp):
-                if usage is not None:
-                    holder["usage"] = usage
-                yield frame(delta, finish, usage)
+            if _agent_v3_enabled(holder.get("solo_model")):
+                for delta, finish, usage in _agent_v3_delta_stream(
+                        resp, allowed_names=allowed):
+                    if usage is not None:
+                        usage = trae_usage_to_openai(usage)
+                        holder["usage"] = usage
+                    yield frame(delta, finish, usage)
+            else:
+                for delta, finish, usage in _solo_deltas(resp):
+                    if usage is not None:
+                        holder["usage"] = usage
+                    yield frame(delta, finish, usage)
         except (OSError, http.client.HTTPException, ValueError, TypeError) as exc:
             # A socket reset on the provider side still needs a terminal event downstream.
             raise UpstreamStatus(502, "SOLO stream interrupted: %s" % exc) from exc
@@ -11215,9 +11393,19 @@ class Handler(BaseHTTPRequestHandler):
                 "/v1/chat/completions", "/chat/completions"):
             try:
                 trae_accounts.ensure_personal_account(account)
-                body = json.dumps(_solo_body(payload, solo_key or model),
-                                  ensure_ascii=False).encode("utf-8")
-                upstream = _open_solo_chat(account, body, 180)
+                _solo_key = solo_key or model
+                if _agent_v3_enabled(_solo_key):
+                    try:
+                        a3_obj = _build_agent_v3_body(account, payload, _solo_key,
+                                                      session_scope="")
+                    except trae_agent_v3.AgentV3Error as exc:
+                        return self._error(400, str(exc), "invalid_request_error")
+                    body = json.dumps(a3_obj, ensure_ascii=False).encode("utf-8")
+                    upstream = _open_agent_v3_task(account, body, timeout=180)
+                else:
+                    body = json.dumps(_solo_body(payload, _solo_key),
+                                      ensure_ascii=False).encode("utf-8")
+                    upstream = _open_solo_chat(account, body, 180)
             except (SoloRequestError, SoloImageError) as exc:
                 return self._error(400, str(exc), "invalid_request_error")
             except Exception as exc:
