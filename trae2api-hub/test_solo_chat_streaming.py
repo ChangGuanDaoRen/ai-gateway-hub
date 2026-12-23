@@ -282,6 +282,80 @@ class SoloStreamingTest(unittest.TestCase):
         with self.assertRaises(proxy.UpstreamStatus):
             list(proxy._solo_deltas([b'data: {"response":"partial"}\n']))
 
+    def test_agent_history_echo_becomes_tool_calls_on_chat_exit(self):
+        # 网关把历史工具调用压平成 "[Assistant called tool <name> ...]" 写进 prompt，
+        # 模型在长会话里会照这个前缀复述成正文。这条用例走真实 HTTP 链路，验证
+        # /v1/chat/completions 的流式出口能把这种正文还原成结构化 tool_calls。
+        def frame(obj):
+            return ("data: " + json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+
+        class Upstream:
+            def __iter__(self):
+                yield frame({"response": '继续执行。先确认几处。\n[Assistant called tool bash">\n'})
+                yield frame({"response": '<parameter name="command">cd /c/tools/proxy && echo hi'
+                                        '</parameter>\n</invoke>\n</calls>'})
+                yield frame({"finish_reason": "stop"})
+                yield b"data: [DONE]\n"
+
+            def close(self):
+                pass
+
+        handler = proxy.Handler
+        with patch.object(proxy, 'POOL', SimpleNamespace(pick=lambda **kw: SimpleNamespace(uid='fixture'))), \
+             patch.object(handler, '_model_precheck', return_value=None), \
+             patch.object(handler, '_effective_realm', return_value='cn'), \
+             patch.object(handler, '_key_id_for_usage', return_value=None), \
+             patch.object(proxy, 'enforce_model_context'), \
+             patch.object(proxy.trae_accounts, 'ensure_personal_account'), \
+             patch.object(proxy, '_open_solo_chat', return_value=Upstream()), \
+             patch.object(proxy, 'record_usage'):
+            server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            conn = None
+            try:
+                conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=5)
+                payload = {
+                    'model': 'minimax-m3',
+                    'messages': [{'role': 'user', 'content': 'hi'}],
+                    'stream': True,
+                    'tools': [{'type': 'function', 'function': {
+                        'name': 'bash', 'description': 'run',
+                        'parameters': {'type': 'object', 'properties': {}}}}],
+                }
+                conn.request('POST', '/v1/chat/completions', json.dumps(payload),
+                             {'Content-Type': 'application/json'})
+                response = conn.getresponse()
+                body = response.read().decode()
+                self.assertEqual(response.status, 200, body)
+                self.assertNotIn('Assistant called tool', body,
+                                 '协议文本不得透传给客户端')
+                self.assertIn('继续执行。先确认几处。', body, '标记之前的散文必须保留')
+                calls = []
+                for line in body.splitlines():
+                    if not line.startswith('data: '):
+                        continue
+                    item = line[len('data: '):]
+                    if item == '[DONE]':
+                        continue
+                    chunk = json.loads(item)
+                    for tc in chunk['choices'][0]['delta'].get('tool_calls') or []:
+                        calls.append(tc)
+                self.assertEqual(len(calls), 1)
+                self.assertTrue(calls[0].get('id'))
+                self.assertEqual(calls[0]['function']['name'], 'bash')
+                self.assertEqual(
+                    json.loads(calls[0]['function']['arguments'])['command'],
+                    'cd /c/tools/proxy && echo hi')
+                self.assertEqual(body.count('继续执行。先确认几处。'), 1,
+                                 '散文不得因回读而重复发送')
+            finally:
+                if conn:
+                    conn.close()
+                server.shutdown()
+                server.server_close()
+                thread.join()
+
     def test_reasoning_and_text_are_delivered_incrementally(self):
         release = threading.Event()
         closed = threading.Event()
