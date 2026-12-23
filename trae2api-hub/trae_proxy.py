@@ -306,7 +306,21 @@ def _trae_agent_v3_chat(account, payload, model_key, timeout=AGENT_V3_OPEN_TIMEO
                 except Exception:
                     pass
             usage_out = trae_usage_to_openai(usage) if usage else {}
-            return {"content": "".join(text), "reasoning": "".join(reasoning),
+            content_text = "".join(text)
+            # agent-v3 历史回声回读：网关把历史工具调用写成
+            # "[Assistant called tool <name> ...]" 放进 prompt，模型复述成正文时
+            # 非流式出口同样要还原成结构化调用，否则调用不执行（stream=false 路径）。
+            if not calls and content_text:
+                _echo_calls, _echo_clean = parse_agent_call_echo(
+                    content_text, allowed_names)
+                if _echo_calls:
+                    log("recovered agent-v3 history echo as %d tool call(s) "
+                        "(%d chars, buffered)" % (len(_echo_calls),
+                                                  len(content_text)),
+                        level="INFO", tag="chat")
+                    calls = _echo_calls
+                    content_text = _echo_clean or ""
+            return {"content": content_text, "reasoning": "".join(reasoning),
                     "tool_calls": calls, "finish_reason": finish,
                     "usage": usage_out, "model": model_key}
         except Exception as exc:
@@ -4944,7 +4958,8 @@ def _log_unrecovered_leak(text, where="chat"):
     """
     try:
         t = text or ""
-        marks = t.count(LEAK_MARKER) + t.count(LEAK_MARKER_ALT)
+        marks = (t.count(LEAK_MARKER) + t.count(LEAK_MARKER_ALT)
+                 + t.count(AGENT_CALL_MARKER))
         dsml = t.count("DSML")
         if not marks and not dsml:
             return
@@ -5076,11 +5091,26 @@ def _echo_with_bad_args(text, allowed_names=None):
 TOOL_RESULT_MARKER = "[工具结果"
 TOOL_RESULT_CLOSE = "[工具结果结束]"
 
+# agent-v3 通道的历史回声（写入侧见 trae_agent_v3.flatten_messages）：
+# 网关把历史里的工具调用压平写成
+#   [Assistant called tool <name> (call_id=..) with arguments: {..}]
+# 长会话里模型会照这个前缀复述，且常把参数体换成 Anthropic 风格的
+# <parameter name="..">。既有的数组回声 / DSML / 工具结果三条路径都不认它。
+AGENT_CALL_MARKER = "[Assistant called tool "
+
+# 回滚开关，与 TRAE_AGENT_V3_DISABLE 同一风格：设 0 时 agent-v3 回声回读整体
+# 退化为旧行为（不切分、不暂存、不恢复、不吞），标记原样透传。
+# 为什么必须一起退化：只关解析不关暂存 = 压住正文却不还原 = 静默吞内容。
+AGENT_ECHO_RECOVER = os.environ.get(
+    "TRAE_AGENT_ECHO_RECOVER", "1").strip().lower() not in (
+        "0", "false", "no", "off")
+
 # issue #16-B1：跨帧补全窗口 = 最长标记长度 - 1（LEAK_MARKER 18 字符 -> 17）。
 # 只有帧/缓冲**末尾**的这 17 个字符内匹配到某个标记的真前缀时才暂留；
 # 下一帧一旦证伪立即补发（fail-open），不会无限压住正常文本。
 _MARKER_HOLD_WINDOW = max(len(LEAK_MARKER), len(LEAK_MARKER_ALT),
-                           len(TOOL_RESULT_MARKER)) - 1
+                           len(TOOL_RESULT_MARKER),
+                           len(AGENT_CALL_MARKER)) - 1
 
 # issue #16 兜底：hold 缓冲上限。正常文本长期"看起来仍是候选"时（模型写超长
 # JSON/正则示例），hold 会持续增长 -> 内存与首字延迟风险。超限即 fail-open
@@ -5165,6 +5195,97 @@ def parse_leaked_tool_calls(text, allowed_names=None):
         if not all(c["function"]["name"] in allowed_names for c in calls):
             return None, text
     return calls, prefix
+
+
+# agent-v3 回声解析（与 issue #49 同族）：网关自己写入历史的前缀被模型复述，
+# 参数体可能是网关的 JSON 形态，也可能是模型混入的 Anthropic <parameter> 形态。
+_AGENT_CALL_HEAD_RE = re.compile(
+    r"\[Assistant called tool\s+([A-Za-z_][A-Za-z0-9_.\-]*)\s*(.*)\Z",
+    re.DOTALL)
+_AGENT_CALL_JSON_RE = re.compile(
+    r"^(?:\(call_id=[^)]*\)\s*)?with arguments:\s*(.+)\Z", re.DOTALL)
+_AGENT_DSML_PREFIX = r"(?:[|｜]+\s*DSML\s*[|｜]+\s*)?"
+_AGENT_CALL_PARAM_RE = re.compile(
+    r"<\s*" + _AGENT_DSML_PREFIX + r"(?:parameter|param|arg|argument)\b"
+    r"(?P<attrs>[^>]*)>"
+    r"(?P<value>.*?)"
+    r"</\s*" + _AGENT_DSML_PREFIX + r"(?:parameter|param|arg|argument)\s*>",
+    re.DOTALL | re.IGNORECASE)
+_AGENT_CALL_PARAM_NAME_RE = re.compile(
+    r"name\s*=\s*[\"']([^\"']+)[\"']", re.IGNORECASE)
+
+
+def _agent_call_entry(name, args):
+    """构造与 parse_leaked_tool_calls 同形的调用项（arguments 恒为 JSON 字符串）。"""
+    return {
+        "id": _new_id("call_"),
+        "type": "function",
+        "function": {"name": name,
+                     "arguments": json.dumps(args, ensure_ascii=False)},
+    }
+
+
+def parse_agent_call_echo(text, allowed_names=None):
+    """把 agent-v3 历史回声还原成结构化 tool_calls（fail-open）。
+
+    两种形态都来自真实会话：
+      1) 网关写进历史的格式被完整复述：
+         [Assistant called tool bash (call_id=call_x) with arguments: {"command":"ls"}]
+      2) 模型把 (1) 的前缀与 Anthropic 的 <parameter> 体拼在一起：
+         [Assistant called tool bash">
+         <parameter name="command">ls</parameter>
+         </invoke>
+         闭合标签可能带 DSML 残片（</｜｜DSML｜｜ parameter>）。
+
+    返回 (calls|None, prefix)：识别成功时 prefix 是标记之前的散文；
+    未识别时原样返回 (None, text)。守卫：工具名必须在 allowed_names 内，
+    参数必须完整解析（JSON 形态要合法，parameter 形态至少一个闭合项）。
+    本次请求没有声明 tools 时一律不恢复：那种请求里出现的同形文本只是模型在
+    讨论格式，凭空合成一个客户端没声明过的调用比透传更危险。
+    """
+    if not AGENT_ECHO_RECOVER or not allowed_names:
+        return None, text
+    raw = text or ""
+    pos = raw.rfind(AGENT_CALL_MARKER)
+    if pos < 0:
+        return None, text
+    head = raw[pos:].strip()
+    m = _AGENT_CALL_HEAD_RE.match(head)
+    if not m:
+        return None, text
+    name = m.group(1)
+    if allowed_names and name not in allowed_names:
+        return None, text
+    rest = m.group(2).strip()
+
+    jm = _AGENT_CALL_JSON_RE.match(rest)
+    if jm:
+        body = jm.group(1).strip()
+        # 只取第一个完整 JSON 值：块后若还有正文（模型边复述边继续写），
+        # 剩下的必须原样还给调用方当正文，不能连它一起吞。
+        try:
+            args_obj, end = json.JSONDecoder().raw_decode(body)
+        except Exception:
+            return None, text
+        if not isinstance(args_obj, dict):
+            return None, text
+        return ([_agent_call_entry(name, args_obj)],
+                raw[:pos] + _agent_call_tail(body[end:]))
+
+    params = {}
+    last_end = None
+    for pm in _AGENT_CALL_PARAM_RE.finditer(rest):
+        nm = _AGENT_CALL_PARAM_NAME_RE.search(pm.group("attrs") or "")
+        if not nm:
+            continue
+        key = nm.group(1).strip()
+        if key:
+            params[key] = pm.group("value")
+            last_end = pm.end()
+    if not params:
+        return None, text
+    tail = rest[last_end:] if last_end is not None else ""
+    return [_agent_call_entry(name, params)], raw[:pos] + _agent_call_tail(tail)
 
 
 def _leak_body_offset(text):
@@ -5300,8 +5421,10 @@ def _find_marker_split(text, allow_prefix=True):
     t = _normalize_leak_marker(text or "")
     if not t:
         return "", ""
+    # 开关关闭时 agent-v3 标记不参与切分，避免切进 hold 却不再还原。
+    _extra = (AGENT_CALL_MARKER,) if AGENT_ECHO_RECOVER else ()
     best = -1
-    for mk in (LEAK_MARKER, TOOL_RESULT_MARKER):
+    for mk in (LEAK_MARKER, TOOL_RESULT_MARKER) + _extra:
         i = t.find(mk)
         if i != -1 and (best == -1 or i < best):
             best = i
@@ -5310,7 +5433,7 @@ def _find_marker_split(text, allow_prefix=True):
     if not allow_prefix:
         return t, ""
     tail = t[-_MARKER_HOLD_WINDOW:] if len(t) > _MARKER_HOLD_WINDOW else t
-    for mk in (LEAK_MARKER, LEAK_MARKER_ALT, TOOL_RESULT_MARKER):
+    for mk in (LEAK_MARKER, LEAK_MARKER_ALT, TOOL_RESULT_MARKER) + _extra:
         for n in range(min(len(tail), len(mk) - 1), 0, -1):
             if tail.endswith(mk[:n]):
                 return t[:-n], t[-n:]
@@ -5322,7 +5445,8 @@ def _marker_starts_at(text):
     t = text or ""
     if not t:
         return True
-    for mk in (LEAK_MARKER, LEAK_MARKER_ALT, TOOL_RESULT_MARKER):
+    for mk in (LEAK_MARKER, LEAK_MARKER_ALT, TOOL_RESULT_MARKER) + (
+            (AGENT_CALL_MARKER,) if AGENT_ECHO_RECOVER else ()):
         if t.startswith(mk):
             return True
         if len(t) < len(mk) and mk.startswith(t):
@@ -5439,9 +5563,83 @@ def _tool_echo_prefix_hold(text):
     return rest[0] in "{[\"<"
 
 
-def _echo_hold_candidate(text):
-    """统一暂存判定：仍可能是 #8 数组回声或 #11 工具结果回声？"""
-    return _still_leak_candidate(text) or _tool_echo_prefix_hold(text)
+# agent-v3 回声块之后的残余：历史块的方括号收尾 + DSML/Anthropic 闭合标签。
+# 只认协议标签（invoke/calls/function_calls/parameter）：模型边复述边继续写的正文
+# 可能以任何标签开头（如 "</div>"），那些必须原样还给调用方。
+_AGENT_CALL_CLOSE_LEAD_RE = re.compile(
+    r"^\s*(?:\]|</\s*" + _AGENT_DSML_PREFIX
+    + r"(?:invoke|calls|function_calls|parameter)\s*>)\s*",
+    re.IGNORECASE)
+
+
+def _agent_call_tail(text):
+    """切出回声块之后的残余正文（剥掉收尾标签与历史块的方括号）。
+
+    块尾可能是 `]`、`</invoke>`、`</｜｜DSML｜｜ calls>`，也可能交替出现；
+    只剥**开头连续**的收尾标记，剥完剩下的一律当正文还给调用方。
+    """
+    t = text or ""
+    prev = None
+    while prev != t:
+        prev = t
+        t = _AGENT_CALL_CLOSE_LEAD_RE.sub("", t)
+        t = _strip_dsml_close_tail(t)
+    return t
+
+
+def _agent_call_prefix_hold(text, allowed_names=None):
+    """流式 hold-back：这段缓冲仍可能是 agent-v3 历史回声吗？
+
+    与 #8/#11 不同，这种形态的参数体是**自由文本**（模型混入的 <parameter>
+    体），没有「JSON 前缀是否合法」可依。判据只有一条：开头是标记（或其真
+    前缀）且能切出工具名，就继续压住，整块交给流末 `parse_agent_call_echo`
+    统一裁决。
+
+    收尾后**不能**放行：放行就是把回声当正文发给客户端，正是要消除的泄漏。
+    压住的代价只是延迟，由 _HOLD_MAX_CHARS / _HOLD_MAX_FRAMES 兜底防失控。
+    """
+    # 未声明 tools 时不压住：压住却不会恢复，等于把正文延迟 32KB 后照样漏。
+    if not AGENT_ECHO_RECOVER or not allowed_names:
+        return False
+    t = (text or "").lstrip()
+    if not t:
+        return True
+    if AGENT_CALL_MARKER.startswith(t):
+        return True                 # 标记本身还没打完
+    if not t.startswith(AGENT_CALL_MARKER):
+        return False                # 不是这种形态 -> 证伪，立即放行
+    # 工具名切不出来（如散文里的 "[Assistant called tool <name>"）-> 证伪
+    return _AGENT_CALL_HEAD_RE.match(t.strip()) is not None
+
+
+def _agent_call_droppable(text, allowed_names=None):
+    """agent-v3 回声但参数体截断：吞掉整段，不把协议文本透传给终端用户。
+
+    与 issue #9 同一取舍：截断的回声既还原不成可执行调用，也不该显示给用户。
+    守卫：以标记开头、工具名已声明、且参数体确实已经开始却解析失败。
+    """
+    if not AGENT_ECHO_RECOVER or not text or not allowed_names:
+        return False
+    t = text.strip()
+    pos = t.rfind(AGENT_CALL_MARKER)
+    if pos < 0:
+        return False
+    t = t[pos:]
+    m = _AGENT_CALL_HEAD_RE.match(t)
+    if not m or m.group(1) not in allowed_names:
+        return False
+    rest = m.group(2).strip()
+    if "with arguments:" in rest:
+        return True
+    return bool(re.search(r"<\s*" + _AGENT_DSML_PREFIX
+                          + r"(?:parameter|param|arg|argument)\b",
+                          rest, re.IGNORECASE))
+
+
+def _echo_hold_candidate(text, allowed_names=None):
+    """统一暂存判定：仍可能是 #8 数组回声、#11 工具结果回声或 agent-v3 回声？"""
+    return (_still_leak_candidate(text) or _tool_echo_prefix_hold(text)
+            or _agent_call_prefix_hold(text, allowed_names))
 
 
 def _leak_chunk_frame(meta, delta, finish_reason=None):
@@ -5637,7 +5835,7 @@ def _recover_leaked_tool_calls_inner(frames, allowed_names=None):
             _stripped = _strip_dsml_close_tail(hold)
             if _stripped != hold and _still_leak_candidate(_stripped):
                 hold = _stripped
-            if _echo_hold_candidate(hold):
+            if _echo_hold_candidate(hold, allowed_names):
                 # issue #16 兜底：超限即 fail-open 放行（内存 + 首字延迟）。
                 if len(hold) > _HOLD_MAX_CHARS \
                         or hold_frames > _HOLD_MAX_FRAMES:
@@ -5681,7 +5879,9 @@ def _recover_leaked_tool_calls_inner(frames, allowed_names=None):
                 finished = (_frame_without_content(payload), fin)
             continue
         if fin and not piece:
-            finished = (payload, fin)
+            # 没有暂存块时收尾帧无需改写 finish_reason，直接透传：推迟到流末
+            # 会让它排到后面的 usage 帧之后，违反「finish 再 usage」的出口契约。
+            yield raw
             continue
         if piece:
             # issue #16-B1：散文与 marker 落在同一帧时，_leak_prefix_hold
@@ -5699,7 +5899,8 @@ def _recover_leaked_tool_calls_inner(frames, allowed_names=None):
                     # 去掉 content，否则同一段内容会被发两次（issue #16）。
                     finished = (_frame_without_content(payload), fin)
                 continue
-            if _leak_prefix_hold(piece) or _tool_echo_prefix_hold(piece):
+            if (_leak_prefix_hold(piece) or _tool_echo_prefix_hold(piece)
+                    or _agent_call_prefix_hold(piece, allowed_names)):
                 hold = piece
                 hold_frames = 1
                 if fin:
@@ -5716,6 +5917,13 @@ def _recover_leaked_tool_calls_inner(frames, allowed_names=None):
 
     if hold is not None:
         calls, clean = parse_leaked_tool_calls(hold, allowed_names)
+        if calls is None:
+            # agent-v3 通道的历史回声（写入侧见 trae_agent_v3.flatten_messages）
+            calls, clean = parse_agent_call_echo(hold, allowed_names)
+            if calls:
+                log("recovered agent-v3 history echo as %d tool call(s) "
+                    "(%d chars, stream)" % (len(calls), len(hold)),
+                    level="INFO", tag="chat")
         if calls:
             recovered = True
             for i, call in enumerate(calls):
@@ -5750,6 +5958,10 @@ def _recover_leaked_tool_calls_inner(frames, allowed_names=None):
             # 未闭合的截断块）——吞掉，不还原（需 tool_call_id 配对）。
             log("dropped leaked tool-result echo (%d chars) — issue #11"
                 % len(hold), level="WARN", tag="chat")
+        elif _agent_call_droppable(hold, allowed_names):
+            # agent-v3 回声但参数体截断：同样吞掉，不把协议文本交给用户。
+            log("dropped truncated agent-v3 history echo (%d chars)" % len(hold),
+                level="WARN", tag="chat")
         else:
             # issue #49 方向 C：认不出但**看起来就是协议回声**的，必须留痕。
             _log_unrecovered_leak(hold, "stream")
@@ -8806,6 +9018,15 @@ def aggregate_stream(resp, model, resp_id=None, holder=None, allowed_names=None)
         _echo_src = _block16 or ""
         if _echo_src:
             _rec, _clean = parse_leaked_tool_calls(_echo_src, allowed_names)
+            if _rec is None:
+                # agent-v3 通道的历史回声：网关把历史工具调用写成
+                # "[Assistant called tool <name> ...]"，模型复述时走的不是 #8 的
+                # 数组形态，这里补一条同语义回读（聚合出口）。
+                _rec, _clean = parse_agent_call_echo(_echo_src, allowed_names)
+                if _rec:
+                    log("recovered agent-v3 history echo as %d tool call(s) "
+                        "(%d chars, aggregate)" % (len(_rec), len(_echo_src)),
+                        level="INFO", tag="chat")
             if _rec:
                 message["content"] = _head16 + (_clean or "")
                 tool_calls_map = {i: c for i, c in enumerate(_rec)}
@@ -8826,6 +9047,11 @@ def aggregate_stream(resp, model, resp_id=None, holder=None, allowed_names=None)
             elif _tool_echo_droppable(_echo_src, allowed_names):
                 # issue #11：工具结果回声块同样不还原、不透传。
                 log("dropped leaked tool-result echo (%d chars) — issue #11"
+                    % len(_echo_src), level="WARN", tag="chat")
+                message["content"] = _head16
+            elif _agent_call_droppable(_echo_src, allowed_names):
+                # agent-v3 回声但参数体截断：不还原、也不透传协议文本。
+                log("dropped truncated agent-v3 history echo (%d chars)"
                     % len(_echo_src), level="WARN", tag="chat")
                 message["content"] = _head16
             else:
@@ -9674,11 +9900,21 @@ def stream_responses_events(inner_lines, model, holder):
         dropped_leak = False
         dropped_tool_echo = False
         dropped_bad_args = False
+        dropped_agent_echo = False
         # issue #16-B1：散文已先发出时 any(text_parts) 为真，但缓冲本身若以
         # 标记开头（切分后剩下的回声块）仍必须走回读/吞掉判定，否则会漏。
         if not any(text_parts) or _marker_starts_at(text_buffer):
             leak_calls, leak_clean = parse_leaked_tool_calls(
                 text_buffer, holder.get("allowed_names"))
+            if leak_calls is None:
+                # agent-v3 通道的历史回声（Responses 出口）。
+                leak_calls, leak_clean = parse_agent_call_echo(
+                    text_buffer, holder.get("allowed_names"))
+                if leak_calls:
+                    log("recovered agent-v3 history echo as %d tool call(s) "
+                        "(%d chars, responses)" % (len(leak_calls),
+                                                   len(text_buffer)),
+                        level="INFO", tag="chat")
             # issue #37（fail-closed）**先于 #9/#11**：坏参数块的外层数组完整
             # 合法，带 DSML/围栏残片时会被 _leaked_partial_droppable 误判成
             # 「截断」并静默吞掉（正常完成）——那既不是失败也不是恢复。
@@ -9691,6 +9927,9 @@ def stream_responses_events(inner_lines, model, holder):
             elif leak_calls is None and _tool_echo_droppable(
                     text_buffer, holder.get("allowed_names")):
                 dropped_tool_echo = True
+            elif leak_calls is None and _agent_call_droppable(
+                    text_buffer, holder.get("allowed_names")):
+                dropped_agent_echo = True
         if leak_calls:
             dsml_tool_calls.extend(
                 {"id": c.get("id"),
@@ -9706,6 +9945,11 @@ def stream_responses_events(inner_lines, model, holder):
         elif dropped_tool_echo:
             # issue #11：工具结果回声块 -> 同样吞掉，不走 DSML 回退。
             log("dropped leaked tool-result echo (%d chars) — issue #11"
+                % len(text_buffer), level="WARN", tag="chat")
+            calls_rem, clean_rem = None, None
+        elif dropped_agent_echo:
+            # agent-v3 回声但参数体截断：吞掉，不把协议文本交给客户端。
+            log("dropped truncated agent-v3 history echo (%d chars)"
                 % len(text_buffer), level="WARN", tag="chat")
             calls_rem, clean_rem = None, None
         elif dropped_bad_args:
@@ -11528,7 +11772,14 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 self._sse_begin()
                 begun = True
-                for frame in sse_with_heartbeat(_chained(), self._sse_write):
+                # 出口必须与 Anthropic / Responses 两条链路一致地套上回读：
+                # agent-v3 通道的历史就是网关自己写出的文本格式，模型复述时
+                # 只有这一层能把正文还原成结构化 tool_calls。
+                for frame in sse_with_heartbeat(
+                        recover_leaked_tool_calls(
+                            _chained(),
+                            allowed_names=_tool_names_from_payload(payload)),
+                        self._sse_write):
                     self._sse_write(frame)
                 self._sse_write(b"data: [DONE]\n\n")
                 _account_usage()
