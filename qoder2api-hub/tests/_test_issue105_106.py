@@ -113,4 +113,21 @@ check("POST /settings/model-context 需面板鉴权",
 check("面板模型库有上下文下拉",
       "saveModelContext" in _dash and "ctx-select" in _dash)
 
+print("[#106] /v1/models 反映已选档位")
+_orig_dir2 = P.ACCOUNTS_DIR
+P.ACCOUNTS_DIR = _sd
+_entry_meta = dict(_meta, max_input_tokens=180000)
+ST.set_model_context(_sd, "dfmodel", "1M")
+_e1 = P.model_entry("dfmodel", _entry_meta)
+check("context_length 抬到 1M",
+      _e1.get("context_length") == 1000000, _e1.get("context_length"))
+check("标记 context_window_selected",
+      _e1.get("context_window_selected") == "1M",
+      _e1.get("context_window_selected"))
+ST.set_model_context(_sd, "dfmodel", "")
+_e2 = P.model_entry("dfmodel", _entry_meta)
+check("清除后回落官方默认",
+      _e2.get("context_length") == 180000, _e2.get("context_length"))
+P.ACCOUNTS_DIR = _orig_dir2
+
 finish()

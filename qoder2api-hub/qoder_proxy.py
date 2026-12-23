@@ -3506,6 +3506,22 @@ def model_entry(mid, meta, realm=None):
         item["context_windows"] = windows
         item["context_window_labels"] = labels
         item["context_window_default"] = default_label
+    # 上下文档位覆盖（issue #106 续）：设置里选定的档位必须反映在 /v1/models。
+    # 只改出站请求体时，客户端（pi 等）仍按官方默认窗口规划压缩阈值，看到的
+    # 窗口永远偏小；这里与 trae 侧 model_entry 的 context_window_selected 对齐。
+    ctx_table = {}
+    try:
+        ctx_table = qoder_settings.model_context(ACCOUNTS_DIR)
+    except Exception:
+        ctx_table = {}
+    selected_label = ctx_table.get(mid) or ctx_table.get(display_name) or ""
+    selected_ctx = (_context_token_count(selected_label, meta)
+                    if selected_label else None)
+    if selected_ctx:
+        item["context_length"] = selected_ctx
+        item["max_input_tokens"] = selected_ctx
+        item["context_window_selected"] = str(selected_label)
+        item["context_window_override"] = selected_ctx
     # 最大输出：官方（catalog/动态接口）均无此字段——不输出、不展示（用户
     # 已确认不再测量该值）。
     max_out = meta.get("maxOutputTokens") or meta.get("max_output_tokens")
