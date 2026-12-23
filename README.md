@@ -68,6 +68,7 @@ curl http://127.0.0.1:18787/v1/chat/completions \
 - `provider`：所属提供者 ID
 - `reasoning`、`reasoning_efforts`、`reasoning_can_disable`、`context_length` 等公开元数据
 - `owned_by`：统一为 `ai-gateway-hub`
+- `context_window_selected` / `context_window_override`：面板为该模型选定的上下文档位（trae / qoder 内核的 `model_context`）。设置后 `context_length` 与 `max_input_tokens` 取**已选档位**而不是上游默认窗口；未设置则不输出这两个字段。
 
 同名模型属于不同提供者时分别列出，不跨来源合并；不返回端口、进程、路径或密钥。
 
