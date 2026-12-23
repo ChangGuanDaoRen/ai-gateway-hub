@@ -7618,20 +7618,134 @@ def iter_trae_events(resp):
             yield (event or "message", payload)
 
 
-def estimate_context_tokens(content):
-    """Rough token estimate for a request payload (never an upstream tokenizer).
+# 本地预算估算常量：图片不能按 Base64 字符长度算 token；agent-v3 的历史图片
+# 只会被替换成短占位符，当前轮图片才真正上传。每条消息/工具给一点结构开销，
+# 避免极短请求被估算成 0。
+_IMAGE_TOKEN_ESTIMATE = 2048
+_HISTORICAL_IMAGE_TOKEN_ESTIMATE = 16
+_MESSAGE_TOKEN_ESTIMATE = 4
+_IMAGE_PART_TYPES = frozenset(("image", "image_url", "input_image"))
 
-    The configured budget is in tokens, so counting UTF-8 bytes made the guard
-    about 5x too strict for Chinese (3 bytes per character, ~0.6 token per
-    character). CJK characters are counted at 0.6 token and everything else at
-    0.3 token, which stays conservative for both scripts.
-    """
-    text = json.dumps(content, ensure_ascii=False, separators=(",", ":"))
+
+def _context_text_units(text):
+    if not isinstance(text, str) or not text:
+        return 0.0
     cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
-    return int(cjk * 0.6 + (len(text) - cjk) * 0.3)
+    return cjk * 0.6 + (len(text) - cjk) * 0.3
 
 
-def enforce_model_context(payload, model, realm):
+def _context_is_image_part(part):
+    if not isinstance(part, dict):
+        return False
+    ptype = str(part.get("type") or "").lower()
+    return ptype in _IMAGE_PART_TYPES or "image_url" in part
+
+
+def _context_add_content_units(content, *, role, current, mode, stats):
+    if isinstance(content, str):
+        stats["units"] += _context_text_units(content)
+        return
+    if isinstance(content, dict):
+        content = [content]
+    if not isinstance(content, list):
+        return
+    for part in content:
+        if isinstance(part, str):
+            stats["units"] += _context_text_units(part)
+            continue
+        if not isinstance(part, dict):
+            continue
+        if _context_is_image_part(part):
+            if mode == "agent_v3":
+                if role == "user" and current:
+                    stats["units"] += _IMAGE_TOKEN_ESTIMATE
+                else:
+                    stats["units"] += _HISTORICAL_IMAGE_TOKEN_ESTIMATE
+            else:
+                stats["units"] += _IMAGE_TOKEN_ESTIMATE
+            continue
+        ptype = str(part.get("type") or "").lower()
+        if ptype in ("thinking", "reasoning", "redacted_thinking"):
+            continue
+        value = part.get("text")
+        if isinstance(value, str):
+            stats["units"] += _context_text_units(value)
+
+
+def _context_agent_v3_turn_start(messages, mode):
+    """与 trae_agent_v3.flatten_messages 一致：最后的连续 user 段是当前轮。"""
+    if mode != "agent_v3" or not isinstance(messages, list) or not messages:
+        return len(messages) if isinstance(messages, list) else 0
+
+    def _role(msg):
+        return str(msg.get("role") or "user").strip().lower() if isinstance(msg, dict) else ""
+
+    if _role(messages[-1]) != "user":
+        return len(messages)
+    start = len(messages) - 1
+    while start > 0 and _role(messages[start - 1]) == "user":
+        start -= 1
+    return start
+
+
+def estimate_context_tokens(content, *, mode="raw"):
+    """估算请求真正会发送到上游的内容（不是上游 tokenizer）。
+
+    旧的实现直接把整个 payload 做 json.dumps 再按字符数估算；把图片 Base64、
+    reasoning_content、thinking 以及 JSON 键名/转义符全部当成文本 token，长会话
+    里会虚高数倍。这里按消息结构只取会进入上游的文本、工具名/参数和工具定义：
+    - 图片不读 data/URL 长度，按张数加固定预留；
+    - agent-v3 只把当前轮 user 图片算作上传图片，历史图片按占位符计；
+    - reasoning_content / thinking / details 等不会发送的字段直接忽略。
+    """
+    content = content if isinstance(content, dict) else {}
+    messages = content.get("messages")
+    if not isinstance(messages, list):
+        messages = []
+    turn_start = _context_agent_v3_turn_start(messages, mode)
+    stats = {"units": 0.0}
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "user").strip().lower()
+        stats["units"] += _MESSAGE_TOKEN_ESTIMATE
+        _context_add_content_units(
+            msg.get("content"), role=role,
+            current=(idx >= turn_start), mode=mode, stats=stats)
+        for tc in msg.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            stats["units"] += _context_text_units(str(fn.get("name") or tc.get("name") or ""))
+            args = fn.get("arguments")
+            if isinstance(args, str):
+                stats["units"] += _context_text_units(args)
+            elif isinstance(args, (dict, list)):
+                stats["units"] += _context_text_units(
+                    json.dumps(args, ensure_ascii=False, separators=(",", ":")))
+        for field in ("tool_call_id", "name"):
+            value = msg.get(field)
+            if isinstance(value, str):
+                stats["units"] += _context_text_units(value)
+    tools = content.get("tools")
+    if isinstance(tools, list):
+        for tool in tools:
+            if isinstance(tool, str):
+                stats["units"] += _context_text_units(tool)
+            elif isinstance(tool, dict):
+                stats["units"] += _MESSAGE_TOKEN_ESTIMATE
+                stats["units"] += _context_text_units(
+                    json.dumps(tool, ensure_ascii=False, separators=(",", ":")))
+    choice = content.get("tool_choice")
+    if isinstance(choice, str):
+        stats["units"] += _context_text_units(choice)
+    elif isinstance(choice, (dict, list)):
+        stats["units"] += _context_text_units(
+            json.dumps(choice, ensure_ascii=False, separators=(",", ":")))
+    return int(stats["units"])
+
+
+def enforce_model_context(payload, model, realm, mode="raw"):
     """Enforce an explicitly configured local estimated budget; never truncate history.
 
     This is not an upstream tokenizer or a way to unlock the provider's window;
@@ -7642,7 +7756,7 @@ def enforce_model_context(payload, model, realm):
     if not limit:
         return
     content = {key: payload[key] for key in ("messages", "tools", "tool_choice") if key in payload}
-    estimate = estimate_context_tokens(content)
+    estimate = estimate_context_tokens(content, mode=mode)
     reserve = estimate_request_tokens(payload)
     if estimate + reserve > limit:
         raise UpstreamStatus(400, "Configured local context budget exceeded: estimated %d tokens + output reserve %d > %d tokens. No messages were truncated; this estimate is not provider token usage." % (estimate, reserve, limit))
@@ -8385,9 +8499,10 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
     model_key = solo_model or trae_catalog.resolve_upstream_key(model, realm=realm)
     agent_v3 = bool(solo_model) and _agent_v3_enabled(model_key)
     if solo_model:
-        enforce_model_context(payload, model, realm)
+        context_mode = "agent_v3" if agent_v3 else "raw"
+        enforce_model_context(payload, model, realm, mode=context_mode)
         if model_key != model:
-            enforce_model_context(payload, model_key, realm)
+            enforce_model_context(payload, model_key, realm, mode=context_mode)
         if agent_v3:
             body_obj = None
             body_bytes = b""
@@ -11651,10 +11766,11 @@ class Handler(BaseHTTPRequestHandler):
         blocked = self._model_precheck(model, trae_realm(realm), aliases=aliases)
         if blocked:
             return self._error(getattr(self, "_precheck_status", 400), blocked, "invalid_request_error")
+        context_mode = "agent_v3" if _agent_v3_enabled(solo_key or model) else "raw"
         try:
-            enforce_model_context(payload, model, "cn")
+            enforce_model_context(payload, model, "cn", mode=context_mode)
             if solo_key and solo_key != model:
-                enforce_model_context(payload, solo_key, "cn")
+                enforce_model_context(payload, solo_key, "cn", mode=context_mode)
         except UpstreamStatus as exc:
             return self._error(exc.status, exc.detail, "invalid_request_error")
         session_key = extract_session_key(getattr(self, "headers", {}), payload)
