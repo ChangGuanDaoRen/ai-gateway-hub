@@ -1230,7 +1230,7 @@ class Account(object):
     持久化字段（写进 accounts/<uid>.json）：
       uid / realm / token / refresh_token / expired_at / refresh_expired_at /
       host / user_region / account / enabled / disabled_models / weight /
-      proxy / last_error / source / added_at / updated_at / last_ok_at /
+      note / proxy / last_error / source / added_at / updated_at / last_ok_at /
       last_error_at / cooldown_until / breaker_until / fails / usage /
       entitlement / usage_updated_at / token_release_at / extra
 
@@ -1287,6 +1287,8 @@ class Account(object):
             self.weight = 1.0
         if self.weight <= 0:
             self.weight = 1.0
+        # issue #69 备注：纯展示字段，随账号落盘。
+        self.note = str(data.get("note") or "")[:120]
 
         self.source = str(data.get("source") or "desktop")
         self.added_at = normalize_epoch(data.get("added_at") or data.get("addedAt")) \
@@ -1342,6 +1344,7 @@ class Account(object):
             "checkin_when_disabled": bool(self.checkin_when_disabled),
             "disabled_models": list(self.disabled_models),
             "weight": self.weight,
+            "note": self.note,
             "proxy": self.proxy_own,
             "last_error": self.last_error,
             "source": self.source,
@@ -1556,6 +1559,8 @@ class Account(object):
             return self.plan
         if key == "enabled":
             return self.enabled
+        if key == "note":
+            return self.note
         if key == "weight":
             return self.weight
         if key == "userRegion":
@@ -2049,6 +2054,7 @@ class Account(object):
             "checkinWhenDisabled": bool(self.checkin_when_disabled),
             "status": self.status(now=now),
             "weight": self.weight,
+            "note": self.note,
             "disabledModels": list(self.disabled_models),
             "token": token_info,
             "refreshToken": refresh_info,

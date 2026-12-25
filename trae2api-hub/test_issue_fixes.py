@@ -600,5 +600,41 @@ class Issue39StickyConversationTests(unittest.TestCase):
             self.assertNotEqual(captured["session_scope"], "s1")
 
 
+class Issue69AccountNoteTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_note_persists_through_account_save_and_pool_load(self):
+        acc = A.Account({"uid": "fixture-note-persist", "realm": "cn",
+                         "token": "fixture-token"}, directory=self.tmp.name)
+        acc.note = "huawei-cloud-1"
+        path = acc.save()
+        with open(path, encoding="utf-8") as fh:
+            saved = json.load(fh)
+        self.assertEqual(saved.get("note"), "huawei-cloud-1")
+        reloaded = A.Account(saved, path=path, directory=self.tmp.name)
+        self.assertEqual(reloaded.note, "huawei-cloud-1")
+        self.assertEqual(reloaded.get("note"), "huawei-cloud-1")
+        self.assertEqual(reloaded["note"], "huawei-cloud-1")
+        self.assertEqual(reloaded.to_mapping().get("note"), "huawei-cloud-1")
+        self.assertEqual(reloaded.public().get("note"), "huawei-cloud-1")
+        pool = A.AccountPool(directory=self.tmp.name, log=lambda *a, **k: None)
+        self.assertEqual(len(pool.load()), 1)
+        self.assertEqual(pool.get("fixture-note-persist").note, "huawei-cloud-1")
+        self.assertEqual(pool.list_public()[0].get("note"), "huawei-cloud-1")
+
+    def test_note_defaults_empty_and_is_capped_at_120_chars(self):
+        missing = A.Account({"uid": "fixture-note-empty", "realm": "cn",
+                             "token": "t"}, directory=self.tmp.name)
+        self.assertEqual(missing.note, "")
+        self.assertEqual(missing.public().get("note"), "")
+        long_note = A.Account({"uid": "fixture-note-long", "realm": "cn",
+                               "token": "t", "note": "x" * 200},
+                              directory=self.tmp.name)
+        self.assertEqual(long_note.note, "x" * 120)
+        self.assertEqual(long_note.get("note"), "x" * 120)
+
+
 if __name__ == "__main__":
     unittest.main()
