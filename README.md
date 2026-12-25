@@ -137,6 +137,19 @@ curl http://127.0.0.1:18787/v1/chat/completions \
 
 不会把「部分停止失败」当成正常退出。
 
+## 排障经验
+
+### Trae 反代报4011「账号限流」但官方桌面版正常（2026-12-25）
+
+- **现象**：网关的Trae反代返回4011或面板显示账号限流，但同一账号在官方Trae CN桌面版可正常对话。
+- **根因**：2026-12-21起旧SOLO接口`POST https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat`对普通请求一律返回`HTTP 403 {"code":4011,"message":"access_rejected [U002]"}`，与账号、模型、请求头形态无关；官方桌面版改用`POST https://api5-normal.mchost.guru/api/agent/v3/create_agent_task`（`agent_type=solo_agent`、AES-256-GCM加密），同一账号正常。网关此前把上游4011统一映射为429并冷却账号，因此面板误显示「账号限流」。
+- **处理**：`trae2api-hub/trae_proxy.py`的`_agent_v3_enabled()`让除v5专用模型外的全部CN SOLO模型默认走agent-v3 `create_agent_task`；v5模型继续走`/api/agent/v5/generate`；旧`llm_utils_chat`仅在`TRAE_AGENT_V3_DISABLE=1`时保留为降级路径。
+- **排查要点**：
+  - 先看上游`message`：`access_rejected [U002]`是旧端点访问被拒，不是余额或频率限流；会话卡死的4011通常只影响某个`conversation_id`，换会话id即可恢复。
+  - 旧端点即使把UA、IDE版本、设备品牌换成桌面版取值，或补齐`conversation_id`、`config_source`等字段，仍返回4011；改发加密体则返回`400 base64 decode failed`。
+  - 新链路下出现`4044 这条消息的文字太长`是单条消息或上下文超长，不是账号限流。
+- **相关记录**：`trae2api-hub/README.md`、`trae2api-hub/CHANGELOG.md`（1.14.2）；社区同类记录见npm包`@magpie-community/opencode-trae-auth`。
+
 ## 目录结构
 
 ```text
