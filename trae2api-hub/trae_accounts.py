@@ -1962,9 +1962,9 @@ class AccountPool(object):
         self.ledger_reader = None   # 可注入：reader(uid, model) -> 当日 tokens
         try:
             self.max_inflight = int(max_inflight if max_inflight is not None
-                                    else (os.environ.get("TRAE_MAX_INFLIGHT") or 2))
+                                    else (os.environ.get("TRAE_MAX_INFLIGHT") or 3))
         except (TypeError, ValueError):
-            self.max_inflight = 2
+            self.max_inflight = 3
         if self.max_inflight < 0:
             self.max_inflight = 0
         _ACTIVE_POOL = self

@@ -8,7 +8,7 @@
      expiresAt / expiresIn / error / key / accountsInFile。
   3. 显式 path 导入**只**导入该文件（另一区不受影响）。
   4. import 结果 dict 可 JSON 消费，且 accounts 只含本次涉及的行（不是全池）。
-  5. TRAE_MAX_INFLIGHT 默认 2，环境变量可覆盖。
+  5. TRAE_MAX_INFLIGHT 默认 3，环境变量可覆盖。
   6. 全程只读 temp fixtures，不触碰真实用户凭证。
 
 运行：python test_issue_desktop.py        （或 python -m unittest test_issue_desktop -v）
@@ -374,7 +374,7 @@ class DesktopContractTest(unittest.TestCase):
     def test_max_inflight_default_and_env_override(self):
         pool = accounts.AccountPool(self.accounts_dir,
                                     log=lambda *a, **k: None)
-        self.assertEqual(pool.max_inflight, 2)
+        self.assertEqual(pool.max_inflight, 3)
         with mock.patch.dict(os.environ, {"TRAE_MAX_INFLIGHT": "5"}, clear=False):
             pool = accounts.AccountPool(self.accounts_dir,
                                         log=lambda *a, **k: None)
@@ -386,11 +386,11 @@ class DesktopContractTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"TRAE_MAX_INFLIGHT": "bad"}, clear=False):
             pool = accounts.AccountPool(self.accounts_dir,
                                         log=lambda *a, **k: None)
-            self.assertEqual(pool.max_inflight, 2)
+            self.assertEqual(pool.max_inflight, 3)
         explicit = accounts.AccountPool(self.accounts_dir,
                                         log=lambda *a, **k: None,
-                                        max_inflight=3)
-        self.assertEqual(explicit.max_inflight, 3)
+                                        max_inflight=4)
+        self.assertEqual(explicit.max_inflight, 4)
 
     # -- 6. 不碰真实凭证 ---------------------------------------------------
     def test_scan_never_leaves_fixture(self):
