@@ -15,6 +15,7 @@ Trae 请求头会携带 X-Machine-Id / X-Device-Id / X-Device-Type 等设备字�
 import functools
 import hashlib
 import os
+import re
 import time
 
 
@@ -281,20 +282,27 @@ def trae_device_id(uid: str) -> str:
     return str(10 ** 18 + digest % (9 * 10 ** 18))
 
 
-def trae_data_device_id(uid: str, candidate: str = "") -> str:
-    """数据面 X-Device-Id：纯数字且不超过 15 位。
+def cn_chat_device(uid: str, device_id: str = "", machine_id: str = "") -> tuple:
+    """Issue #37: Trae CN chat device shape — 15 digits + 64 hex.
 
-    实测上游对 16 位及以上的纯数字、含字母的设备号会返回 4011（伪装成限流），
-    与账号额度无关；15 位及以内的纯数字可正常出字。登录流程里的 device_id
-    仍是 16 位（登录协议要求），这里只在出站请求头做稳定归一化：
-    candidate 已符合形态就沿用，否则由 uid 稳定派生 15 位纯数字。
+    Stable per account; an old 16/19-digit or UUID device is hashed into a
+    15-digit id, and a non-64-hex machine id into sha256 hex (same derivation
+    as the current official-client compatible plugins).  Returns (device, machine).
     """
-    raw = str(candidate or "").strip()
-    if raw.isdigit() and 1 <= len(raw) <= 15:
-        return raw
-    seed = "trae-data-device:%s" % (str(uid or "").strip() or "anonymous")
-    digest = int(hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24], 16)
-    return str(10 ** 14 + digest % (9 * 10 ** 14))
+    raw_dev = str(device_id or "").strip()
+    uid_s = str(uid or "").strip()
+    if not re.fullmatch(r"\d{15}", raw_dev):
+        digest = hashlib.sha256(
+            ("trae-cn-device\0%s\0%s" % (raw_dev, uid_s)).encode("utf-8")).hexdigest()
+        number = int(digest[:30], 16)
+        raw_dev = str(100000000000000 + number % 900000000000000)
+    raw_mid = str(machine_id or "").strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", raw_mid):
+        raw_mid = hashlib.sha256(
+            ("trae-cn-machine\0%s\0%s" % (raw_mid, uid_s)).encode("utf-8")).hexdigest()
+    else:
+        raw_mid = raw_mid.lower()
+    return raw_dev, raw_mid
 
 
 @functools.lru_cache(maxsize=1)

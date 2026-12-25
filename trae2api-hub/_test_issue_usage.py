@@ -328,7 +328,7 @@ import inspect as _inspect              # noqa: E402
 import threading as _threading          # noqa: E402
 import urllib.request as _urlreq        # noqa: E402
 
-_solo_src = _inspect.getsource(P.Handler._handle_agent_solo)
+_solo_src = _inspect.getsource(P.Handler._handle_agent_solo) + "\n" + _inspect.getsource(P.Handler._handle_agent_solo_attempt)
 check("9 SOLO 已接线 record_usage", "record_usage(" in _solo_src, "未接线")
 
 _orig_banned = P.is_model_banned
@@ -359,7 +359,7 @@ _orig_solo = getattr(P, "trae_solo_chat", None)
 
 # ---- 9) 成功：usage=None ----
 reset()
-P.trae_solo_chat = lambda account, payload: {
+P.trae_solo_chat = lambda account, payload, **kwargs: {
     "content": "solo-ok", "reasoning": "", "tool_calls": [],
     "finish_reason": "stop", "usage": None,      # 关键：上游没给 usage
 }
@@ -391,7 +391,7 @@ check("9 SOLO token 记 0（未知）",
 
 # ---- 10) 失败：上游抛错 ----
 reset()
-def _boom(account, payload):
+def _boom(account, payload, **kwargs):
     raise RuntimeError("solo upstream down")
 P.trae_solo_chat = _boom
 base, httpd, th = _serve()

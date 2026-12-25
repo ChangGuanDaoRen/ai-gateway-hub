@@ -9,7 +9,7 @@
 | #2 OAuth 添加账号崩溃 | 不再读取不存在的 state；不支持的设备授权返回 HTTP 501 结构化 JSON；添加账号主入口使用桌面扫描、JSON 或 refreshToken，不再轮询不可用授权流程。 |
 | #4 shell 执行权限 | 5 个受版本控制的 .sh 在 Git 索引中统一为 100755；保留 LF；Docker 对全部根目录 .sh 补执行位，新增运行资源完整性检查。 |
 | #5 导入断连、macOS 扫描为空、扫描结果不显示 | 桌面路径解析支持 Windows/macOS/Linux；保留 APPDATA 注入；显式 path 仅导入指定文件；扫描结果提供 valid/path/kind 等前端字段；桌面导入统一 dict 报告；JSON 导入消费整数计数/errors，不再对整数调用 len。 |
-| #6 用量、上下文与运行参数 | usage 缺失仍记录请求且标注未知；补齐 SOLO 成功/失败记账；缓存未知不伪造 0% 命中；统计路径统一；上下文保存/读取/清除、模型列表回显与本地预算准入生效；补齐模型列表路由别名；每号并发默认 3；后台签到错峰与调度时间抖动可配置。 |
+| #6 用量、上下文与运行参数 | usage 缺失仍记录请求且标注未知；补齐 SOLO 成功/失败记账；缓存未知不伪造 0% 命中；统计路径统一；上下文保存/读取/清除、模型列表回显与本地预算准入生效；补齐模型列表路由别名；每号并发默认 2；后台签到错峰与调度时间抖动可配置。 |
 
 ### 账号导入接口
 
@@ -27,7 +27,7 @@ POST /settings/model-context 接受 model、label、realm；空 label 清除覆�
 
 ### 并发与调度
 
-- TRAE_MAX_INFLIGHT：每号默认 3，可显式覆盖；0 保留不限的既有语义。
+- TRAE_MAX_INFLIGHT：每号默认 2，可显式覆盖；0 保留不限的既有语义。
 - 后台签到：TRAE_CHECKIN_INTERVAL_SECONDS=45、TRAE_CHECKIN_JITTER_SECONDS=75，默认等待 45~120 秒；保活/权益刷新不被签到长等待替代。
 - 调度窗口：09:00 / 21:00 加 0~25 分钟抖动，TRAE_SCHEDULE_JITTER_SECONDS 可覆盖；未到点窗口持久化，重启不重新掷骰。
 - 手动 HTTP 保持显式 gap 的历史短间隔，避免原同步接口因新增数分钟等待而超时。需要手动也错峰时使用 TRAE_MANUAL_CHECKIN_INTERVAL_SECONDS / TRAE_MANUAL_CHECKIN_JITTER_SECONDS；此时请求耗时会相应增长。

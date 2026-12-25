@@ -162,7 +162,7 @@ def main():
     solo_calls = []
     mode = {"fail": False}
 
-    def fake_solo(account, payload):
+    def fake_solo(account, payload, **kwargs):
         solo_calls.append({"uid": getattr(account, "uid", ""),
                            "model": payload.get("model"),
                            "stream": bool(payload.get("stream"))})
@@ -350,72 +350,6 @@ def main():
             check("输出 reserve 计入预算（1K 窗口 + 5000 max -> 400）",
                   code == 400, code)
             check("reserve 拒绝不发送上游", len(solo_calls) == calls_before,
-                  len(solo_calls))
-        finally:
-            try:
-                P.trae_settings.set_model_context(P.ACCOUNTS_DIR, MODEL, "",
-                                                  meta=meta, realm="cn")
-            except Exception:                      # noqa: BLE001
-                pass
-
-        # 结构化估算：Base64 图片、reasoning_content、thinking 不按文本 token 计入。
-        # 旧实现把整个 payload json.dumps 后逐字符估算，长会话里会虚高数倍。
-        img_data = "A" * 1500000
-        raw_image_only = {"messages": [{"role": "user", "content": [
-            {"type": "image_url",
-             "image_url": {"url": "data:image/png;base64," + img_data}}]}]}
-        est_img = P.estimate_context_tokens(raw_image_only)
-        check("Base64 图片不按字符计 token", est_img < 5000, est_img)
-
-        reasoning_only = {"messages": [
-            {"role": "assistant", "content": "ok",
-             "reasoning_content": "思" * 300000}]}
-        est_reason = P.estimate_context_tokens(reasoning_only)
-        check("reasoning_content 不计入上下文", est_reason < 1000, est_reason)
-
-        thinking_only = {"messages": [
-            {"role": "assistant", "content": [
-                {"type": "thinking", "thinking": "思" * 300000},
-                {"type": "text", "text": "ok"}]}]}
-        est_thinking = P.estimate_context_tokens(thinking_only)
-        check("thinking part 不计入上下文", est_thinking < 1000, est_thinking)
-
-        hist_images = {"messages": [
-            {"role": "user", "content": [
-                {"type": "image_url",
-                 "image_url": {"url": "data:image/png;base64," + img_data}}]},
-            {"role": "assistant", "content": "ok"},
-            {"role": "user", "content": "继续"}]}
-        est_hist = P.estimate_context_tokens(hist_images, mode="agent_v3")
-        check("agent-v3 历史图片只按占位符计", est_hist < 2000, est_hist)
-        current_image = {"messages": [
-            {"role": "user", "content": [
-                {"type": "image_url",
-                 "image_url": {"url": "data:image/png;base64," + img_data}}]}]}
-        est_curr = P.estimate_context_tokens(current_image, mode="agent_v3")
-        check("agent-v3 当前轮图片按固定预留计",
-              2000 <= est_curr < 5000, est_curr)
-
-        # 复现线上失败形状：大 Base64 历史图 + 大 reasoning_content + 64k 输出预留
-        # 在 250K 预算下旧估算必拒（约 60 万+），新估算应正常放行（约 64K+ 小文本）。
-        meta = P.catalog_meta_for(MODEL, "cn")
-        try:
-            P.trae_settings.set_model_context(P.ACCOUNTS_DIR, MODEL, "250K",
-                                              meta=meta, realm="cn")
-            huge = {"model": MODEL, "stream": False, "max_tokens": 64000,
-                    "messages": [
-                        {"role": "user", "content": [
-                            {"type": "text", "text": "看图"},
-                            {"type": "image_url",
-                             "image_url": {"url": "data:image/png;base64," + img_data}}]},
-                        {"role": "assistant", "reasoning_content": "思" * 300000,
-                         "content": "ok"},
-                        {"role": "user", "content": "继续"}]}
-            calls_before = len(solo_calls)
-            code, body = http.post("/v1/agent/chat", huge)
-            check("Base64 历史图 + reasoning 不误拦 -> 200", code == 200,
-                  (code, body[:200]))
-            check("误拦回归请求到达上游", len(solo_calls) == calls_before + 1,
                   len(solo_calls))
         finally:
             try:

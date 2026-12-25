@@ -14,10 +14,6 @@ from unittest import mock
 
 import trae_proxy as P
 
-# These fixtures pin the legacy llm_utils_chat SOLO transport; production now
-# prefers agent-v3 create_agent_task (covered separately).
-os.environ["TRAE_AGENT_V3_DISABLE"] = "1"
-
 
 AGENT = "solo_agent_remote"
 WORK = "solo_work_lite"
@@ -90,16 +86,19 @@ class _TransportFixture:
 
 class SoloTransport(_TransportFixture, unittest.TestCase):
     def test_catalog_groups_and_all_work_models(self):
-        self.assertEqual(P.SOLO_AGENT_ONLY, {SEED, QWEN})
+        # DeepSeek-V4.1-Flash-1214：官方只在 solo_agent / solo_agent_remote 下发，
+        # 因此也归 SOLO_AGENT_ONLY（走 solo_agent_remote）。
+        self.assertEqual(P.SOLO_AGENT_ONLY, {SEED, QWEN, "deepseek-v4.1-flash-1214"})
         canonical = set(P.SOLO_MODEL_ALIASES.values())
         cn_agent_keys = {m["key"] for m in P.trae_catalog.all_models("cn")
                          if "solo_agent" in m.get("groups", ())}
-        self.assertEqual(len(canonical), 20)
+        self.assertEqual(len(canonical), 21)
         self.assertEqual(canonical, cn_agent_keys)
         for key in canonical:
             with self.subTest(key=key):
                 self.assertIn(key, P.SOLO_AGENT_MODELS)
-                self.assertEqual(P.solo_function_for(key), AGENT if key in {SEED, QWEN} else WORK)
+                self.assertEqual(P.solo_function_for(key),
+                                 AGENT if key in {SEED, QWEN, "deepseek-v4.1-flash-1214"} else WORK)
         for alias, key in CASES:
             with self.subTest(alias=alias):
                 self.assertEqual(P._solo_agent_only_key(alias), key)
@@ -124,32 +123,23 @@ class SoloTransport(_TransportFixture, unittest.TestCase):
             P.trae_solo_chat(ACCOUNT, {"model": "Seed-Code", "messages": MESSAGES})
         self.assert_request(SEED, AGENT)
 
-    def test_device_id_header_is_stable_numeric_at_most_15_digits(self):
-        # 上游对 16 位及以上/含字母的 X-Device-Id 返回 4011（伪装成限流）。
-        account = SimpleNamespace(
-            realm="cn", uid="2899835133626436", token="fixture-token",
-            extra={"device_id": "6575784700193941", "machine_id": "fixture-machine"})
-        devices = []
-        for _ in range(2):
-            P.trae_solo_chat(account, {"model": "glm-5.3", "messages": MESSAGES})
-            headers = {k.lower(): v for k, v in self.requests[-1].header_items()}
-            devices.append(headers["x-device-id"])
-        self.assertEqual(len(set(devices)), 1)
-        self.assertTrue(devices[0].isdigit())
-        self.assertLessEqual(len(devices[0]), 15)
-        self.assertNotEqual(devices[0], "6575784700193941")
-
-    def test_auth_headers_device_id_normalized_at_most_15_digits(self):
-        # 签到等数据面请求（auth_headers）同样归一到 ≤15 位纯数字设备号。
-        import trae_client as C
-        account = {"uid": "2899835133626436", "token": "fixture-token",
-                   "device_id": "6575784700193941", "machine_id": "fixture-machine"}
-        headers = C.auth_headers(account, "cn")
-        self.assertEqual(headers["X-Device-Id"], "542172677391491")
-        self.assertLessEqual(len(headers["X-Device-Id"]), 15)
-        kept = C.auth_headers({"uid": "2899835133626436", "token": "t",
-                               "device_id": "123456789012345"}, "cn")
-        self.assertEqual(kept["X-Device-Id"], "123456789012345")
+    def test_1214_omits_config_name_and_routes_to_agent_remote(self):
+        """Legacy fallback path for 1214 (TRAE_AGENT_V3_DISABLE=1): no config_name."""
+        key = "deepseek-v4.1-flash-1214"
+        with mock.patch.dict(os.environ, {"TRAE_AGENT_V3_DISABLE": "1"}):
+            for alias in (key, "DeepSeek-V4.1-Flash-1214"):
+                with self.subTest(alias=alias):
+                    result = P.trae_solo_chat(ACCOUNT, {"model": alias, "messages": MESSAGES})
+                    req = self.requests[-1]
+                    body = json.loads(req.data)
+                    self.assertEqual(body["function"], AGENT)      # 走 solo_agent_remote
+                    self.assertEqual(body["model"], key)
+                    self.assertNotIn("config_name", body)          # 唯独它不能带
+                    self.assertEqual(result["model"], key)
+            # 对照：兄弟模型仍必须带 config_name
+            P.trae_solo_chat(ACCOUNT, {"model": "DeepSeek-V4.1-Flash", "messages": MESSAGES})
+            sibling = json.loads(self.requests[-1].data)
+            self.assertEqual(sibling["config_name"], "deepseek-v4.1-flash")
 
 
 class SoloHTTP(_TransportFixture, unittest.TestCase):
@@ -244,8 +234,15 @@ class SoloHTTP(_TransportFixture, unittest.TestCase):
         sid = "fixture-session"
         with mock.patch.object(P, "POOL", pool):
             self.entry["id"] = "fixture-key-a"
-            self.assertEqual(picked(chat, metadata="ignored"), first.uid)
-            self.assertEqual(picked(agent), second.uid)
+            # Same implicit conversation (first user message prefix) sticks to
+            # one account even without any explicit session id.
+            self.assertEqual(picked(chat), first.uid)
+            self.assertEqual(picked(agent), first.uid)
+            # A different conversation prefix still rotates to the next account.
+            self.assertEqual(picked(chat, messages=[{"role": "user", "content": "another topic"}]),
+                             second.uid)
+            # Explicit session ids keep precedence and are isolated per API key.
+            pool._weights.clear()
             self.assertEqual(picked(chat, headers={"X-Session-Id": sid}), first.uid)
             self.assertEqual(picked(agent, session_id=sid), first.uid)
             self.entry["id"] = "fixture-key-b"

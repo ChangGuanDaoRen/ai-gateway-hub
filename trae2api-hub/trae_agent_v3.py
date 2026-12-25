@@ -409,13 +409,11 @@ def _device_identity(account):
     uid = _uid_of(a)
     extra = a.get("extra") if isinstance(a.get("extra"), dict) else {}
     raw_dev = (a.get("device_id") or extra.get("device_id")
-               or os.environ.get("TRAE_DEVICE_ID") or fp.trae_device_id(uid)).strip()
-    # 数据面设备号归一化成 ≤15 位纯数字：16 位及以上/含字母会被上游当异常回 4011。
-    # 与旧 SOLO 通道 _open_solo_chat 的 trae_data_device_id 保持一致（8a3ae70）。
-    dev = (fp.trae_data_device_id(uid, raw_dev)
-           if hasattr(fp, "trae_data_device_id") else raw_dev)
-    mid = (a.get("machine_id") or extra.get("machine_id")
-           or os.environ.get("TRAE_MACHINE_ID") or fp.trae_machine_id(uid)).strip()
+               or os.environ.get("TRAE_DEVICE_ID") or "").strip()
+    raw_mid = (a.get("machine_id") or extra.get("machine_id")
+               or os.environ.get("TRAE_MACHINE_ID") or "").strip()
+    # Issue #37: CN chat device must be 15 digits + 64-hex machine id.
+    dev, mid = fp.cn_chat_device(uid, raw_dev, raw_mid)
     return uid, str(dev), str(mid)
 
 
@@ -669,10 +667,9 @@ def upload_image(account, data, mime, *, origin=None, timeout=60, opener=None):
     if cached:
         return cached
     base = _origin(account, origin)
-    request_opener = opener or (lambda request, timeout: traegress.open_url(
-        request, account=account, timeout=timeout))
     headers = build_headers(account, accept="application/json", json_body=True)
     filename = "%s.%s" % (uuid.uuid4(), _IMAGE_MIME_EXT[mime])
+    request_opener = opener or (lambda request, timeout: traegress.open_url(request, account=account, timeout=timeout))
     try:
         meta = _post_json(base + UPLOAD_URL_PATH,
                           {"targets": [filename], "biz_type": "image"},
@@ -1144,15 +1141,13 @@ def build_task_body(account, payload, model_key, *, effort=None, uploader=None,
         if not isinstance(image_id, str) or not image_id.strip():
             raise RuntimeError("image upload returned an empty image_id")
         image_ids.append(image_id.strip())
-    # The CN endpoint renders the current turn from
-    # render_context.variables.input, so the transcript must not be copied into
-    # query / user_input.query / user_input.messages / raw_input as well.
-    # A 200k-token conversation used to be sent ~5 times (4 MB -> 5.4 MB after
-    # encryption) and slow uplinks could not finish the upload before the
-    # connection or header timeouts fired.  Current-turn images still travel in
-    # user_input.messages; older images are text-only.
-    user_messages = [{"type": "image", "image_id": image_id}
-                     for image_id in image_ids]
+    # user_input text + only this turn's images; older images are text-only.
+    user_messages = [{"type": "text", "text_content": prompt}]
+    query_items = [{"type": "text", "data": {"content": prompt}}]
+    for image_id in image_ids:
+        user_messages.append({"type": "image", "image_id": image_id})
+        query_items.append({"type": "image", "data": {"image_id": image_id}})
+    query = json.dumps(query_items, ensure_ascii=False)
     tool_servers, tool_names, _ = _tool_specs(payload)
     system_prompt = system_prompt or ""
     raw_rules = []
@@ -1168,11 +1163,6 @@ def build_task_body(account, payload, model_key, *, effort=None, uploader=None,
         scope=session_scope)
     variables = _render_variables(uid, device_id, model_key, prompt,
                                   system_prompt, now=now)
-    # `input` carries the rendered prompt; `raw_input` was an identical copy.
-    variables["raw_input"] = ""
-    user_input = {"id": uuid.uuid4().hex[:24]}
-    if user_messages:
-        user_input["messages"] = user_messages
     body = {
         "agent_id": None,
         "tunnel_id": None,
@@ -1195,7 +1185,14 @@ def build_task_body(account, payload, model_key, *, effort=None, uploader=None,
         "session_type": "side_chat",
         "permission_profile_id": "auto_approval",
         "extra": {"auth_token": token, "user_scope": "marscode"},
-        "user_input": user_input,
+        # The current clients put the structured parts in user_input.query;
+        # older builds read a top-level query string.  Keep both copies.
+        "query": query,
+        "user_input": {
+            "id": uuid.uuid4().hex[:24],
+            "messages": user_messages,
+            "query": query,
+        },
         "history_id_list": [],
         "missing_history": None,
         "available_tool_list": [],
@@ -1243,8 +1240,8 @@ def open_task(account, body_bytes, *, timeout=180, origin=None, opener=None,
     url = _origin(account, origin) + TASK_PATH
     req = urllib.request.Request(url, data=enc["body"].encode("ascii"),
                                  headers=headers, method="POST")
-    return (opener or (lambda request, timeout: traegress.open_url(
-        request, account=account, timeout=timeout)))(req, timeout=timeout)
+    fn = opener or (lambda request, timeout: traegress.open_url(request, account=account, timeout=timeout))
+    return fn(req, timeout=timeout)
 
 
 # ---------------------------------------------------------------------------

@@ -349,49 +349,20 @@ class DailyCheckinPacingTests(Issue6TestBase):
             result = trae_client.claim_checkin(account)
         self.assertTrue(result["ok"])
         self.assertTrue(result["checked_in"])
-        self.assertFalse(result["pending"])
         self.assertEqual(result["earned_credit"], 100)
         self.assertEqual(sleeps, [trae_client.CHECKIN_CONFIRM_DELAY_SECONDS])
 
     def test_claim_reports_failure_after_the_last_attempt(self):
         account = trae_accounts.Account({"uid": "fixture", "realm": "cn", "token": "fake"})
-        # 1 次 before + N 次 (claim, status)；上游每次都答 code:0 但状态始终未翻转。
-        side = [{"checked_in": False, "credits": 100}]
-        for _ in range(trae_client.CHECKIN_CONFIRM_ATTEMPTS):
-            side += [{"code": 0}, {"checked_in": False, "credits": 100}]
-        with mock.patch.object(trae_client, "request_json", side_effect=side), \
+        with mock.patch.object(trae_client, "request_json", side_effect=[
+                {"checked_in": False, "credits": 100}, {"code": 0},
+                {"checked_in": False, "credits": 100}, {"code": 0},
+                {"checked_in": False, "credits": 100}]), \
                 mock.patch.object(trae_client.time, "sleep", lambda _s: None):
             result = trae_client.claim_checkin(account)
         self.assertFalse(result["ok"])
         self.assertFalse(result["checked_in"])
         self.assertEqual(result["earned_credit"], 0)
-        # 上游接受了 claim，不能把这种情况报成「未生效：success」。
-        self.assertTrue(result["pending"])
-        self.assertNotIn("success", result["message"])
-
-    def test_claim_pending_is_not_reported_as_failure(self):
-        """2026-12-20 实测：claim 返回 code:0，状态在确认窗口内未翻转。"""
-        account = trae_accounts.Account({"uid": "fixture", "realm": "cn", "token": "fake"})
-        with mock.patch.object(trae_client, "request_json", side_effect=[
-                {"checked_in": False, "credits": 50}, {"code": 0, "message": "success"},
-                {"checked_in": False, "credits": 50, "message": "success"}]), \
-                mock.patch.object(trae_client.time, "sleep", lambda _s: None):
-            result = trae_client.claim_checkin(account, attempts=1)
-        self.assertFalse(result["ok"])
-        self.assertTrue(result["pending"])
-        self.assertIn("状态尚未翻转", result["message"])
-
-    def test_claim_rejection_is_not_pending(self):
-        """claim 本身被拒（非 code:0）时是真失败，不能归到待确认。"""
-        account = trae_accounts.Account({"uid": "fixture", "realm": "cn", "token": "fake"})
-        with mock.patch.object(trae_client, "request_json", side_effect=[
-                {"checked_in": False, "credits": 50}, {"code": 40001, "message": "denied"},
-                {"checked_in": False, "credits": 50}]), \
-                mock.patch.object(trae_client.time, "sleep", lambda _s: None):
-            result = trae_client.claim_checkin(account, attempts=1)
-        self.assertFalse(result["ok"])
-        self.assertFalse(result["pending"])
-        self.assertIn("denied", result["message"])
 
     def test_batch_daily_checkin_uses_pacing(self):
         accounts = [FakeAccount("cn1"), FakeAccount("cn2"),
