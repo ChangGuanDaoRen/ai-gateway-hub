@@ -48,6 +48,7 @@ type uidBody struct {
 	UID     string `json:"uid"`
 	Account string `json:"account"`
 	Reason  string `json:"reason"`
+	Note    string `json:"note"`
 }
 
 func readUIDBody(r *http.Request) (uidBody, error) {
@@ -267,6 +268,21 @@ func (h *Handler) adminDisable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已禁用 " + body.UID})
+}
+
+// adminSetNote 设置账号备注（纯展示字段，持久化在状态文件）。
+func (h *Handler) adminSetNote(w http.ResponseWriter, r *http.Request) {
+	body, err := readUIDBody(r)
+	if err != nil || body.UID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "message": "uid required"})
+		return
+	}
+	note, ok := h.cfg.Pool.SetNote(body.UID, body.Note)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "message": "account not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "uid": body.UID, "note": note, "message": "备注已保存"})
 }
 
 func (h *Handler) adminClearCooldown(w http.ResponseWriter, r *http.Request) {

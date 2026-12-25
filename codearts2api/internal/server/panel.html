@@ -359,6 +359,7 @@ function render(data){
 
   const body = $("acctBody");
   const accounts = data.accounts || [];
+  window.ACCOUNTS = accounts;
   if (!accounts.length){
     body.innerHTML = `<tr><td colspan="9" class="empty">暂无账号。点击右上角 <b>授权登录</b> 添加，或服务器运行 <span class="mono">./login.sh</span></td></tr>`;
   } else {
@@ -369,6 +370,7 @@ function render(data){
         <td>
           <div><strong>${escapeHtml(a.nickname || "未命名")}</strong></div>
           <div class="mono muted" title="${escapeHtml(a.uid||"")}">${escapeHtml(shortUID(a.uid))}</div>
+          ${a.note ? `<div class="muted" style="font-size:12px;margin-top:2px" title="备注"><span style="color:var(--accent)">备注</span> ${escapeHtml(a.note)}</div>` : ""}
         </td>
         <td><strong class="mono" style="color:${creditColor(a.credits_remain, a.credits_total)}" title="${escapeAttr(breakdownText(a))}">${fmtCredits(a.credits_remain)}</strong>${a.credits_err?` <span class="badge ${a.credits_stale?'warn':'info'}" title="${escapeAttr(a.credits_err)}">${a.credits_stale?'旧数据':'未知'}</span>`:""}</td>
         <td><span class="mono muted">${fmtCredits(a.credits_used)} / ${fmtCredits(a.credits_total)}</span></td>
@@ -378,6 +380,7 @@ function render(data){
         <td>${statusBadge(a)}${a.err_count?` <span class="badge info">err ${a.err_count}</span>`:""}</td>
         <td><div class="muted">${escapeHtml(reason)}</div><div class="mono muted" style="font-size:11px">${escapeHtml(until)}</div></td>
         <td><div class="row-actions">
+          <button class="btn" data-act="note" data-uid="${escapeAttr(a.uid)}">备注</button>
           <button class="btn" data-act="credits" data-uid="${escapeAttr(a.uid)}">校验</button>
           <button class="btn" data-act="checkin" data-uid="${escapeAttr(a.uid)}">签到</button>
 
@@ -535,7 +538,15 @@ $("acctBody").addEventListener("click", async (e) => {
   const uid = btn.dataset.uid;
   btn.disabled = true;
   try {
-    if (act === "credits") await runAction("/admin/api/credits", {uid});
+    if (act === "note") {
+      const cur = ((window.ACCOUNTS || []).find(x => x.uid === uid) || {}).note || "";
+      const val = prompt("账号备注（仿 Trae，纯展示；留空清除）", cur);
+      if (val === null) return;
+      await api("/admin/api/accounts/note", {method:"POST", body: JSON.stringify({uid, note: val.trim()})});
+      await loadOverview();
+      toast("备注已保存");
+    }
+    else if (act === "credits") await runAction("/admin/api/credits", {uid});
     else if (act === "checkin") await runAction("/admin/api/checkin", {uid});
     else if (act === "enable") await runAction("/admin/api/accounts/enable", {uid});
     else if (act === "disable") await runAction("/admin/api/accounts/disable", {uid, reason:"manual disable from panel"});

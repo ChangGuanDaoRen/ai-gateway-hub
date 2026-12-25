@@ -14,6 +14,7 @@
 - 启动：双击 `start.cmd`（前台，关窗即停）；手动：`bin\codearts2api.exe -config config.json`。
 - 面板：`http://127.0.0.1:8805/`；登录时填 `config.json` 里的 `api_key`（本机 Key，不是华为云密码）。
 - 添加账号：面板右上角「OAuth 授权登录」按提示用华为云账号授权；也可以双击 `login.cmd`（等价 `bin\codearts2api-login.exe --auth-dir auths`，支持 `-print-only`）。
+- 账号备注：面板账号行的「备注」按钮可编辑，纯展示字段，持久化在 `data/state.json` 的 `note`。
 - 免费层：华为云码道 CodeArts 免费开通；新用户 4000 积分、学生认证 4000、每日登录 1000、限时福利模型每日免费 Tokens（具体活动以华为云官方为准；上游默认会自动领取每日签到/福利）。注意免费每日签到活动上游公告截止 2026-12-31。
 
 ## 数据位置

@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -31,6 +32,7 @@ type Account struct {
 	UID          string `json:"uid"`
 	UserName     string `json:"user_name"`
 	DefaultModel string `json:"default_model"`
+	Note         string `json:"note"` // 账号备注（纯展示，持久化在状态文件）
 
 	Auth   *auth.Auth       `json:"-"`
 	Client *upstream.Client `json:"-"`
@@ -248,6 +250,7 @@ func (p *Pool) List() []map[string]any {
 			"uid":                a.UID,
 			"nickname":           a.UserName,
 			"user_name":          a.UserName,
+			"note":               a.Note,
 			"default_model":      a.DefaultModel,
 			"credits":            int64(0), // 保留旧字段；累计领取额不再作为余额
 			"credits_total":      creditTotal(a.creditsStat),
@@ -463,6 +466,26 @@ func (p *Pool) Enable(name string) bool {
 		}
 	}
 	return false
+}
+
+// SetNote 设置账号备注（纯展示字段，持久化在状态文件；空字符串表示清除）。
+func (p *Pool) SetNote(name, note string) (string, bool) {
+	note = strings.TrimSpace(note)
+	if r := []rune(note); len(r) > 120 {
+		note = string(r[:120])
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, a := range p.accounts {
+		if a.Name == name || a.UID == name {
+			a.mu.Lock()
+			a.Note = note
+			a.mu.Unlock()
+			p.saveStateLocked()
+			return note, true
+		}
+	}
+	return "", false
 }
 
 // DisableManual 手动禁用账号，自动续期不会覆盖该状态。
@@ -1381,6 +1404,7 @@ func (p *Pool) loadState() {
 	}
 	var data []struct {
 		Name           string    `json:"name"`
+		Note           string    `json:"note"`
 		ErrCount       int       `json:"err_count"`
 		CoolUntil      time.Time `json:"cool_until"`
 		Disabled       bool      `json:"disabled"`
@@ -1405,6 +1429,7 @@ func (p *Pool) loadState() {
 				a.manualDisabled = s.ManualDisabled
 				a.disabledReason = s.Reason
 				a.lastErr = s.LastErr
+				a.Note = s.Note
 				a.tokPrompt = s.TokPrompt
 				a.tokCompletion = s.TokCompletion
 				a.tokCached = s.TokCached
@@ -1423,6 +1448,7 @@ func (p *Pool) saveStateLocked() {
 	}
 	type entry struct {
 		Name           string    `json:"name"`
+		Note           string    `json:"note"`
 		ErrCount       int       `json:"err_count"`
 		CoolUntil      time.Time `json:"cool_until"`
 		Disabled       bool      `json:"disabled"`
@@ -1445,6 +1471,7 @@ func (p *Pool) saveStateLocked() {
 			ManualDisabled: a.manualDisabled,
 			Reason:         a.disabledReason,
 			LastErr:        a.lastErr,
+			Note:           a.Note,
 			TokPrompt:      a.tokPrompt,
 			TokCompletion:  a.tokCompletion,
 			TokCached:      a.tokCached,
