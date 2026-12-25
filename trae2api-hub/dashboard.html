@@ -7514,6 +7514,7 @@ function accountRow(a){
     +     '<button class="sec mini" onclick="refreshOne(&quot;' + uidAttr + '&quot;, this)">刷新</button>'
     +     '<button class="sec mini" onclick="fetchCredits(this, &quot;' + uidAttr + '&quot;)">刷积分</button>'
     +     '<button class="sec mini" onclick="editAccountNote(&quot;' + uidAttr + '&quot;, this)">备注</button>'
+    +     '<button class="sec mini" onclick="editAccountProxy(&quot;' + uidAttr + '&quot;, this)" title="' + esc(a.proxy || '直连') + '">出口</button>'
     +   '</div>'
     +   '<div style="display:flex;gap:4px;justify-content:center">'
     +     '<button class="sec mini" onclick="exportOne(&quot;' + uidAttr + '&quot;)">导出</button>'
@@ -7539,6 +7540,22 @@ async function editAccountNote(uid, btn){
   }catch(e){
     toast("保存失败: " + ((e && e.message) || e), "bad");
     if(btn){ btn.disabled = false; btn.textContent = "备注"; }
+  }
+}
+async function editAccountProxy(uid, btn){
+  const acc = (window.ACCOUNTS || []).find(a => String(a.uid) === String(uid));
+  const cur = acc && acc.proxy ? acc.proxy : "";
+  const val = prompt("设置这个账号的独立出口代理（HTTP CONNECT 或 SOCKS5；留空=清除）：", cur);
+  if(val === null) return;
+  if(btn){ btn.disabled = true; btn.textContent = "保存中…"; }
+  try{
+    const r = await postJSON("/accounts/proxy", {uid: uid, proxy: String(val || "").trim()});
+    if(r.account) Object.assign(acc || {}, r.account);
+    renderAccounts();
+    toast("出口已保存", "ok");
+  }catch(e){
+    toast("保存失败: " + ((e && e.message) || e), "bad");
+    if(btn){ btn.disabled = false; btn.textContent = "出口"; }
   }
 }
 var _acctSearchTimer = null;

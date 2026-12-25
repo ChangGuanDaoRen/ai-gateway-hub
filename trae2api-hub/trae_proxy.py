@@ -69,6 +69,7 @@ import trae_activity
 import trae_pricing
 import trae_cache
 import trae_stats
+import traegress
 
 try:                                        # pragma: no cover - 环境相关
     import trae_agent_v3
@@ -6775,7 +6776,7 @@ def _open_solo_chat(account, body_bytes, timeout):
     req = urllib.request.Request(
         "https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat",
         data=body_bytes, headers=headers, method="POST")
-    return urllib.request.urlopen(req, timeout=timeout)
+    return traegress.open_url(req, account=account, timeout=timeout)
 
 
 def _solo_cached_tokens(event):
@@ -8611,7 +8612,7 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
                     req = urllib.request.Request(
                         url, data=body_bytes, method="POST",
                         headers=trae_auth_headers(account, realm, sse=True))
-                    resp = urllib.request.urlopen(req, timeout=600)
+                    resp = traegress.open_url(req, account=account, timeout=600)
                 break
             except urllib.error.HTTPError as exc:
                 try:
@@ -12944,6 +12945,20 @@ class Handler(BaseHTTPRequestHandler):
             acc.note = note
             if hasattr(acc, 'save'): acc.save(ACCOUNTS_DIR)
             return self._json(200, {"ok": True, "uid": uid, "note": note})
+        if path == "/accounts/proxy":
+            body = self._payload_or_error()
+            if body is None: return
+            uid = str(body.get("uid") or "").strip()
+            raw_proxy = body.get("proxy")
+            if raw_proxy is None:
+                return self._error(400, "proxy required (use empty string to clear)")
+            try:
+                updated = POOL.set_proxy(uid, str(raw_proxy).strip() or "")
+            except ValueError as exc:
+                return self._error(400, "invalid proxy: %s" % exc)
+            if updated is None:
+                return self._error(404, "account not found")
+            return self._json(200, {"ok": True, "account": updated})
         if path == "/accounts/checkin-when-disabled":
             body = self._payload_or_error()
             if body is None: return

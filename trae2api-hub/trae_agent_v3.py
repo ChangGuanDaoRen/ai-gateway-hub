@@ -39,6 +39,8 @@ import uuid
 import zlib
 from collections import OrderedDict
 
+import traegress
+
 AGENT_V3_ORIGIN = "https://api5-normal.mchost.guru"
 TASK_PATH = "/api/agent/v3/create_agent_task"
 UPLOAD_URL_PATH = "/api/ide/v1/get_resource_upload_url"
@@ -667,12 +669,14 @@ def upload_image(account, data, mime, *, origin=None, timeout=60, opener=None):
     if cached:
         return cached
     base = _origin(account, origin)
+    request_opener = opener or (lambda request, timeout: traegress.open_url(
+        request, account=account, timeout=timeout))
     headers = build_headers(account, accept="application/json", json_body=True)
     filename = "%s.%s" % (uuid.uuid4(), _IMAGE_MIME_EXT[mime])
     try:
         meta = _post_json(base + UPLOAD_URL_PATH,
                           {"targets": [filename], "biz_type": "image"},
-                          headers, timeout, opener)
+                          headers, timeout, request_opener)
     except urllib.error.HTTPError as exc:
         detail = ""
         try:
@@ -715,7 +719,7 @@ def upload_image(account, data, mime, *, origin=None, timeout=60, opener=None):
     }
     put_req = urllib.request.Request(put_url, data=data, headers=put_headers, method="PUT")
     try:
-        with (opener or _urlopen)(put_req, timeout=timeout) as resp:
+        with request_opener(put_req, timeout=timeout) as resp:
             resp.read()
     except urllib.error.HTTPError as exc:
         detail = ""
@@ -736,7 +740,7 @@ def upload_image(account, data, mime, *, origin=None, timeout=60, opener=None):
         committed = _post_json(base + UPLOAD_COMMIT_PATH, {
             "oids": [store_uri], "success_oids": [store_uri],
             "session_key": session_key, "biz_type": "image",
-        }, headers, timeout, opener)
+        }, headers, timeout, request_opener)
         override = _find_override_id(committed) or override
     except Exception:                                  # noqa: BLE001
         pass
@@ -1239,7 +1243,8 @@ def open_task(account, body_bytes, *, timeout=180, origin=None, opener=None,
     url = _origin(account, origin) + TASK_PATH
     req = urllib.request.Request(url, data=enc["body"].encode("ascii"),
                                  headers=headers, method="POST")
-    return (opener or _urlopen)(req, timeout=timeout)
+    return (opener or (lambda request, timeout: traegress.open_url(
+        request, account=account, timeout=timeout)))(req, timeout=timeout)
 
 
 # ---------------------------------------------------------------------------
