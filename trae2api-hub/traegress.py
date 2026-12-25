@@ -103,7 +103,7 @@ def _proxy_connect(self):
                     raise EgressError("SOCKS5 authentication failed")
             elif greeting[1] != 0:
                 raise EgressError("SOCKS5 no acceptable authentication method")
-            host_bytes = host.encode("idna") if all(ord(ch) < 128 for ch in host) else host.encode("idna")
+            host_bytes = host.encode("idna")
             request = b"\x05\x01\x00\x03" + bytes([len(host_bytes)]) + host_bytes + port.to_bytes(2, "big")
             self.sock.sendall(request)
             reply = _recv_exact(self.sock, 4)

@@ -7,6 +7,7 @@ import os
 import socket
 import ssl
 import sys
+import time
 import urllib.request
 
 import traegress
@@ -62,19 +63,27 @@ def probe(proxy_url, timeout=6):
     return proxy_url
 
 
-def proxy_ip(proxy_url, timeout=6):
-    """Read the public egress IP seen by a public echo service through the proxy."""
-    for url in ("https://api.ipify.org", "https://ipinfo.io/ip"):
+def proxy_info(proxy_url, timeout=6):
+    """Return (ip, country) for the public egress seen through the proxy."""
+    for url in ("https://ipinfo.io/json", "https://ipapi.co/json/"):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
             with traegress.open_url(req, account={"proxy": proxy_url}, timeout=timeout) as resp:
-                value = resp.read(128).decode("utf-8", "replace").strip()
-                ip = socket.inet_ntop(socket.AF_INET, socket.inet_aton(value))
-                if ip and not ip.startswith(("10.", "127.", "172.16.", "192.168.", "169.254.")):
-                    return ip
+                data = json.loads(resp.read(2048).decode("utf-8", "replace"))
+                ip = str(data.get("ip") or data.get("query") or "").strip()
+                country = str(data.get("country") or data.get("country_code") or "").strip().upper()
+                if ip and country == "CN":
+                    socket.inet_ntop(socket.AF_INET, socket.inet_aton(ip))
+                    if not ip.startswith(("10.", "127.", "172.16.", "192.168.", "169.254.")):
+                        return ip, country
         except Exception:
             continue
-    return None
+    return None, None
+
+
+def proxy_ip(proxy_url, timeout=6):
+    ip, _country = proxy_info(proxy_url, timeout=timeout)
+    return ip
 
 
 def main():
@@ -100,19 +109,24 @@ def main():
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
         working = [url for url in pool.map(lambda u: probe(u, args.timeout), probe_urls) if url]
-        results = [(url, pool.submit(proxy_ip, url, args.timeout)) for url in working]
-        unique = {}
+        results = [(url, pool.submit(proxy_info, url, args.timeout)) for url in working]
+        candidates = {}
         for url, future in results:
             try:
-                ip = future.result()
+                ip, country = future.result()
             except Exception:
-                ip = None
-            if ip and ip not in unique:
-                unique[ip] = url
-            if len(unique) >= args.count:
-                break
+                ip, country = None, None
+            if ip and country == "CN" and ip not in candidates:
+                candidates[ip] = url
+        time.sleep(0.5)
+        confirmed = []
+        for ip, url in list(candidates.items())[:max(args.count * 3, args.count)]:
+            if probe(url, args.timeout) and proxy_info(url, args.timeout) == (ip, "CN"):
+                confirmed.append({"ip": ip, "proxy": url})
+                if len(confirmed) >= args.count:
+                    break
 
-    selected = [{"ip": ip, "proxy": proxy} for ip, proxy in list(unique.items())[:args.count]]
+    selected = confirmed[:args.count]
     output = {"found": len(selected), "requested": args.count, "selected": selected}
     if args.apply and len(selected) >= args.count:
         import trae_accounts
