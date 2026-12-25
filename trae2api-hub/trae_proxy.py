@@ -95,7 +95,7 @@ except Exception:                           # ImportError / 语法错误都回�
 
 TRAE_CLIENT_SOURCE = "trae_client" if _trae_client is not None else "embedded"
 
-VERSION = "1.14.1"
+VERSION = "1.14.2"
 
 SOLO_MODEL_ALIASES = {
     "Seed-Code": "Doubao-Seed-Code",
@@ -217,14 +217,19 @@ def solo_function_for(model):
     return "solo_agent_remote" if model in SOLO_AGENT_ONLY else "solo_work_lite"
 
 # Models whose primary CN transport is agent-v3 POST /api/agent/v3/create_agent_task
-# (Max profile: ~1M context, 128000 output, vision, native MCP tools).  The old
-# SOLO llm_utils_chat path stays available as a degraded fallback and is used
-# when TRAE_AGENT_V3_DISABLE=1.
+# (Max profile: ~1M context, 128000 output, vision, native MCP tools).
 AGENT_V3_MODELS = {"deepseek-v4.1-flash-1214"}
 
 
 def _agent_v3_enabled(model):
-    """Whether a CN SOLO model should use the agent-v3 create_agent_task path."""
+    """Whether a CN SOLO model should use the agent-v3 create_agent_task path.
+
+    2026-12-21 起旧 SOLO llm_utils_chat 对普通请求一律返回
+    HTTP 403 {"code":4011,"message":"access_rejected [U002]"}（与账号、模型、
+    请求头形态均无关），而官方桌面版改用 POST /api/agent/v3/create_agent_task
+    在同一个账号上正常对话。因此除 v5 专用模型外，所有 CN SOLO 模型默认走
+    agent-v3；llm_utils_chat 仅在 TRAE_AGENT_V3_DISABLE=1 时作为降级路径保留。
+    """
     if os.environ.get("TRAE_AGENT_V3_DISABLE", "").strip().lower() in ("1", "true", "yes", "on"):
         return False
     name = str(model or "").strip()
@@ -237,7 +242,15 @@ def _agent_v3_enabled(model):
         meta = catalog_meta_for(key, "cn") or {}
     except Exception:                                  # noqa: BLE001
         meta = {}
-    return str(meta.get("solo_transport") or "").strip().lower() == "agent_v3"
+    transport = str(meta.get("solo_transport") or "").strip().lower()
+    if transport == "v5" or _v5_enabled(key):
+        return False
+    if transport == "agent_v3":
+        return True
+    if key in SOLO_AGENT_MODELS:
+        return True
+    groups = meta.get("groups") or ()
+    return "solo_agent" in groups or "solo_agent_remote" in groups
 
 
 def _agent_v3_effort(payload, model_key):

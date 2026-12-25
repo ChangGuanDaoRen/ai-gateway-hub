@@ -159,12 +159,43 @@ class ChatAdapterTests(unittest.TestCase):
 
     def test_disable_switch_keeps_legacy_solo_path(self):
         with mock.patch.dict(os.environ, {"TRAE_AGENT_V3_DISABLE": "1"}):
-            self.assertFalse(P._agent_v3_enabled(MODEL))
-            self.assertFalse(P._agent_v3_enabled(ALIAS))
-        self.assertTrue(P._agent_v3_enabled(MODEL))
-        self.assertTrue(P._agent_v3_enabled(ALIAS))
-        self.assertTrue(P._agent_v3_enabled(MODEL + "-solo"))
-        self.assertFalse(P._agent_v3_enabled("GLM-5.3"))
+            for model in (MODEL, ALIAS, "DeepSeek-V4.1-Flash", "GLM-5.3"):
+                self.assertFalse(P._agent_v3_enabled(model))
+        # 2026-12-21: legacy llm_utils_chat rejects every request (403 4011
+        # access_rejected [U002]), so every CN SOLO model defaults to agent-v3.
+        for model in (MODEL, ALIAS, MODEL + "-solo", "GLM-5.3", "glm-5.3",
+                      "DeepSeek-V4.1-Flash", "deepseek-v4.1-flash", "Seed-Code"):
+            self.assertTrue(P._agent_v3_enabled(model), model)
+        # v5-only models keep their dedicated /api/agent/v5/generate transport.
+        for model in ("minimax-m2.7", "qwen-3.6-plus", "GLM-5.4"):
+            self.assertFalse(P._agent_v3_enabled(model), model)
+
+    def test_legacy_solo_models_default_to_agent_v3(self):
+        # Regression for 2026-12-21: llm_utils_chat answers every plain request
+        # with 403 4011 access_rejected [U002], while create_agent_task works.
+        for model, key in (("DeepSeek-V4.1-Flash", "deepseek-v4.1-flash"),
+                           ("GLM-5.3", "glm-5.3"),
+                           ("Seed-Code", "Doubao-Seed-Code")):
+            with self.subTest(model=model):
+                captured = {}
+
+                def opener(acc, body_bytes, timeout=180, **kw):
+                    captured["body"] = json.loads(body_bytes.decode("utf-8"))
+                    return sse([("thought", {"thought": "ok"}),
+                                ("turn_completion", {"task_completion": True})])
+
+                with mock.patch.object(P.trae_accounts, "ensure_personal_account"), \
+                        mock.patch.object(P.trae_agent_v3, "open_task", side_effect=opener) as op, \
+                        mock.patch.object(P, "_open_solo_chat") as legacy:
+                    result = P.trae_solo_chat(self.account(), {
+                        "model": model, "messages": [{"role": "user", "content": "hi"}]})
+                op.assert_called_once()
+                legacy.assert_not_called()
+                self.assertEqual(captured["body"]["config_name"], key)
+                self.assertEqual(captured["body"]["model_name"], key)
+                self.assertEqual(captured["body"]["agent_type"], "solo_agent")
+                self.assertEqual(result["model"], key)
+                self.assertEqual(result["content"], "ok")
 
 
 class OpenUpstreamRoutingTests(unittest.TestCase):

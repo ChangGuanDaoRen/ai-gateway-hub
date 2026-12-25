@@ -1256,10 +1256,16 @@ def test_solo_channel():
 
         def _run(lines, payload):
             proxy.urllib.request.urlopen = lambda req, timeout=None: _FakeResp(lines)   # noqa: E731
+            old_disable = os.environ.get("TRAE_AGENT_V3_DISABLE")
+            os.environ["TRAE_AGENT_V3_DISABLE"] = "1"   # pin legacy llm_utils_chat wire format
             try:
                 return solo_chat(account, payload)
             finally:
                 proxy.urllib.request.urlopen = real_urlopen
+                if old_disable is None:
+                    os.environ.pop("TRAE_AGENT_V3_DISABLE", None)
+                else:
+                    os.environ["TRAE_AGENT_V3_DISABLE"] = old_disable
 
         try:
             base = {"model": "kimi-k3", "messages": [{"role": "user", "content": "hi"}]}

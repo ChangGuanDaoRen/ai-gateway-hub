@@ -428,15 +428,19 @@ python _diag_gateway.py --chat
 
 ---
 
-## Agent 通道（SOLO，1.4.3）
+## Agent 通道（CN SOLO）
 
-CN 的 SOLO/Agent 模型通过纯 HTTP 通道执行：
+CN 的 SOLO/Agent 模型默认走官方桌面版同款的 agent-v3 通道：
+
+    POST https://api5-normal.mchost.guru/api/agent/v3/create_agent_task
+
+2026-12-21 起旧 SOLO 通道 `POST https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat` 对普通请求一律返回 `HTTP 403 {"code":4011,"message":"access_rejected [U002]"}`（与账号、模型、请求头形态无关），而同一账号在官方桌面版通过 `create_agent_task` 仍可正常对话。因此除 v5 专用模型外，所有 CN SOLO 模型默认走 agent-v3；旧 `llm_utils_chat` 仅在设置 `TRAE_AGENT_V3_DISABLE=1` 时作为降级路径保留：
 
     POST https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat
     function = solo_agent_remote  # Seed-Code (Doubao-Seed-Code), Qwen3.8-Flash (qwen3.8-flash)
     function = solo_work_lite     # 其余已接入的 SOLO 模型
 
-这条通道只需要：
+旧通道只需要：
 
     Authorization: Cloud-IDE-JWT <accessToken>
     X-Cloudide-Token / X-Ide-Token / X-Uid
@@ -471,9 +475,9 @@ TRAE_SOLO_MAX_TOTAL_IMAGE_BYTES=25165824
       -H "Content-Type: application/json" \
       -d "{\"model\":\"deepseek-v4.1-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"只回答好\"}]}"
 
-### Agent v3（DeepSeek-V4.1-Flash-1214 Max 通道）
+### Agent v3（CN SOLO 默认通道）
 
-`deepseek-v4.1-flash-1214`（显示名 `DeepSeek-V4.1-Flash-1214`）默认走 `POST https://api5-normal.mchost.guru/api/agent/v3/create_agent_task`，不再使用 `llm_utils_chat` 降级路：
+除 v5 专用模型外，所有 CN SOLO 模型（包括 `deepseek-v4.1-flash`、`deepseek-v4.1-flash-1214`、`glm-5.2`、`glm-5.3`、`kimi-k3`、`Doubao-Seed-Code` 等）默认走 `POST https://api5-normal.mchost.guru/api/agent/v3/create_agent_task`，与官方桌面版一致；旧 `llm_utils_chat` 仅在 `TRAE_AGENT_V3_DISABLE=1` 时作为降级路径保留。
 
 - **能力**：1,000,000 上下文 / 128,000 最大输出 / 原生工具调用 / 图片输入；目录快照的 `context_window`、`max_output_tokens`、`supports_vision` 均按此声明。
 - **请求加密**：AES-256-GCM；`key = BASE_KEY` 前 8 字节与随机盐（`x-request-pin`）异或，`x-requested-at` 作为 AAD；请求体为 `base64(nonce || ciphertext || tag)`。纯 Python 实现，无额外依赖。
@@ -485,7 +489,7 @@ TRAE_SOLO_MAX_TOTAL_IMAGE_BYTES=25165824
 可调环境变量：
 
 ```dotenv
-TRAE_AGENT_V3_DISABLE=0            # 设为 1 时 1214 退回旧 SOLO llm_utils_chat 降级路
+TRAE_AGENT_V3_DISABLE=0            # 设为 1 时 CN SOLO 退回旧 llm_utils_chat 降级路（上游当前返回 403 4011）
 TRAE_AGENT_V3_ORIGIN=https://api5-normal.mchost.guru
 TRAE_AGENT_V3_BASE_KEY=            # 32 字节 hex；默认使用内置 Trae 客户端常量
 TRAE_AGENT_V3_IDE_VERSION=3.4.38
@@ -494,7 +498,7 @@ TRAE_AGENT_V3_MAX_IMAGE_BYTES=8388608
 TRAE_AGENT_V3_MAX_TOTAL_IMAGE_BYTES=20971520
 ```
 
-三个入口均支持该模型：`/v1/chat/completions`（流式增量 / 非流式）、`/v1/responses`、`/v1/messages`（Anthropic Messages），以及 `/v1/agent/chat` 与账号「测试」。旧 SOLO `llm_utils_chat` 通道继续服务其他 CN 模型；`TRAE_SOLO_MAX_IMAGE_BYTES` / `TRAE_SOLO_MAX_TOTAL_IMAGE_BYTES` 仍只作用于旧 SOLO 通道。
+三个入口均支持上述模型：`/v1/chat/completions`（流式增量 / 非流式）、`/v1/responses`、`/v1/messages`（Anthropic Messages），以及 `/v1/agent/chat` 与账号「测试」。`TRAE_SOLO_MAX_IMAGE_BYTES` / `TRAE_SOLO_MAX_TOTAL_IMAGE_BYTES` 仅作用于旧 SOLO 通道（`TRAE_AGENT_V3_DISABLE=1` 时）。
 
 ### v5 新模型通道、设备绑定、积分明细与实时刷新（v1.14.0）
 

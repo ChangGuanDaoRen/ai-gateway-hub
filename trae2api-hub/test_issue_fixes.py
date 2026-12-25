@@ -162,7 +162,8 @@ class Issue38QuotaTests(unittest.TestCase):
         handler = Handler()
         payload = {"model": "glm-5.3", "stream": True,
                    "messages": [{"role": "user", "content": "hello fixture"}]}
-        with mock.patch.object(P, "POOL", pool), \
+        with mock.patch.dict(os.environ, {"TRAE_AGENT_V3_DISABLE": "1"}), \
+                mock.patch.object(P, "POOL", pool), \
                 mock.patch.object(P, "_open_solo_chat", side_effect=fake_open), \
                 mock.patch.object(P, "enforce_model_context"), \
                 mock.patch.object(P, "record_usage"), \
@@ -227,7 +228,8 @@ class Issue38QuotaTests(unittest.TestCase):
         handler = Handler()
         payload = {"model": "glm-5.3", "stream": True,
                    "messages": [{"role": "user", "content": "all exhausted"}]}
-        with mock.patch.object(P, "POOL", pool), \
+        with mock.patch.dict(os.environ, {"TRAE_AGENT_V3_DISABLE": "1"}), \
+                mock.patch.object(P, "POOL", pool), \
                 mock.patch.object(P, "_open_solo_chat", side_effect=fake_open), \
                 mock.patch.object(P, "enforce_model_context"), \
                 mock.patch.object(P, "record_error"), mock.patch.object(P, "log"):

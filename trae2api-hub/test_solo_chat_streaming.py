@@ -1,6 +1,7 @@
 """SOLO Chat Completions delivers deltas before the upstream completes."""
 import http.client
 import json
+import os
 import socket
 import threading
 import unittest
@@ -19,6 +20,11 @@ class SoloStreamingTest(unittest.TestCase):
                               identify_key=lambda _key: None, API_KEY=None)
         auth.start()
         self.addCleanup(auth.stop)
+        # These transport fixtures pin the legacy llm_utils_chat stream;
+        # production defaults CN SOLO models to agent-v3.
+        env = patch.dict(os.environ, {'TRAE_AGENT_V3_DISABLE': '1'})
+        env.start()
+        self.addCleanup(env.stop)
 
     def test_client_disconnect_closes_upstream_during_idle(self):
         waiting = threading.Event()

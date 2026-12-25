@@ -63,6 +63,12 @@ class _TransportFixture:
         self.requests = []
         self.responses = []
         self.frames = SUCCESS
+        # These fixtures pin the legacy llm_utils_chat wire format.  Production
+        # now defaults CN SOLO models to agent-v3 (see _agent_v3_enabled), so the
+        # legacy path is exercised through its explicit escape hatch.
+        disable_v3 = mock.patch.dict(os.environ, {"TRAE_AGENT_V3_DISABLE": "1"})
+        self.addCleanup(disable_v3.stop)
+        disable_v3.start()
         upstream = mock.patch.object(P.urllib.request, "urlopen", side_effect=self.fixture)
         self.addCleanup(upstream.stop)
         upstream.start()

@@ -1,3 +1,11 @@
+## [1.14.2] - 2026-12-25
+
+### 修复 #43：CN SOLO 旧通道 4011 被误报为账号限流
+
+- **根因（已真机复现）**：2026-12-21 起上游旧 SOLO 通道 `POST /api/agent/v3/llm_utils_chat` 对所有普通请求返回 `HTTP 403 {"code":4011,"message":"access_rejected [U002]"}`，与账号、模型、请求头形态无关；而官方桌面版改用 `POST /api/agent/v3/create_agent_task`，同一账号仍可正常对话。网关此前仅让 `deepseek-v4.1-flash-1214` 走 agent-v3，其余 CN SOLO 模型（如 `DeepSeek-V4.1-Flash`、`GLM-5.3`）仍走旧通道，于是 4011 被映射成 429 并冷却账号，面板显示「账号限流」。
+- **修复**：`trae_proxy._agent_v3_enabled()` 将除 v5 专用模型外的全部 CN SOLO 模型默认路由到 agent-v3 `create_agent_task`（`solo_agent`），与桌面版一致；v5 模型继续走 `/api/agent/v5/generate`；旧 `llm_utils_chat` 仅在 `TRAE_AGENT_V3_DISABLE=1` 时作为降级路径保留。
+- **验证**：真机直连对比确认旧通道 3 个 CN 账号 × 多模型均返回 `403 4011 access_rejected [U002]`，而 `create_agent_task` 对 `deepseek-v4.1-flash`、`deepseek-v4.1-flash-1214`、`glm-5.2`、`Doubao-Seed-Code` 均返回 HTTP 200。`test_agent_v3_gateway.py` 新增 `test_legacy_solo_models_default_to_agent_v3` 回归测试；依赖旧通道报文格式的测试统一通过 `TRAE_AGENT_V3_DISABLE=1` 固定降级路径。
+
 ## [1.14.1] - 2026-12-22
 
 ### 修复 #39：设备绑定成功后 agent-v3 仍持续 4011

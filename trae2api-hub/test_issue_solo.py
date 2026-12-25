@@ -346,7 +346,11 @@ def main():
             reserve = dict(small)
             reserve["messages"] = [{"role": "user", "content": "hi"}]
             reserve["max_tokens"] = 5000
-            code, body = http.post("/v1/agent/chat", reserve)
+            # Legacy SOLO (llm_utils_chat) rejects an over-budget reserve;
+            # agent-v3/v5 clamp it.  Pin the legacy escape hatch for this check.
+            from unittest import mock
+            with mock.patch.dict(os.environ, {"TRAE_AGENT_V3_DISABLE": "1"}):
+                code, body = http.post("/v1/agent/chat", reserve)
             check("输出 reserve 计入预算（1K 窗口 + 5000 max -> 400）",
                   code == 400, code)
             check("reserve 拒绝不发送上游", len(solo_calls) == calls_before,
