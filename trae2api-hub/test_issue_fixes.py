@@ -477,6 +477,159 @@ class Issue20V5Tests(unittest.TestCase):
         self.assertTrue(resp.closed)
         self.assertTrue(opened.called)
 
+    def test_v5_capabilities_declare_defer_execute_tool(self):
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "shell",
+                "description": "Run a shell command",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}},
+                    "required": ["command"],
+                },
+            },
+        }]
+        caps, orig_to_full, full_to_orig = V.build_mcp_capabilities(
+            tools, include_defer_tool=True)
+        self.assertEqual(caps["available_tool_list"],
+                         ["mcp_codex_shell", "DeferExecuteTool"])
+        self.assertEqual(caps["mcp_tool_names"]["codex"],
+                         ["shell", "DeferExecuteTool"])
+        defs = caps["mcp_tools"][0]["tools"]
+        self.assertEqual([d["name"] for d in defs], ["shell", "DeferExecuteTool"])
+        self.assertEqual(orig_to_full, {"shell": "mcp_codex_shell"})
+        self.assertEqual(full_to_orig["mcp_codex_shell"], "shell")
+        self.assertNotIn("DeferExecuteTool", full_to_orig)
+        index = V._build_tool_search_index(caps)
+        self.assertEqual(len(index), 1)
+        self.assertEqual(index[0]["name"], "mcp_codex_shell")
+        self.assertEqual(index[0]["parameters"]["required"], ["command"])
+
+    def test_v5_merge_array_deltas_and_defer_execute(self):
+        merged = V.parse_tool_args_dict(
+            '{"tool_names":["mcp_codex_s"]}{"tool_names":["hell"]}')
+        self.assertEqual(merged, {"tool_names": ["mcp_codex_shell"]})
+        env = V.parse_tool_args_dict(
+            '{"toolName":"mcp_codex_s"}{"params":{"command":"p"},'
+            '"toolName":"hell"}{"params":{"command":"wd; ls"}}')
+        self.assertEqual(env, {"toolName": "mcp_codex_shell",
+                               "params": {"command": "pwd; ls"}})
+        full_to_orig = {"mcp_codex_shell": "shell"}
+        self.assertEqual(
+            V._unwrap_defer_execute_tool_call(json.dumps(env), full_to_orig),
+            ("shell", '{"command": "pwd; ls"}'))
+        self.assertIsNone(V._unwrap_defer_execute_tool_call(
+            json.dumps({"toolName": "mcp_codex_unknown", "params": {}}),
+            full_to_orig))
+
+    def test_v5_tool_search_auto_continues_then_maps_defer_execute(self):
+        class Raw:
+            def __init__(self, events):
+                self.lines = []
+                for event, data in events:
+                    self.lines.append(("event: %s\n" % event).encode("utf-8"))
+                    self.lines.append(("data: %s\n" % json.dumps(data)).encode("utf-8"))
+                    self.lines.append(b"\n")
+                self.closed = False
+
+            def __iter__(self):
+                return iter(self.lines)
+
+            def close(self):
+                self.closed = True
+
+        r1 = Raw([
+            ("context_config", {"context_id": "ctx_1"}),
+            ("history", {"history": {"history_id": "h1",
+                                     "conversation_id": "conv_1",
+                                     "session_id": "u1"}}),
+            ("metadata", {"model": "m",
+                          "allowed_tool_names": ["DeferExecuteTool", "ToolSearch"],
+                          "allowed_deferred_tool_names": ["mcp_codex_shell"]}),
+            ("tool_call_delta", {"index": 0, "tool_call_id": "call_ts",
+                                 "tool_name": "ToolSearch",
+                                 "arguments_delta": '{"tool_names":["mcp_codex_s"]}'}),
+            ("tool_call_delta", {"index": 0, "tool_call_id": "call_ts",
+                                 "tool_name": "ToolSearch",
+                                 "arguments_delta": '{"tool_names":["hell"]}'}),
+            ("history", {"history": {"history_id": "h2",
+                                     "conversation_id": "conv_1",
+                                     "session_id": "u1"}}),
+            ("request_completion", {"status": "completed",
+                                    "finish_reason": "tool_calls"}),
+        ])
+        r2 = Raw([
+            ("metadata", {"model": "m",
+                          "allowed_tool_names": ["DeferExecuteTool", "ToolSearch"],
+                          "allowed_deferred_tool_names": ["mcp_codex_shell"]}),
+            ("tool_call_delta", {"index": 0, "tool_call_id": "call_defer",
+                                 "tool_name": "DeferExecuteTool",
+                                 "arguments_delta": '{"toolName":"mcp_codex_s"}'
+                                                    '{"params":{"command":"p"},"toolName":"hell"}'
+                                                    '{"params":{"command":"wd; ls"}}'}),
+            ("history", {"history": {"history_id": "h3",
+                                     "conversation_id": "conv_1",
+                                     "session_id": "u1"}}),
+            ("request_completion", {"status": "completed",
+                                    "finish_reason": "tool_calls"}),
+        ])
+
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "shell",
+                "description": "Run a shell command",
+                "parameters": {"type": "object", "properties": {
+                    "command": {"type": "string"}}, "required": ["command"]},
+            },
+        }]
+        caps, _o2f, full_to_orig = V.build_mcp_capabilities(
+            tools, include_defer_tool=True)
+        store = V.V5SessionStore()
+        state = V.V5SessionState("k", "conv_1")
+        state.context_id = "ctx_1"
+        state.history_id_list = ["h1", "h2"]
+        state.user_message_id = "u1"
+        state.agent_run_id = "a1"
+        state.tool_search_index = V._build_tool_search_index(caps)
+        state.full_to_orig = full_to_orig
+        store.put(state)
+
+        seen = []
+
+        def fake_continue(account, st, slots, client_meta=None, timeout=180):
+            seen.append(list(slots.values()))
+            return r2
+
+        resp = V.V5StreamResponse(r1, state, full_to_orig, 1, store=store,
+                                  account=object(), client_meta=None, timeout=30)
+        with mock.patch.object(V, "_open_v5_internal_continuation",
+                               side_effect=fake_continue):
+            out = list(V.iter_v5_deltas(resp))
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][0]["name"], "ToolSearch")
+        calls = [d["tool_calls"] for d, _f, _u in out if d and "tool_calls" in d]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0]["function"],
+                         {"name": "shell", "arguments": '{"command": "pwd; ls"}'})
+        self.assertEqual(state.pending_tool_calls,
+                         {"call_defer": "DeferExecuteTool"})
+
+    def test_v5_tool_search_output_shape(self):
+        catalog = [{
+            "name": "mcp_codex_shell", "description": "Run a shell command",
+            "parameters": {"type": "object", "properties": {}},
+        }]
+        text = V._build_tool_search_output(
+            "call_1", {"tool_names": ["mcp_codex_shell"]}, catalog)
+        obj = json.loads(text)
+        self.assertEqual(obj["type"], "tool_search_output")
+        self.assertEqual(obj["call_id"], "call_1")
+        self.assertEqual(obj["status"], "completed")
+        self.assertEqual(obj["execution"], "client")
+        self.assertEqual(obj["tools"][0]["function"]["name"], "mcp_codex_shell")
+
 
 class ContextReserveTests(unittest.TestCase):
     def test_native_clamps_reserve_but_legacy_rejects(self):

@@ -503,6 +503,7 @@ TRAE_AGENT_V3_MAX_TOTAL_IMAGE_BYTES=20971520
 ### v5 新模型通道、设备绑定、积分明细与实时刷新（v1.14.0）
 
 - **v5 通道（#20，2026-12-26 起为 CN SOLO 默认通道）**：新增 `trae_v5.py`，`minimax-m4`、`minimax-m3.1-flash`、`qwen-3.6-plus`、`glm-5.4` 等 10 个新模型在 `/v1/models` 中默认标记为可用并走 v5 推理通道；2026-12-26 起除这些 v5 模型外，全部 CN SOLO 模型（含 `deepseek-v4.1-flash`、`deepseek-v4.1-flash-1214`、`glm-5.3`、`kimi-k3`、`Doubao-Seed-Code` 等）也默认走 `/api/agent/v5/generate`。其中 `deepseek-v4.1-flash-1214` 使用 `agent_type=solo_agent`，`Doubao-Seed-Code`、`qwen3.8-flash`、`Kuka-T` 使用 `solo_agent_remote`，其余使用 `solo_agent_lite`。设置 `TRAE_V5_DISABLE=1` 可回退 agent-v3 / 旧 SOLO。
+- **v5 工具调用（#45，2026-12-26）**：v5/generate 的 MCP 工具是 deferred 模式。网关在 `run_context.capabilities` 中声明 `DeferExecuteTool`；收到 `ToolSearch` 时按已声明工具本地合成 `tool_search_output` 并在同一 context 内自动续传（最多 2 跳）；收到 `DeferExecuteTool{toolName,params}` 时还原为客户端真实工具调用，工具结果以 `tool_name=DeferExecuteTool` 回传。
 - **CN 设备绑定换票（#37 / #34）**：刷新 CN token 时优先走 `/trae/api/v3/oauth/ExchangeToken` + ECDSA P-256 `DeviceProof`（桌面导入账号自动复用本机 `icube-dc:<holderId>` 私钥与 `telemetry.machineId`），全链路请求头统一为 15 位数字 `device_id` + 64 位 hex `machine_id`。
 - **4008 换号与余额隔离（#38）**：未输出任何字节前遇 `4008` 自动解绑会话粘性、标记账号 `exhausted` 并同请求换号；冷却到期但未拿到新鲜正余额快照前不会重新选中。
 - **积分明细与实时刷新（#28）**：账号页提供「明细」弹窗与 `GET /accounts/credits/grants`、`GET /accounts/credits/usage` 接口（日消耗趋势落盘 `usage/credit-history.jsonl`）；面板每 5s 拉取最新账号与余额，超过 15s 自动触发一次后台刷新，推理写账后也会防抖刷新该账号官方余额。

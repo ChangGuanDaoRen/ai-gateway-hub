@@ -1,3 +1,11 @@
+## [1.14.4] - 2026-12-26
+
+### 修复 #45：Trae v5 工具调用只暴露 ToolSearch、无法执行 MCP 工具
+
+- **根因（已真机复现）**：v5/generate 把 MCP 工具作为 deferred tools 下发；请求未声明 `DeferExecuteTool` 时，模型只能先调用 `ToolSearch` 加载工具。网关此前把只有 `ToolSearch` 的回包判成“无 MCP 工具”并返回 502（`v5/generate only exposed ToolSearch without MCP tools`），导致 Codex 等客户端带工具请求失败。
+- **修复**：`trae_v5.build_mcp_capabilities(include_defer_tool=True)` 在 v5 capabilities 中额外声明 `DeferExecuteTool`；v5 工具参数增量合并按数组元素/字符串拼接（`{"tool_names":["mcp_codex_s"]}{"tool_names":["hell"]}` → `mcp_codex_shell`）；`iter_v5_deltas` 收到 `ToolSearch` 时本地合成 `tool_search_output` 并自动续传（最多 2 跳）；收到 `DeferExecuteTool{toolName,params}` 时还原成客户端真实工具名与参数，客户端工具结果以 `tool_name=DeferExecuteTool` 回传。
+- **验证**：`test_issue_fixes.py` 新增 capabilities、参数合并、ToolSearch 续传与 DeferExecuteTool 映射用例；真机直连 v5/generate 验证 `ToolSearch → DeferExecuteTool` 流程；全量 413 项测试通过（1 项跳过）。
+
 ## [1.14.3] - 2026-12-26
 
 ### 修复 #44：agent-v3 create_agent_task 也被 4011 U002 拒绝，CN SOLO 默认改走 v5/generate

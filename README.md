@@ -145,6 +145,7 @@ curl http://127.0.0.1:18787/v1/chat/completions \
 - **现象**：网关的Trae反代返回4011或面板显示账号限流，但同一账号在官方Trae CN桌面版可正常对话。
 - **根因（2026-12-21）**：旧SOLO接口`POST https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat`对普通请求一律返回`HTTP 403 {"code":4011,"message":"access_rejected [U002]"}`，与账号、模型、请求头形态无关；当时官方桌面版走`POST https://api5-normal.mchost.guru/api/agent/v3/create_agent_task`（`agent_type=solo_agent`、AES-256-GCM加密），同一账号正常。网关把上游4011统一映射为429并冷却账号，因此面板误显示「账号限流」。
 - **根因（2026-12-26续报）**：上游把`create_agent_task`也按同样的`403 4011 access_rejected [U002]`拒绝，网关所有走agent-v3的CN SOLO模型全部4011；实测`/api/agent/v5/generate`对全部CN SOLO模型（含`deepseek-v4.1-flash-1214`、`glm-5.3`、`Doubao-Seed-Code`、`qwen3.8-flash`等）可用，官方桌面版当前也使用v5/generate。加密体错误时上游返回`400 crypto decrypt failed`，说明4011不是加密或设备号问题，而是上游对旧通道的访问拒绝。
+- **根因（2026-12-26续报#45）**：v5/generate 的 MCP 工具为 deferred 模式，请求未声明 `DeferExecuteTool` 时模型只返回 `ToolSearch`，网关旧逻辑会误判为“无 MCP 工具”并返回 502（`v5/generate only exposed ToolSearch without MCP tools`）。修复后 capabilities 声明 `DeferExecuteTool`，`ToolSearch` 由网关合成 `tool_search_output` 自动续传，`DeferExecuteTool` 还原为客户端的真实工具调用。
 - **处理**：`trae2api-hub/trae_proxy.py`的`_v5_enabled()`让全部CN SOLO模型默认走`/api/agent/v5/generate`；`deepseek-v4.1-flash-1214`使用`agent_type=solo_agent`，`Doubao-Seed-Code`、`qwen3.8-flash`、`Kuka-T`使用`solo_agent_remote`，其余使用`solo_agent_lite`。`TRAE_V5_DISABLE=1`时回退agent-v3 `create_agent_task`，再设`TRAE_AGENT_V3_DISABLE=1`才用旧`llm_utils_chat`。
 - **排查要点**：
   - 先看上游`message`：`access_rejected [U002]`是端点访问被拒，不是余额或频率限流；会话卡死的4011通常只影响某个`conversation_id`，换会话id即可恢复。

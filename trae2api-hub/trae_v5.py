@@ -221,7 +221,7 @@ def _sanitize_tool_name(orig_name, used_safe):
     return cand
 
 
-def build_mcp_capabilities(tools):
+def build_mcp_capabilities(tools, include_defer_tool=False):
     """Convert OpenAI/Responses tool definitions into v5 capabilities + bijective maps.
 
     Returns (capabilities_dict, orig_to_full, full_to_orig).
@@ -271,6 +271,25 @@ def build_mcp_capabilities(tools):
     if not mcp_tool_defs:
         return None, {}, {}
 
+    if include_defer_tool:
+        # v5/generate exposes MCP tools as deferred tools and requires the client to
+        # declare DeferExecuteTool; without it the model only sees ToolSearch.
+        mcp_tool_defs.append({
+            "name": "DeferExecuteTool",
+            "label": "DeferExecuteTool",
+            "full_label": "DeferExecuteTool",
+            "description": "Execute a tool discovered by ToolSearch.",
+            "input_schema": json.dumps({
+                "type": "object",
+                "properties": {
+                    "toolName": {"type": "string"},
+                    "params": {"type": "object"},
+                },
+            }, ensure_ascii=False),
+        })
+        tool_names.append("DeferExecuteTool")
+        avail_list.append("DeferExecuteTool")
+
     caps = {
         "available_tool_list": avail_list,
         "mcp_tool_names": {V5_MCP_SERVER_NAME: tool_names},
@@ -282,6 +301,81 @@ def build_mcp_capabilities(tools):
         }],
     }
     return caps, orig_to_full, full_to_orig
+
+
+def _build_tool_search_index(caps):
+    """Catalog supplied to ToolSearch results: declared tools by full label."""
+    if not caps or not isinstance(caps, dict):
+        return []
+    out = []
+    for server in caps.get("mcp_tools") or []:
+        if not isinstance(server, dict):
+            continue
+        for tool in server.get("tools") or []:
+            if not isinstance(tool, dict) or tool.get("name") == "DeferExecuteTool":
+                continue
+            full_label = str(tool.get("full_label") or tool.get("name") or "").strip()
+            if not full_label:
+                continue
+            try:
+                params = json.loads(str(tool.get("input_schema") or "{}"))
+            except Exception:
+                params = {"type": "object", "properties": {}}
+            if not isinstance(params, dict):
+                params = {"type": "object", "properties": {}}
+            out.append({
+                "name": full_label,
+                "description": str(tool.get("description") or ""),
+                "parameters": params,
+            })
+    return out
+
+
+def _build_tool_search_output(call_id, args, catalog):
+    """OpenAI-Responses-shaped tool_search_output for a ToolSearch call."""
+    args = args if isinstance(args, dict) else {}
+    names = args.get("tool_names")
+    queries = args.get("queries")
+    out = []
+    for tool in catalog or []:
+        if not isinstance(tool, dict):
+            continue
+        name = str(tool.get("name") or "")
+        if not name:
+            continue
+        matched = False
+        if isinstance(names, list) and names:
+            for raw in names:
+                want = str(raw or "")
+                if want and (name == want or name.endswith(want)
+                             or want.endswith(name) or want in name):
+                    matched = True
+                    break
+        elif isinstance(queries, list) and queries:
+            haystack = (name + " " + str(tool.get("description") or "")).lower()
+            for raw in queries:
+                want = str(raw or "").strip().lower()
+                if want and want in haystack:
+                    matched = True
+                    break
+        else:
+            matched = len(catalog or []) <= 30
+        if matched:
+            out.append({
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": str(tool.get("description") or ""),
+                    "parameters": tool.get("parameters") or {"type": "object", "properties": {}},
+                },
+            })
+    return json.dumps({
+        "type": "tool_search_output",
+        "call_id": str(call_id or ""),
+        "status": "completed",
+        "execution": "client",
+        "tools": out,
+    }, ensure_ascii=False)
 
 
 def restore_tool_name(name, full_to_orig):
@@ -377,6 +471,54 @@ def _only_deferred_tool_loaders(tool_slots, full_to_orig):
         if mapped not in _DEFERRED_TOOL_LOADER_NAMES and name not in _DEFERRED_TOOL_LOADER_NAMES:
             return False
     return True
+
+
+def _slot_mapped_name(slot):
+    return str((slot or {}).get("mapped_name") or (slot or {}).get("name") or "").strip()
+
+
+def _slot_is_tool_search(slot):
+    return _slot_mapped_name(slot) == "ToolSearch"
+
+
+def _slot_is_defer_execute(slot):
+    return _slot_mapped_name(slot) == "DeferExecuteTool"
+
+
+def _unwrap_defer_execute_tool_call(norm_args, full_to_orig):
+    """Translate DeferExecuteTool{toolName, params} into a client tool call."""
+    if not isinstance(norm_args, str) or not norm_args.strip():
+        return None
+    try:
+        env = json.loads(norm_args)
+    except Exception:
+        return None
+    if not isinstance(env, dict):
+        return None
+    tool_name = str(env.get("toolName") or env.get("tool_name") or "").strip()
+    if not tool_name:
+        return None
+    restored = restore_tool_name(tool_name, full_to_orig)
+    if full_to_orig and restored not in set(full_to_orig.values()):
+        return None
+    if "params" in env:
+        params = env.get("params")
+    elif "arguments" in env:
+        params = env.get("arguments")
+    elif "args" in env:
+        params = env.get("args")
+    else:
+        params = None
+    if params is None:
+        return restored, "{}"
+    if isinstance(params, str):
+        try:
+            return restored, _normalize_tool_args(params, "")
+        except ValueError:
+            return None
+    if isinstance(params, dict):
+        return restored, json.dumps(params, ensure_ascii=False)
+    return None
 
 
 def _split_system_and_turns(messages):
@@ -945,6 +1087,7 @@ class V5SessionState:
         "key", "conversation_id", "context_id", "history_id_list",
         "user_message_id", "agent_run_id", "pending_tool_calls",
         "orig_to_full", "full_to_orig", "turn_count", "updated_at",
+        "tool_search_index",
     )
 
     def __init__(self, key, conversation_id):
@@ -957,6 +1100,7 @@ class V5SessionState:
         self.pending_tool_calls = {}  # tool_call_id -> mapped_full_label
         self.orig_to_full = {}
         self.full_to_orig = {}
+        self.tool_search_index = []
         self.turn_count = 0
         self.updated_at = time.time()
 
@@ -1184,9 +1328,11 @@ def build_v5_request(account, payload, model_key, display_name=None, session_key
     new_state.user_message_id = umid
     new_state.agent_run_id = arid
 
-    caps, orig_to_full, full_to_orig = build_mcp_capabilities(payload.get("tools"))
+    caps, orig_to_full, full_to_orig = build_mcp_capabilities(
+        payload.get("tools"), include_defer_tool=True)
     new_state.orig_to_full = orig_to_full
     new_state.full_to_orig = full_to_orig
+    new_state.tool_search_index = _build_tool_search_index(caps)
 
     # Build raw_rules from system/developer instructions only (history is inlined into user_message)
     raw_rules = []
@@ -1491,12 +1637,24 @@ def open_v5_chat(account, payload, model_key, display_name=None, session_key=Non
 
 
 def _open_v5_internal_continuation(account, state, internal_slots, client_meta=None, timeout=180):
-    """Auto-reply to Trae-internal tools (e.g. ExperienceRecall) not exposed to Codex."""
+    """Auto-reply to Trae-internal tools / ToolSearch loaders not exposed to Codex."""
     results = []
+    catalog = list(getattr(state, "tool_search_index", None) or [])
     for _, slot in sorted(internal_slots.items()):
-        msg = "No internal record available. Proceed directly using the user's provided tools."
+        if _slot_is_tool_search(slot):
+            args = {}
+            try:
+                norm = _normalize_tool_args(slot.get("args"), slot.get("last_chunk"))
+                parsed = parse_tool_args_dict(norm)
+                if isinstance(parsed, dict):
+                    args = parsed
+            except Exception:
+                args = {}
+            msg = _build_tool_search_output(slot.get("id") or "", args, catalog)
+        else:
+            msg = "No internal record available. Proceed directly using the user's provided tools."
         results.append({
-            "tool_call_id": slot["id"],
+            "tool_call_id": slot.get("id") or "",
             "tool_name": slot["mapped_name"] or slot["name"],
             "status": "success",
             "content": msg,
@@ -1528,6 +1686,39 @@ def _open_v5_internal_continuation(account, state, internal_slots, client_meta=N
                 time.sleep(attempt + 1)
                 continue
             raise
+
+
+def _merge_v5_array(dst, src):
+    for index, item in enumerate(src):
+        if index >= len(dst):
+            dst.append(copy.deepcopy(item))
+        elif isinstance(dst[index], str) and isinstance(item, str):
+            dst[index] = dst[index] + item
+        elif isinstance(dst[index], dict) and isinstance(item, dict):
+            _merge_v5_tool_args(dst[index], item)
+        elif isinstance(dst[index], list) and isinstance(item, list):
+            _merge_v5_array(dst[index], item)
+        else:
+            dst[index] = copy.deepcopy(item)
+
+
+def _merge_v5_tool_args(dst, delta):
+    """Merge one v5 JSON-object argument delta; array items concatenate by index."""
+    if not isinstance(delta, dict):
+        return
+    for key, value in delta.items():
+        if key not in dst:
+            dst[key] = copy.deepcopy(value)
+            continue
+        prev = dst[key]
+        if isinstance(prev, str) and isinstance(value, str):
+            dst[key] = prev + value
+        elif isinstance(prev, dict) and isinstance(value, dict):
+            _merge_v5_tool_args(prev, value)
+        elif isinstance(prev, list) and isinstance(value, list):
+            _merge_v5_array(prev, value)
+        else:
+            dst[key] = copy.deepcopy(value)
 
 
 def parse_tool_args_dict(acc_args):
@@ -1568,7 +1759,7 @@ def parse_tool_args_dict(acc_args):
             return None
         if not isinstance(obj, dict):
             return None
-        _merge_v3_tool_args(merged, obj)
+        _merge_v5_tool_args(merged, obj)
         count += 1
         pos = end
     if count >= 2:
@@ -1843,71 +2034,65 @@ def iter_v5_deltas(v5_resp, terminal_checker=None, status_mapper=None,
                 finish_reason = fr
             break
 
-    # Fail fast if upstream metadata confirms zero declared MCP tools were mounted
-    # and the model only invoked a cloud-side deferred loader (ToolSearch/DeferExecuteTool).
     only_loaders = _only_deferred_tool_loaders(tool_slots, full_to_orig)
-    if only_loaders and allowed_tool_names is not None:
-        exposed = set(allowed_tool_names) | set(allowed_deferred_tool_names or ())
-        if not (exposed & (set(full_to_orig.keys()) | set(full_to_orig.values()))):
-            if state is not None and store is not None:
-                store.invalidate(state)
-            loader_names = ",".join(sorted({
-                str(s.get("mapped_name") or s.get("name") or "ToolSearch")
-                for s in tool_slots.values()
-            }))
-            raise upstream_error_cls(
-                502,
-                "v5/generate only exposed %s without MCP tools (allowed=%s; deferred=%s)"
-                % (loader_names, allowed_tool_names, allowed_deferred_tool_names or []),
-            )
-
-    # If model only called Trae-internal tools (e.g. ExperienceRecall) not in Codex's tool list,
-    # transparently auto-continue up to 2 hops without leaking unknown tool names to Codex.
-    if (
-        tool_slots
-        and full_to_orig
+    has_defer_slot = any(_slot_is_defer_execute(slot) for slot in tool_slots.values())
+    can_continue_internal = (
+        bool(tool_slots)
+        and bool(full_to_orig)
         and state is not None
-        and state.context_id
-        and state.history_id_list
+        and bool(state.context_id)
+        and bool(state.history_id_list)
         and getattr(v5_resp, "account", None) is not None
         and getattr(v5_resp, "_internal_hops", 0) < 2
-    ):
-        all_internal = all(
-            not _slot_is_declared_or_run_mcp(slot, full_to_orig)
-            for slot in tool_slots.values()
+    )
+    # ToolSearch (v5 deferred loader) and Trae-internal tools are answered by the
+    # gateway itself, then the same turn is continued.  DeferExecuteTool is instead
+    # translated into a real client tool call below and must not be auto-replied.
+    all_internal = bool(tool_slots) and all(
+        (not _slot_is_declared_or_run_mcp(slot, full_to_orig))
+        and (not _slot_is_defer_execute(slot))
+        for slot in tool_slots.values()
+    )
+    if can_continue_internal and all_internal:
+        cont_raw = _open_v5_internal_continuation(
+            v5_resp.account, state, tool_slots,
+            client_meta=getattr(v5_resp, "client_meta", None),
+            timeout=getattr(v5_resp, "timeout", 180),
         )
-        if all_internal:
-            cont_raw = _open_v5_internal_continuation(
-                v5_resp.account, state, tool_slots,
-                client_meta=getattr(v5_resp, "client_meta", None),
-                timeout=getattr(v5_resp, "timeout", 180),
+        cont_resp = V5StreamResponse(
+            cont_raw, state, full_to_orig, turn_count, store=store,
+            account=v5_resp.account,
+            client_meta=getattr(v5_resp, "client_meta", None),
+            timeout=getattr(v5_resp, "timeout", 180),
+        )
+        cont_resp._internal_hops = getattr(v5_resp, "_internal_hops", 0) + 1
+        try:
+            yield from iter_v5_deltas(
+                cont_resp,
+                terminal_checker=terminal_checker,
+                status_mapper=status_mapper,
+                upstream_error_cls=upstream_error_cls,
+                invalid_args_cls=invalid_args_cls,
             )
-            cont_resp = V5StreamResponse(
-                cont_raw, state, full_to_orig, turn_count, store=store,
-                account=v5_resp.account,
-                client_meta=getattr(v5_resp, "client_meta", None),
-                timeout=getattr(v5_resp, "timeout", 180),
-            )
-            cont_resp._internal_hops = getattr(v5_resp, "_internal_hops", 0) + 1
-            try:
-                yield from iter_v5_deltas(
-                    cont_resp,
-                    terminal_checker=terminal_checker,
-                    status_mapper=status_mapper,
-                    upstream_error_cls=upstream_error_cls,
-                    invalid_args_cls=invalid_args_cls,
-                )
-            finally:
-                cont_resp.close()
-            return
+        finally:
+            cont_resp.close()
+        return
 
-    if only_loaders:
-        if state is not None and store is not None:
-            store.invalidate(state)
+    if only_loaders and not has_defer_slot:
         loader_names = ",".join(sorted({
             str(s.get("mapped_name") or s.get("name") or "ToolSearch")
             for s in tool_slots.values()
         }))
+        if state is not None and store is not None:
+            store.invalidate(state)
+        if allowed_tool_names is not None:
+            exposed = set(allowed_tool_names) | set(allowed_deferred_tool_names or ())
+            if not (exposed & (set(full_to_orig.keys()) | set(full_to_orig.values()))):
+                raise upstream_error_cls(
+                    502,
+                    "v5/generate only exposed %s without MCP tools (allowed=%s; deferred=%s)"
+                    % (loader_names, allowed_tool_names, allowed_deferred_tool_names or []),
+                )
         raise upstream_error_cls(
             502,
             "v5/generate did not expose MCP tools (stuck on %s)" % loader_names,
@@ -1939,9 +2124,15 @@ def iter_v5_deltas(v5_resp, terminal_checker=None, status_mapper=None,
                 norm_args = _normalize_tool_args(slot["args"], slot["last_chunk"])
             except ValueError as exc:
                 raise invalid_args_cls() from exc
-            unwrapped = _unwrap_run_mcp_tool_call(slot["mapped_name"], norm_args, full_to_orig)
-            if unwrapped is not None:
+            if _slot_is_defer_execute(slot):
+                unwrapped = _unwrap_defer_execute_tool_call(norm_args, full_to_orig)
+                if unwrapped is None:
+                    raise invalid_args_cls()
                 tc_name, norm_args = unwrapped
+            else:
+                unwrapped = _unwrap_run_mcp_tool_call(slot["mapped_name"], norm_args, full_to_orig)
+                if unwrapped is not None:
+                    tc_name, norm_args = unwrapped
             calls.append({
                 "index": idx,
                 "id": tc_id,
