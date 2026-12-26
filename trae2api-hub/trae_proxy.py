@@ -95,7 +95,7 @@ except Exception:                           # ImportError / 语法错误都回�
 
 TRAE_CLIENT_SOURCE = "trae_client" if _trae_client is not None else "embedded"
 
-VERSION = "1.14.2"
+VERSION = "1.14.3"
 
 SOLO_MODEL_ALIASES = {
     "Seed-Code": "Doubao-Seed-Code",
@@ -185,7 +185,14 @@ def _v5_model_key(model):
 
 
 def _v5_enabled(model):
-    """Whether a model is routed through trae_v5 /api/agent/v5/generate."""
+    """Whether a model is routed through trae_v5 /api/agent/v5/generate.
+
+    2026-12-26：上游把 agent-v3 create_agent_task 也按
+    `HTTP 403 {"code":4011,"message":"access_rejected [U002]"}` 拒绝，而
+    v5/generate 对全部 CN SOLO 模型可用（与官方桌面版当前通道一致）。
+    因此所有 CN SOLO 模型默认走 v5/generate；仅在 TRAE_V5_DISABLE=1 时
+    回退到 agent-v3 / 旧 SOLO llm_utils_chat。
+    """
     if trae_v5 is None:
         return False
     try:
@@ -194,14 +201,26 @@ def _v5_enabled(model):
     except Exception:
         return False
     key = _v5_model_key(model)
-    if not key:
+    if key:
+        try:
+            meta = catalog_meta_for(key, "cn") or {}
+        except Exception:
+            meta = {}
+        # Explicit v5 transport metadata may enable additional live-only models.
+        return key in V5_MODELS or str(meta.get("solo_transport") or "").lower() == "v5"
+    name = str(model or "").strip()
+    if name.endswith("-solo"):
+        name = name[:-5]
+    if not name or "/" in name:
         return False
+    solo_key = SOLO_MODEL_ALIASES.get(name, name)
+    if solo_key in SOLO_AGENT_MODELS:
+        return True
     try:
-        meta = catalog_meta_for(key, "cn") or {}
+        resolved = trae_catalog.resolve_upstream_key(name, realm="cn")
     except Exception:
-        meta = {}
-    # Explicit v5 transport metadata may enable additional live-only models.
-    return key in V5_MODELS or str(meta.get("solo_transport") or "").lower() == "v5"
+        return False
+    return resolved in SOLO_AGENT_MODELS
 
 
 def _routed_solo_key(model):
@@ -224,11 +243,11 @@ AGENT_V3_MODELS = {"deepseek-v4.1-flash-1214"}
 def _agent_v3_enabled(model):
     """Whether a CN SOLO model should use the agent-v3 create_agent_task path.
 
-    2026-12-21 起旧 SOLO llm_utils_chat 对普通请求一律返回
-    HTTP 403 {"code":4011,"message":"access_rejected [U002]"}（与账号、模型、
-    请求头形态均无关），而官方桌面版改用 POST /api/agent/v3/create_agent_task
-    在同一个账号上正常对话。因此除 v5 专用模型外，所有 CN SOLO 模型默认走
-    agent-v3；llm_utils_chat 仅在 TRAE_AGENT_V3_DISABLE=1 时作为降级路径保留。
+    2026-12-21 起旧 SOLO llm_utils_chat 返回 403 4011 access_rejected [U002]；
+    2026-12-26 起 agent-v3 create_agent_task 也同样被 4011 U002 拒绝，而
+    v5/generate 对全部 CN SOLO 模型可用。因此 CN SOLO 现在默认走 v5（见
+    `_v5_enabled`），agent-v3 只在 TRAE_V5_DISABLE=1 时作为降级路径保留；
+    llm_utils_chat 仅在再设 TRAE_AGENT_V3_DISABLE=1 时使用。
     """
     if os.environ.get("TRAE_AGENT_V3_DISABLE", "").strip().lower() in ("1", "true", "yes", "on"):
         return False
@@ -236,6 +255,9 @@ def _agent_v3_enabled(model):
     if not name:
         return False
     key = _routed_solo_key(name) or name.removesuffix("-solo")
+    # v5 takes precedence over agent-v3 (including the -1214 model).
+    if _v5_enabled(key):
+        return False
     if key in AGENT_V3_MODELS:
         return True
     try:
@@ -243,7 +265,7 @@ def _agent_v3_enabled(model):
     except Exception:                                  # noqa: BLE001
         meta = {}
     transport = str(meta.get("solo_transport") or "").strip().lower()
-    if transport == "v5" or _v5_enabled(key):
+    if transport == "v5":
         return False
     if transport == "agent_v3":
         return True

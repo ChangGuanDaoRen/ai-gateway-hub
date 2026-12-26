@@ -120,9 +120,10 @@ curl http://127.0.0.1:18787/v1/chat/completions \
 | --- | --- |
 | 启动网关 | 双击 `C:\可执行\gateway.lnk`（指向 `start.cmd`），或运行 `node server.mjs` |
 | 停止网关 | 关闭启动窗口，或运行 `node scripts/stop.mjs` / `stop.cmd` |
-| 打开管理面板 | 启动后手动访问 <http://127.0.0.1:18787> |
+| 打开管理面板 | 双击 `start.cmd` 启动后自动在默认浏览器打开 <http://127.0.0.1:18787> |
 
-- `start.cmd` 在可见命令行窗口前台运行，不自动打开浏览器；关闭窗口会先停止全部常驻内核。
+- `start.cmd` 在可见命令行窗口前台运行，网关就绪后自动打开一次默认浏览器；关闭窗口会先停止全部常驻内核。
+- 设 `AIGW_NO_OPEN_BROWSER=1` 运行 `start.cmd`（或直接用 `node server.mjs`）可不自动打开浏览器。
 - 网关已运行时再次启动：核验锁文件和 `/healthz` 后提示已在运行并退出 0，不打开浏览器。
 - 命令行参数：`node server.mjs [--config config/gateway.json] [--port 18787] [--lock-file data/gateway/gateway.lock]`。
 
@@ -139,16 +140,17 @@ curl http://127.0.0.1:18787/v1/chat/completions \
 
 ## 排障经验
 
-### Trae 反代报4011「账号限流」但官方桌面版正常（2026-12-25）
+### Trae 反代报4011「账号限流」但官方桌面版正常（2026-12-25，2026-12-26更新）
 
 - **现象**：网关的Trae反代返回4011或面板显示账号限流，但同一账号在官方Trae CN桌面版可正常对话。
-- **根因**：2026-12-21起旧SOLO接口`POST https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat`对普通请求一律返回`HTTP 403 {"code":4011,"message":"access_rejected [U002]"}`，与账号、模型、请求头形态无关；官方桌面版改用`POST https://api5-normal.mchost.guru/api/agent/v3/create_agent_task`（`agent_type=solo_agent`、AES-256-GCM加密），同一账号正常。网关此前把上游4011统一映射为429并冷却账号，因此面板误显示「账号限流」。
-- **处理**：`trae2api-hub/trae_proxy.py`的`_agent_v3_enabled()`让除v5专用模型外的全部CN SOLO模型默认走agent-v3 `create_agent_task`；v5模型继续走`/api/agent/v5/generate`；旧`llm_utils_chat`仅在`TRAE_AGENT_V3_DISABLE=1`时保留为降级路径。
+- **根因（2026-12-21）**：旧SOLO接口`POST https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat`对普通请求一律返回`HTTP 403 {"code":4011,"message":"access_rejected [U002]"}`，与账号、模型、请求头形态无关；当时官方桌面版走`POST https://api5-normal.mchost.guru/api/agent/v3/create_agent_task`（`agent_type=solo_agent`、AES-256-GCM加密），同一账号正常。网关把上游4011统一映射为429并冷却账号，因此面板误显示「账号限流」。
+- **根因（2026-12-26续报）**：上游把`create_agent_task`也按同样的`403 4011 access_rejected [U002]`拒绝，网关所有走agent-v3的CN SOLO模型全部4011；实测`/api/agent/v5/generate`对全部CN SOLO模型（含`deepseek-v4.1-flash-1214`、`glm-5.3`、`Doubao-Seed-Code`、`qwen3.8-flash`等）可用，官方桌面版当前也使用v5/generate。加密体错误时上游返回`400 crypto decrypt failed`，说明4011不是加密或设备号问题，而是上游对旧通道的访问拒绝。
+- **处理**：`trae2api-hub/trae_proxy.py`的`_v5_enabled()`让全部CN SOLO模型默认走`/api/agent/v5/generate`；`deepseek-v4.1-flash-1214`使用`agent_type=solo_agent`，`Doubao-Seed-Code`、`qwen3.8-flash`、`Kuka-T`使用`solo_agent_remote`，其余使用`solo_agent_lite`。`TRAE_V5_DISABLE=1`时回退agent-v3 `create_agent_task`，再设`TRAE_AGENT_V3_DISABLE=1`才用旧`llm_utils_chat`。
 - **排查要点**：
-  - 先看上游`message`：`access_rejected [U002]`是旧端点访问被拒，不是余额或频率限流；会话卡死的4011通常只影响某个`conversation_id`，换会话id即可恢复。
+  - 先看上游`message`：`access_rejected [U002]`是端点访问被拒，不是余额或频率限流；会话卡死的4011通常只影响某个`conversation_id`，换会话id即可恢复。
   - 旧端点即使把UA、IDE版本、设备品牌换成桌面版取值，或补齐`conversation_id`、`config_source`等字段，仍返回4011；改发加密体则返回`400 base64 decode failed`。
-  - 新链路下出现`4044 这条消息的文字太长`是单条消息或上下文超长，不是账号限流。
-- **相关记录**：`trae2api-hub/README.md`、`trae2api-hub/CHANGELOG.md`（1.14.2）；社区同类记录见npm包`@magpie-community/opencode-trae-auth`。
+  - 上游可能按日期继续调整通道策略，判断当前可用通道必须实测，不能只凭历史经验；新链路下出现`4044 这条消息的文字太长`是单条消息或上下文超长，不是账号限流。
+- **相关记录**：`trae2api-hub/README.md`、`trae2api-hub/CHANGELOG.md`（1.14.3）；社区同类记录见npm包`@magpie-community/opencode-trae-auth`。
 
 ## 目录结构
 

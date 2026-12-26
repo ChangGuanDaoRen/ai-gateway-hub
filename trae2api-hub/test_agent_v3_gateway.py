@@ -38,7 +38,16 @@ def sse(events):
     return FakeResponse(b"".join(out))
 
 
-class StreamAdapterTests(unittest.TestCase):
+class _AgentV3Fixture(unittest.TestCase):
+    """Pin the agent-v3 channel by disabling v5 (the default CN SOLO transport)."""
+
+    def setUp(self):
+        env = mock.patch.dict(os.environ, {"TRAE_V5_DISABLE": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+
+
+class StreamAdapterTests(_AgentV3Fixture):
     def test_iter_inner_sse_emits_openai_chunks_with_reasoning_and_usage(self):
         resp = sse([
             ("task_created", {"task_id": "t", "agent_run_id": "r"}),
@@ -113,7 +122,7 @@ class StreamAdapterTests(unittest.TestCase):
         self.assertIn("task_completion=false", caught.exception.detail)
 
 
-class ChatAdapterTests(unittest.TestCase):
+class ChatAdapterTests(_AgentV3Fixture):
     def account(self):
         return SimpleNamespace(uid="acct-1214", token="tok-1214", realm="cn", extra={})
 
@@ -157,48 +166,82 @@ class ChatAdapterTests(unittest.TestCase):
         self.assertEqual(result["usage"]["total_tokens"], 13)
         self.assertEqual(result["usage"]["prompt_tokens_details"]["cached_tokens"], 2)
 
-    def test_disable_switch_keeps_legacy_solo_path(self):
-        with mock.patch.dict(os.environ, {"TRAE_AGENT_V3_DISABLE": "1"}):
+    def test_disable_switches_keep_legacy_solo_path(self):
+        with mock.patch.dict(os.environ, {"TRAE_AGENT_V3_DISABLE": "1",
+                                          "TRAE_V5_DISABLE": "1"}):
             for model in (MODEL, ALIAS, "DeepSeek-V4.1-Flash", "GLM-5.3"):
+                self.assertFalse(P._v5_enabled(model))
                 self.assertFalse(P._agent_v3_enabled(model))
-        # 2026-12-21: legacy llm_utils_chat rejects every request (403 4011
-        # access_rejected [U002]), so every CN SOLO model defaults to agent-v3.
-        for model in (MODEL, ALIAS, MODEL + "-solo", "GLM-5.3", "glm-5.3",
-                      "DeepSeek-V4.1-Flash", "deepseek-v4.1-flash", "Seed-Code"):
-            self.assertTrue(P._agent_v3_enabled(model), model)
-        # v5-only models keep their dedicated /api/agent/v5/generate transport.
-        for model in ("minimax-m2.7", "qwen-3.6-plus", "GLM-5.4"):
-            self.assertFalse(P._agent_v3_enabled(model), model)
+        # With v5 disabled, every CN SOLO model falls back to agent-v3.
+        with mock.patch.dict(os.environ, {"TRAE_V5_DISABLE": "1"}):
+            for model in (MODEL, ALIAS, MODEL + "-solo", "GLM-5.3", "glm-5.3",
+                          "DeepSeek-V4.1-Flash", "deepseek-v4.1-flash", "Seed-Code"):
+                self.assertTrue(P._agent_v3_enabled(model), model)
+            for model in ("minimax-m2.7", "qwen-3.6-plus", "GLM-5.4"):
+                self.assertFalse(P._agent_v3_enabled(model), model)
+        # 2026-12-26: v5/generate is the default CN SOLO transport; agent-v3
+        # create_agent_task is now also rejected with 403 4011 U002.
+        with mock.patch.dict(os.environ, {"TRAE_V5_DISABLE": ""}):
+            for model in (MODEL, ALIAS, MODEL + "-solo", "GLM-5.3", "glm-5.3",
+                          "DeepSeek-V4.1-Flash", "deepseek-v4.1-flash", "Seed-Code",
+                          "minimax-m2.7", "qwen-3.6-plus", "GLM-5.4"):
+                self.assertTrue(P._v5_enabled(model), model)
+                self.assertFalse(P._agent_v3_enabled(model), model)
+            for model in ("gpt-5.6", "claude-sonnet-4.5"):
+                self.assertFalse(P._v5_enabled(model), model)
 
-    def test_legacy_solo_models_default_to_agent_v3(self):
-        # Regression for 2026-12-21: llm_utils_chat answers every plain request
-        # with 403 4011 access_rejected [U002], while create_agent_task works.
+    def test_legacy_solo_models_default_to_v5(self):
+        # Regression for 2026-12-26: create_agent_task also answers 403 4011
+        # access_rejected [U002]; v5/generate works for every CN SOLO model.
         for model, key in (("DeepSeek-V4.1-Flash", "deepseek-v4.1-flash"),
                            ("GLM-5.3", "glm-5.3"),
                            ("Seed-Code", "Doubao-Seed-Code")):
-            with self.subTest(model=model):
-                captured = {}
-
-                def opener(acc, body_bytes, timeout=180, **kw):
-                    captured["body"] = json.loads(body_bytes.decode("utf-8"))
-                    return sse([("thought", {"thought": "ok"}),
-                                ("turn_completion", {"task_completion": True})])
-
+            with self.subTest(model=model), \
+                    mock.patch.dict(os.environ, {"TRAE_V5_DISABLE": ""}):
                 with mock.patch.object(P.trae_accounts, "ensure_personal_account"), \
-                        mock.patch.object(P.trae_agent_v3, "open_task", side_effect=opener) as op, \
+                        mock.patch.object(P, "_trae_v5_chat",
+                                          return_value={"model": key, "content": "ok"}) as v5, \
+                        mock.patch.object(P.trae_agent_v3, "open_task") as op, \
                         mock.patch.object(P, "_open_solo_chat") as legacy:
                     result = P.trae_solo_chat(self.account(), {
                         "model": model, "messages": [{"role": "user", "content": "hi"}]})
-                op.assert_called_once()
+                v5.assert_called_once()
+                self.assertEqual(v5.call_args[0][2], key)
+                op.assert_not_called()
                 legacy.assert_not_called()
-                self.assertEqual(captured["body"]["config_name"], key)
-                self.assertEqual(captured["body"]["model_name"], key)
-                self.assertEqual(captured["body"]["agent_type"], "solo_agent")
                 self.assertEqual(result["model"], key)
                 self.assertEqual(result["content"], "ok")
 
+    def test_v5_agent_type_per_model(self):
+        self.assertEqual(P.trae_v5.resolve_v5_agent_type("deepseek-v4.1-flash-1214"), "solo_agent")
+        self.assertEqual(P.trae_v5.resolve_v5_agent_type("deepseek-v4.1-flash"), "solo_agent_lite")
+        self.assertEqual(P.trae_v5.resolve_v5_agent_type("Doubao-Seed-Code"), "solo_agent_remote")
 
-class OpenUpstreamRoutingTests(unittest.TestCase):
+    def test_agent_v3_fallback_when_v5_disabled(self):
+        with mock.patch.dict(os.environ, {"TRAE_V5_DISABLE": "1"}):
+            captured = {}
+
+            def opener(acc, body_bytes, timeout=180, **kw):
+                captured["body"] = json.loads(body_bytes.decode("utf-8"))
+                return sse([("thought", {"thought": "ok"}),
+                            ("turn_completion", {"task_completion": True})])
+
+            with mock.patch.object(P.trae_accounts, "ensure_personal_account"), \
+                    mock.patch.object(P.trae_agent_v3, "open_task", side_effect=opener) as op, \
+                    mock.patch.object(P, "_trae_v5_chat") as v5, \
+                    mock.patch.object(P, "_open_solo_chat") as legacy:
+                result = P.trae_solo_chat(self.account(), {
+                    "model": "DeepSeek-V4.1-Flash",
+                    "messages": [{"role": "user", "content": "hi"}]})
+            op.assert_called_once()
+            v5.assert_not_called()
+            legacy.assert_not_called()
+            self.assertEqual(captured["body"]["config_name"], "deepseek-v4.1-flash")
+            self.assertEqual(captured["body"]["agent_type"], "solo_agent")
+            self.assertEqual(result["content"], "ok")
+
+
+class OpenUpstreamRoutingTests(_AgentV3Fixture):
     def make_pool(self, account):
         pool = SimpleNamespace()
         pool.picked = []
@@ -313,8 +356,9 @@ class OpenUpstreamRoutingTests(unittest.TestCase):
         resp.close()
 
 
-class HTTPAgentV3Tests(unittest.TestCase):
+class HTTPAgentV3Tests(_AgentV3Fixture):
     def setUp(self):
+        super().setUp()
         self.account = SimpleNamespace(uid="acct-1214", token="tok", realm="cn", extra={},
                                        enabled=True, note_success=lambda model=None: None)
         self.usage_calls = []

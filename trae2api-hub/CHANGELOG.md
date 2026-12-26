@@ -1,3 +1,11 @@
+## [1.14.3] - 2026-12-26
+
+### 修复 #44：agent-v3 create_agent_task 也被 4011 U002 拒绝，CN SOLO 默认改走 v5/generate
+
+- **根因（已真机复现）**：2026-12-26 上游把 `POST /api/agent/v3/create_agent_task` 也按 `HTTP 403 {"code":4011,"message":"access_rejected [U002]"}` 拒绝，与账号、设备号、请求体（与 magpie 0.2.93 请求体逐字段一致）、加密密钥均无关；同一账号的 `/api/agent/v5/generate` 对全部 CN SOLO 模型可用（`deepseek-v4.1-flash`、`deepseek-v4.1-flash-1214`、`glm-5.2`、`glm-5.3`、`kimi-k3`、`Doubao-Seed-Code`、`qwen3.8-flash` 等实测 HTTP 200），与官方桌面版当前通道一致。
+- **修复**：`trae_proxy._v5_enabled()` 把全部 CN SOLO 模型默认路由到 v5/generate；`_agent_v3_enabled()` 中 v5 优先于 agent-v3（含 `deepseek-v4.1-flash-1214`）。`trae_v5.resolve_v5_agent_type()` 为 `deepseek-v4.1-flash-1214` 返回 `solo_agent`（`solo_agent_lite` 会 HTTP 500），其余沿用 `solo_agent_remote` / `solo_agent_lite`。`TRAE_V5_DISABLE=1` 回退 agent-v3，`TRAE_AGENT_V3_DISABLE=1` 回退旧 `llm_utils_chat`。
+- **验证**：真机直连 `v5/generate` 在账号 `3832220975631188`、`2143371114850263` 及多模型返回 HTTP 200；`test_agent_v3_gateway.py` 更新为 v5 默认路由与 agent-v3 降级测试；依赖旧通道报文格式的测试统一用 `TRAE_V5_DISABLE=1` + `TRAE_AGENT_V3_DISABLE=1` 固定降级路径。
+
 ## [1.14.2] - 2026-12-25
 
 ### 修复 #43：CN SOLO 旧通道 4011 被误报为账号限流

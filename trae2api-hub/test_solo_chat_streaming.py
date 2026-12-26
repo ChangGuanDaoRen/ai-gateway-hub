@@ -22,7 +22,8 @@ class SoloStreamingTest(unittest.TestCase):
         self.addCleanup(auth.stop)
         # These transport fixtures pin the legacy llm_utils_chat stream;
         # production defaults CN SOLO models to agent-v3.
-        env = patch.dict(os.environ, {'TRAE_AGENT_V3_DISABLE': '1'})
+        env = patch.dict(os.environ, {'TRAE_AGENT_V3_DISABLE': '1',
+                                      'TRAE_V5_DISABLE': '1'})
         env.start()
         self.addCleanup(env.stop)
 

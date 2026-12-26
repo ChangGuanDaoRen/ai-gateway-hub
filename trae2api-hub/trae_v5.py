@@ -36,6 +36,9 @@ V5_APP_ID = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8"
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_]+")
 _V5_REMOTE_AGENT_MODELS = {"Kuka-T", "Doubao-Seed-Code", "qwen3.8-flash"}
+# 2026-12-26: CN SOLO 默认全部改走 v5/generate；该模型在 v5 下必须用
+# solo_agent（solo_agent_lite 会 HTTP 500），与桌面版 agentType=solo_agent 一致。
+_V5_SOLO_AGENT_MODELS = {"deepseek-v4.1-flash-1214"}
 _V5_AGENT_TYPE_LOCK = threading.Lock()
 _V5_AGENT_TYPE_CACHE = {}
 _V5_COOLDOWN_LOCK = threading.Lock()
@@ -94,6 +97,8 @@ def resolve_v5_agent_type(model_key, remote_agent_models=None):
         return "solo_agent_remote"
     if key in _V5_REMOTE_AGENT_MODELS:
         return "solo_agent_remote"
+    if key in _V5_SOLO_AGENT_MODELS:
+        return "solo_agent"
     return "solo_agent_lite"
 
 

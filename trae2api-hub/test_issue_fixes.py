@@ -162,7 +162,8 @@ class Issue38QuotaTests(unittest.TestCase):
         handler = Handler()
         payload = {"model": "glm-5.3", "stream": True,
                    "messages": [{"role": "user", "content": "hello fixture"}]}
-        with mock.patch.dict(os.environ, {"TRAE_AGENT_V3_DISABLE": "1"}), \
+        with mock.patch.dict(os.environ, {"TRAE_AGENT_V3_DISABLE": "1",
+                                          "TRAE_V5_DISABLE": "1"}), \
                 mock.patch.object(P, "POOL", pool), \
                 mock.patch.object(P, "_open_solo_chat", side_effect=fake_open), \
                 mock.patch.object(P, "enforce_model_context"), \
@@ -228,7 +229,8 @@ class Issue38QuotaTests(unittest.TestCase):
         handler = Handler()
         payload = {"model": "glm-5.3", "stream": True,
                    "messages": [{"role": "user", "content": "all exhausted"}]}
-        with mock.patch.dict(os.environ, {"TRAE_AGENT_V3_DISABLE": "1"}), \
+        with mock.patch.dict(os.environ, {"TRAE_AGENT_V3_DISABLE": "1",
+                                          "TRAE_V5_DISABLE": "1"}), \
                 mock.patch.object(P, "POOL", pool), \
                 mock.patch.object(P, "_open_solo_chat", side_effect=fake_open), \
                 mock.patch.object(P, "enforce_model_context"), \
@@ -420,7 +422,8 @@ class Issue20V5Tests(unittest.TestCase):
         self.assertEqual(P._routed_solo_key("MiniMax-M4"), "minimax-m4")
         self.assertTrue(P._v5_enabled("minimax-m4"))
         self.assertTrue(P._v5_enabled("glm-5.4"))
-        self.assertFalse(P._v5_enabled("glm-5.3"))
+        # 2026-12-26: all CN SOLO models now default to v5/generate.
+        self.assertTrue(P._v5_enabled("glm-5.3"))
         import trae_catalog as cat
         merged = cat._merge_dynamic("cn", [{"name": "minimax-m4", "status": True,
                                             "selectable": True, "display_name": "MiniMax-M4"}],

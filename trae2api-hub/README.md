@@ -430,11 +430,11 @@ python _diag_gateway.py --chat
 
 ## Agent 通道（CN SOLO）
 
-CN 的 SOLO/Agent 模型默认走官方桌面版同款的 agent-v3 通道：
+CN 的 SOLO/Agent 模型默认走 v5/generate 通道（与官方桌面版当前通道一致）：
 
-    POST https://api5-normal.mchost.guru/api/agent/v3/create_agent_task
+    POST https://api5-normal.mchost.guru/api/agent/v5/generate
 
-2026-12-21 起旧 SOLO 通道 `POST https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat` 对普通请求一律返回 `HTTP 403 {"code":4011,"message":"access_rejected [U002]"}`（与账号、模型、请求头形态无关），而同一账号在官方桌面版通过 `create_agent_task` 仍可正常对话。因此除 v5 专用模型外，所有 CN SOLO 模型默认走 agent-v3；旧 `llm_utils_chat` 仅在设置 `TRAE_AGENT_V3_DISABLE=1` 时作为降级路径保留：
+2026-12-21 起旧 SOLO 通道 `POST https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat` 对普通请求一律返回 `HTTP 403 {"code":4011,"message":"access_rejected [U002]"}`（与账号、模型、请求头形态无关）；2026-12-26 起 `POST https://api5-normal.mchost.guru/api/agent/v3/create_agent_task` 也被同样拒绝，而 `/api/agent/v5/generate` 对全部 CN SOLO 模型可用。因此除 v5 专用模型外，所有 CN SOLO 模型默认走 v5；设置 `TRAE_V5_DISABLE=1` 时回退 agent-v3，再设 `TRAE_AGENT_V3_DISABLE=1` 时才走旧 `llm_utils_chat` 降级路径：
 
     POST https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat
     function = solo_agent_remote  # Seed-Code (Doubao-Seed-Code), Qwen3.8-Flash (qwen3.8-flash)
@@ -475,9 +475,9 @@ TRAE_SOLO_MAX_TOTAL_IMAGE_BYTES=25165824
       -H "Content-Type: application/json" \
       -d "{\"model\":\"deepseek-v4.1-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"只回答好\"}]}"
 
-### Agent v3（CN SOLO 默认通道）
+### Agent v3（降级通道）
 
-除 v5 专用模型外，所有 CN SOLO 模型（包括 `deepseek-v4.1-flash`、`deepseek-v4.1-flash-1214`、`glm-5.2`、`glm-5.3`、`kimi-k3`、`Doubao-Seed-Code` 等）默认走 `POST https://api5-normal.mchost.guru/api/agent/v3/create_agent_task`，与官方桌面版一致；旧 `llm_utils_chat` 仅在 `TRAE_AGENT_V3_DISABLE=1` 时作为降级路径保留。
+2026-12-26 起 `POST https://api5-normal.mchost.guru/api/agent/v3/create_agent_task` 也对普通请求返回 `HTTP 403 {"code":4011,"message":"access_rejected [U002]"}`；全部 CN SOLO 模型已默认改走 v5/generate。仅在设置 `TRAE_V5_DISABLE=1` 时回退到 agent-v3，再设 `TRAE_AGENT_V3_DISABLE=1` 时才回退旧 `llm_utils_chat`。
 
 - **能力**：1,000,000 上下文 / 128,000 最大输出 / 原生工具调用 / 图片输入；目录快照的 `context_window`、`max_output_tokens`、`supports_vision` 均按此声明。
 - **请求加密**：AES-256-GCM；`key = BASE_KEY` 前 8 字节与随机盐（`x-request-pin`）异或，`x-requested-at` 作为 AAD；请求体为 `base64(nonce || ciphertext || tag)`。纯 Python 实现，无额外依赖。
@@ -489,7 +489,7 @@ TRAE_SOLO_MAX_TOTAL_IMAGE_BYTES=25165824
 可调环境变量：
 
 ```dotenv
-TRAE_AGENT_V3_DISABLE=0            # 设为 1 时 CN SOLO 退回旧 llm_utils_chat 降级路（上游当前返回 403 4011）
+TRAE_AGENT_V3_DISABLE=0            # 设为 1 时 CN SOLO 再退回旧 llm_utils_chat 降级路（上游当前返回 403 4011）
 TRAE_AGENT_V3_ORIGIN=https://api5-normal.mchost.guru
 TRAE_AGENT_V3_BASE_KEY=            # 32 字节 hex；默认使用内置 Trae 客户端常量
 TRAE_AGENT_V3_IDE_VERSION=3.4.38
@@ -502,7 +502,7 @@ TRAE_AGENT_V3_MAX_TOTAL_IMAGE_BYTES=20971520
 
 ### v5 新模型通道、设备绑定、积分明细与实时刷新（v1.14.0）
 
-- **v5 通道（#20）**：新增 `trae_v5.py`，`minimax-m4`、`minimax-m3.1-flash`、`qwen-3.6-plus`、`glm-5.4` 等 10 个新模型在 `/v1/models` 中默认标记为可用并走 v5 推理通道；套餐不包含的模型会如实返回上游错误。设置 `TRAE_V5_DISABLE=1` 可禁用。
+- **v5 通道（#20，2026-12-26 起为 CN SOLO 默认通道）**：新增 `trae_v5.py`，`minimax-m4`、`minimax-m3.1-flash`、`qwen-3.6-plus`、`glm-5.4` 等 10 个新模型在 `/v1/models` 中默认标记为可用并走 v5 推理通道；2026-12-26 起除这些 v5 模型外，全部 CN SOLO 模型（含 `deepseek-v4.1-flash`、`deepseek-v4.1-flash-1214`、`glm-5.3`、`kimi-k3`、`Doubao-Seed-Code` 等）也默认走 `/api/agent/v5/generate`。其中 `deepseek-v4.1-flash-1214` 使用 `agent_type=solo_agent`，`Doubao-Seed-Code`、`qwen3.8-flash`、`Kuka-T` 使用 `solo_agent_remote`，其余使用 `solo_agent_lite`。设置 `TRAE_V5_DISABLE=1` 可回退 agent-v3 / 旧 SOLO。
 - **CN 设备绑定换票（#37 / #34）**：刷新 CN token 时优先走 `/trae/api/v3/oauth/ExchangeToken` + ECDSA P-256 `DeviceProof`（桌面导入账号自动复用本机 `icube-dc:<holderId>` 私钥与 `telemetry.machineId`），全链路请求头统一为 15 位数字 `device_id` + 64 位 hex `machine_id`。
 - **4008 换号与余额隔离（#38）**：未输出任何字节前遇 `4008` 自动解绑会话粘性、标记账号 `exhausted` 并同请求换号；冷却到期但未拿到新鲜正余额快照前不会重新选中。
 - **积分明细与实时刷新（#28）**：账号页提供「明细」弹窗与 `GET /accounts/credits/grants`、`GET /accounts/credits/usage` 接口（日消耗趋势落盘 `usage/credit-history.jsonl`）；面板每 5s 拉取最新账号与余额，超过 15s 自动触发一次后台刷新，推理写账后也会防抖刷新该账号官方余额。
@@ -512,7 +512,7 @@ TRAE_AGENT_V3_MAX_TOTAL_IMAGE_BYTES=20971520
 相关环境变量：
 
 ```dotenv
-TRAE_V5_DISABLE=0                  # 设为 1 禁用 v5 新模型通道
+TRAE_V5_DISABLE=0                  # 设为 1 禁用 v5（CN SOLO 回退 agent-v3 / 旧 SOLO）
 TRAE_LOW_CREDIT_FLOOR=0            # 剩余积分 <= 该值时跳过选号
 TRAE_CREDITS_AUTO_REFRESH=1        # 推理成功后自动防抖刷新官方余额
 TRAE_CREDITS_REFRESH_DELAY=1.2     # 推理完成后延迟多少秒触发刷新
